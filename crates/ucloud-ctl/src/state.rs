@@ -39,6 +39,8 @@ struct AppStateInner {
     org_id: OrgId,
     cluster0_id: ClusterId,
     node0_wg_ip: Ipv4Addr,
+    local_node_id: Option<NodeId>,
+    local_wg_ip: Ipv4Addr,
     kubeconfig: Option<PathBuf>,
 }
 
@@ -124,6 +126,8 @@ impl AppState {
                 org_id,
                 cluster0_id,
                 node0_wg_ip: bundle.node0_wg_ip,
+                local_node_id: Some(bundle.node0_id.clone()),
+                local_wg_ip: bundle.node0_wg_ip,
                 kubeconfig,
             }),
         })
@@ -150,15 +154,31 @@ impl AppState {
                     )
                 })?;
         let node0_wg_ip = config.node0_wireguard_ip()?;
+        let org_id = manifest.authoritative.org_id;
+        let local_node_id = resolve_local_controller_id(
+            &org_id,
+            &keys.controller_cert.cert_pem,
+        );
+        let local_wg_ip = match &local_node_id {
+            Some(id) => get_json::<NodeRecord>(
+                store.as_ref(),
+                &format!("/ucloud/nodes/{id}"),
+            )
+            .await?
+            .map_or(node0_wg_ip, |n| n.wireguard_ip),
+            None => node0_wg_ip,
+        };
 
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 store,
                 keys,
                 config,
-                org_id: manifest.authoritative.org_id,
+                org_id,
                 cluster0_id: manifest.authoritative.cluster0_id,
                 node0_wg_ip,
+                local_node_id,
+                local_wg_ip,
                 kubeconfig,
             }),
         })
@@ -182,6 +202,14 @@ impl AppState {
 
     pub fn node0_wg_ip(&self) -> Ipv4Addr {
         self.inner.node0_wg_ip
+    }
+
+    pub fn local_node_id(&self) -> Option<&NodeId> {
+        self.inner.local_node_id.as_ref()
+    }
+
+    pub fn local_wg_ip(&self) -> Ipv4Addr {
+        self.inner.local_wg_ip
     }
 
     pub fn identity_ca(&self) -> &CaMaterial {
@@ -353,4 +381,15 @@ fn strip_wg_port(endpoint: &str) -> &str {
         }
     }
     endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host)
+}
+
+fn resolve_local_controller_id(
+    org_id: &OrgId,
+    cert_pem: &str,
+) -> Option<NodeId> {
+    let info = ucloud_pki::parse_cert_info(cert_pem).ok()?;
+    let spiffe = info.spiffe_uri?;
+    let raw_id =
+        spiffe.strip_prefix(&format!("spiffe://{org_id}/controller/"))?;
+    raw_id.parse::<NodeId>().ok()
 }

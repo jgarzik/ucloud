@@ -307,6 +307,27 @@ async fn get_manifest(
     Ok(Json(state.current_manifest().await?))
 }
 
+/// Maximum age of a `clud` heartbeat before a `Ready` node is considered
+/// `Offline` (`clud` heartbeats every 5 seconds).
+pub const NODE_LIVENESS_TTL_SECS: i64 = 25;
+
+fn effective_node_state(
+    node: &NodeRecord,
+    now: chrono::DateTime<Utc>,
+    self_node_id: Option<&NodeId>,
+) -> NodeState {
+    if node.state != NodeState::Ready {
+        return node.state;
+    }
+    if self_node_id == Some(&node.node_id) {
+        return NodeState::Ready;
+    }
+    if (now - node.last_seen).num_seconds() > NODE_LIVENESS_TTL_SECS {
+        return NodeState::Offline;
+    }
+    NodeState::Ready
+}
+
 async fn get_status(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -322,8 +343,12 @@ async fn get_status(
     let certs: Vec<IssuedCertRecord> =
         list_json(state.store(), "/ucloud/certs/").await?;
 
-    let ready_nodes =
-        nodes.iter().filter(|n| n.state == NodeState::Ready).count();
+    let now = Utc::now();
+    let self_id = state.local_node_id();
+    let ready_nodes = nodes
+        .iter()
+        .filter(|n| effective_node_state(n, now, self_id) == NodeState::Ready)
+        .count();
     let controller_nodes = nodes
         .iter()
         .filter(|n| {
@@ -335,7 +360,7 @@ async fn get_status(
         .iter()
         .filter(|n| {
             n.role == ucloud_core::NodeRole::Controller
-                && n.state == NodeState::Ready
+                && effective_node_state(n, now, self_id) == NodeState::Ready
         })
         .count();
     let active_certs = certs.iter().filter(|c| c.revoked_at.is_none()).count();
@@ -443,7 +468,7 @@ async fn register_controller(
     let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
         .await?
         .unwrap_or_default();
-    let k3s_server_url = format!("https://{}:6443", state.node0_wg_ip());
+    let k3s_server_url = format!("https://{}:6443", state.local_wg_ip());
 
     // Add the new controller to ucloud-etcd as a non-voting Raft learner AFTER
     // all KV writes complete so a 1-node cluster never loses write quorum
@@ -752,8 +777,13 @@ async fn list_nodes(
 ) -> Result<Json<Vec<NodeRecord>>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ReadStatus)?;
-    let nodes: Vec<NodeRecord> =
+    let mut nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
+    let now = Utc::now();
+    let self_id = state.local_node_id();
+    for n in &mut nodes {
+        n.state = effective_node_state(n, now, self_id);
+    }
     Ok(Json(nodes))
 }
 
@@ -947,7 +977,7 @@ async fn join_node(
     let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
         .await?
         .unwrap_or_default();
-    let k3s_server_url = format!("https://{}:6443", state.node0_wg_ip());
+    let k3s_server_url = format!("https://{}:6443", state.local_wg_ip());
     let wireguard_peers = manifest.bootstrap_cache.wireguard_peers.clone();
 
     Ok(Json(NodeJoinResponse {
@@ -1818,5 +1848,34 @@ mod tests {
             .unwrap();
         assert_eq!(status.ha_mode, HaMode::Ha);
         assert_eq!(status.controller_nodes, 2);
+    }
+
+    #[test]
+    fn effective_node_state_marks_stale_peer_offline() {
+        let self_id = NodeId::new();
+        let peer_id = NodeId::new();
+        let now = Utc::now();
+        let stale = NodeRecord {
+            node_id: peer_id,
+            cluster_id: ucloud_core::ClusterId::new(),
+            hostname: "node2".to_string(),
+            role: NodeRole::Controller,
+            state: NodeState::Ready,
+            wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
+            wireguard_pubkey: String::new(),
+            endpoint: None,
+            capabilities: NodeCapabilities::default(),
+            enrolled_at: now - Duration::minutes(5),
+            last_seen: now - Duration::seconds(NODE_LIVENESS_TTL_SECS + 5),
+        };
+        assert_eq!(
+            effective_node_state(&stale, now, Some(&self_id)),
+            NodeState::Offline
+        );
+        // The responding controller is always Ready even if last_seen is old.
+        assert_eq!(
+            effective_node_state(&stale, now, Some(&stale.node_id)),
+            NodeState::Ready
+        );
     }
 }

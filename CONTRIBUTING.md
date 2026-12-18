@@ -10,7 +10,7 @@ test harnesses.
 - `shellcheck` (validated automatically by `clu` integration tests)
 - `ansible-core` and `ansible-lint` (for validating `ansible/playbooks/*.yml`)
 - Python 3.12+
-- Optional for full 3-VM KVM E2E tests: `/dev/kvm` access,
+- Optional for full 4-VM KVM E2E tests: `/dev/kvm` access,
   `qemu-system-x86_64`, `qemu-img`, and `xorriso`
 
 ## Build and verify
@@ -24,13 +24,13 @@ nice cargo test --workspace
 ansible-lint ansible/playbooks/*.yml
 ```
 
-Run the full rootless 3-VM QEMU/KVM Ubuntu 24.04 LTS E2E suite (boots
-`node1`, `worker-1`, and `node2` simultaneously with the secret-free Stage 1
-`cloud-init.yaml`, runs Stage 2 local-Ansible CSR bootstrap, verifies live
-`cert-manager` certificate issuance, joins `worker-1` with ML-KEM-1024
-WireGuard PSK, flips `clu cluster enable-ha`, joins HA controller `node2`
-with `ucloud-etcd` Raft expansion, and verifies cross-controller multi-CA
-mTLS auth):
+Run the full rootless 4-VM QEMU/KVM Ubuntu 24.04 LTS E2E suite (boots
+`node1`, `worker-1`, `node2`, and `node3` simultaneously with the secret-free
+Stage 1 `cloud-init.yaml`, upgrades 1 → 2 → 3 HA controllers with
+`ucloud-etcd` Raft + `k3s` `control-plane,etcd`, verifies live `cert-manager`
+issuance and ML-KEM-1024 WireGuard PSKs, powers off `node1` to test 2/3
+degraded quorum failover and live writes, then powers `node1` back on to
+verify Raft catch-up and multi-CA recovery):
 
 ```bash
 nice python3 tests/e2e/run_kvm_e2e.py

@@ -280,6 +280,14 @@ fn verify_ha_switch_cli(admin_cfg: &Path, endpoint: &str) {
     assert!(
         String::from_utf8_lossy(&st_ha.stdout).contains("HA Mode:      ha")
     );
+
+    // Verify automatic client failover when the first endpoint is dead.
+    let failover_eps = format!("https://127.0.0.1:1,{endpoint}");
+    let st_failover =
+        run_clu(admin_cfg, &["--endpoint", &failover_eps, "status"]);
+    assert_ok(&st_failover, "clu status automatic failover");
+    assert!(String::from_utf8_lossy(&st_failover.stdout)
+        .contains("HA Mode:      ha"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

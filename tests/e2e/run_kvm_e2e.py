@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Rootless 3-VM QEMU/KVM E2E harness for Ulti-cloud on Ubuntu 24.04 LTS.
+"""Rootless 4-VM QEMU/KVM HA upgrade and failover E2E harness for Ulti-cloud.
 
-Boots three Ubuntu 24.04 LTS VMs (node1, node2, worker-1) simultaneously using
-the ACTUAL secret-free Stage 1 cloud-init.yaml emitted by `clu init`, then
-exercises the full two-stage production flow:
+Boots four Ubuntu 24.04 LTS VMs (node1, worker-1, node2, node3) simultaneously
+using the ACTUAL secret-free Stage 1 cloud-init.yaml emitted by `clu init`,
+then exercises the full 1-node -> 3-controller HA upgrade and primary failover:
   1. `clu init` (Org Root 24-word recovery sheet + secret-free Stage 1 cloud-init)
-  2. `clu bootstrap --ssh ...` on node1 (Stage 2 local Ansible + CSR ceremony,
-     zero private keys over wire, ucloud-etcd, ucloud-ctl, k3s, cert-manager,
-     wg0, nftables IMDS drop, clud)
+  2. `clu bootstrap --ssh ...` on node1 (Stage 2 local Ansible + CSR ceremony)
   3. Live Kubernetes cert-manager `Certificate` issued via `ClusterIssuer: ucloud-ca`
-  4. `clu node add worker-1 --ssh ...` (Stage 2 local Ansible + ML-KEM-1024 PSK)
-     while Cluster 0 remains in single-node mode
+  4. `clu node add worker-1 --ssh ...` (ML-KEM-1024 WireGuard PSK) in single-node
   5. Rejection of `clu node add node2 --role controller` before `enable-ha`
   6. `clu cluster enable-ha` (permanent one-way SingleNode -> HA switch)
-  7. `clu node add node2 --role controller --ssh ...` (per-controller CA CSR
-     ceremony, ucloud-etcd Raft quorum expansion, k3s HA server, WireGuard PSK)
-  8. Cross-controller mTLS & multi-CA auth (user enrolled on node2 authenticates
-     on node1; all 3 nodes Ready in k3s)
+  7. 1 -> 2 (`node2`) and 2 -> 3 (`node3`) HA controller upgrades, verifying all
+     3 controllers are voting ucloud-etcd Raft members and k3s control-plane,etcd
+  8. Hard power-off of `node1`: verifies automatic `clu` client failover past
+     dead `node1`, `2/3 controllers ready, quorum healthy`, `node1` marked
+     `offline`, live writes (`user add carol`, `enroll`, `cert issue`, `kubectl`)
+     succeeding on 2/3 quorum
+  9. Power `node1` back on: verifies clean auto-recovery of all services, Raft
+     catch-up (`carol` replicated + multi-CA auth on `node1`), and return to
+     `3/3 controllers ready, quorum healthy`
 
 Self-cleaning: tears down QEMU processes and temp directories on exit or
 SIGINT/SIGTERM.
@@ -50,6 +52,7 @@ VM_IMAGE_NAME = "noble-server-cloudimg-amd64.img"
 NODE1_LAN_IP = "192.168.77.10"
 WORKER1_LAN_IP = "192.168.77.11"
 NODE2_LAN_IP = "192.168.77.12"
+NODE3_LAN_IP = "192.168.77.13"
 RECOVERY_PASS = "e2e-recovery-passphrase"
 
 
@@ -189,7 +192,7 @@ class QemuVm:
         if api_port is not None:
             hostfwd += f",hostfwd=tcp:127.0.0.1:{api_port}-:8443"
 
-        argv = [
+        self.argv = [
             "qemu-system-x86_64",
             "-name",
             name,
@@ -218,15 +221,21 @@ class QemuVm:
             "-device",
             f"virtio-net-pci,netdev=lan0,mac=52:54:00:56:78:{mac_suffix}",
         ]
-        log(f"starting VM {name} (ssh=127.0.0.1:{ssh_port})")
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.start()
+
+    def start(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        log(f"starting VM {self.name} (ssh=127.0.0.1:{self.ssh_port})")
         self.proc = subprocess.Popen(
-            argv,
+            self.argv,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=10)
@@ -351,27 +360,67 @@ def verify_cert_manager_live_cert(node1_ssh: int, key_path: Path) -> None:
 
 
 def wait_for_k8s_nodes_ready(
-    node1_ssh: int, key_path: Path, expected: list[str], timeout: float = 120.0
+    ssh_port: int,
+    key_path: Path,
+    expected: list[str],
+    controllers: list[str] | None = None,
+    timeout: float = 150.0,
 ) -> None:
+    controllers = controllers or []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         res = ssh_exec(
-            node1_ssh,
+            ssh_port,
             key_path,
             "sudo k3s kubectl get nodes --no-headers",
             check=False,
         )
         if res.returncode == 0:
-            ready_map: dict[str, bool] = {}
+            nodes: dict[str, tuple[str, str]] = {}
             for line in res.stdout.splitlines():
                 parts = line.split()
-                if len(parts) >= 2:
-                    ready_map[parts[0]] = parts[1] == "Ready"
-            if all(ready_map.get(name, False) for name in expected):
+                if len(parts) >= 3:
+                    nodes[parts[0]] = (parts[1], parts[2])
+            all_ready = all(
+                nodes.get(n, ("", ""))[0] == "Ready" for n in expected
+            )
+            roles_ok = all(
+                "control-plane" in nodes.get(c, ("", ""))[1]
+                and "etcd" in nodes.get(c, ("", ""))[1]
+                for c in controllers
+            )
+            if all_ready and roles_ok:
                 log(f"k3s nodes Ready:\n{res.stdout.strip()}")
                 return
         time.sleep(4)
-    raise RuntimeError(f"k3s nodes did not all reach Ready: {expected}")
+    raise RuntimeError(
+        f"k3s nodes did not reach Ready/roles ({expected}, ctrl={controllers})"
+    )
+
+
+def wait_for_status_contains(
+    bin_dir: Path,
+    cfg_dir: Path,
+    endpoint: str,
+    needle: str,
+    timeout: float = 90.0,
+) -> str:
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        res = run_clu(
+            bin_dir, cfg_dir, ["--endpoint", endpoint, "status"], check=False
+        )
+        if res.returncode == 0:
+            last = res.stdout
+            if needle in res.stdout:
+                return res.stdout
+        else:
+            last = res.stderr
+        time.sleep(4)
+    raise RuntimeError(
+        f"timed out waiting for status containing `{needle}`; last:\n{last}"
+    )
 
 
 def main() -> int:
@@ -408,7 +457,7 @@ def main() -> int:
         pubkey_path = work / "e2e_ed25519.pub"
 
         admin_cfg = work / "admin-cfg"
-        bob_cfg = work / "bob-cfg"
+        carol_cfg = work / "carol-cfg"
         init_out = work / "init-out"
         preseed = work / "preseed.toml"
         preseed.write_text(
@@ -479,65 +528,46 @@ def main() -> int:
         assert "BEGIN CERTIFICATE" not in stage1_ci
         assert (init_out / "paper-backup.txt").exists()
 
-        # Boot all 3 VMs simultaneously using the SAME secret-free Stage 1 cloud-init.
+        # Boot all 4 VMs simultaneously using the SAME secret-free Stage 1 cloud-init.
         mcast_port = find_free_port()
         node1_ssh = find_free_port()
         node1_api = find_free_port()
         worker1_ssh = find_free_port()
         node2_ssh = find_free_port()
         node2_api = find_free_port()
+        node3_ssh = find_free_port()
+        node3_api = find_free_port()
 
         iso1 = make_seed_iso(work, "node1", NODE1_LAN_IP, "10", stage1_ci)
         isow = make_seed_iso(work, "worker-1", WORKER1_LAN_IP, "11", stage1_ci)
         iso2 = make_seed_iso(work, "node2", NODE2_LAN_IP, "12", stage1_ci)
+        iso3 = make_seed_iso(work, "node3", NODE3_LAN_IP, "13", stage1_ci)
 
-        vms.append(
-            QemuVm(
-                "node1",
-                base_img,
-                work,
-                iso1,
-                node1_ssh,
-                node1_api,
-                mcast_port,
-                "10",
-                ram_mb=3072,
-            )
+        vm_node1 = QemuVm(
+            "node1", base_img, work, iso1, node1_ssh, node1_api, mcast_port, "10", ram_mb=2560
         )
-        vms.append(
-            QemuVm(
-                "worker-1",
-                base_img,
-                work,
-                isow,
-                worker1_ssh,
-                None,
-                mcast_port,
-                "11",
-                ram_mb=2048,
-            )
+        vm_worker1 = QemuVm(
+            "worker-1", base_img, work, isow, worker1_ssh, None, mcast_port, "11", ram_mb=2048
         )
-        vms.append(
-            QemuVm(
-                "node2",
-                base_img,
-                work,
-                iso2,
-                node2_ssh,
-                node2_api,
-                mcast_port,
-                "12",
-                ram_mb=2560,
-            )
+        vm_node2 = QemuVm(
+            "node2", base_img, work, iso2, node2_ssh, node2_api, mcast_port, "12", ram_mb=2560
         )
+        vm_node3 = QemuVm(
+            "node3", base_img, work, iso3, node3_ssh, node3_api, mcast_port, "13", ram_mb=2560
+        )
+        vms.extend([vm_node1, vm_worker1, vm_node2, vm_node3])
 
         wait_for_stage1_ready("node1", node1_ssh, key_path)
         wait_for_stage1_ready("worker-1", worker1_ssh, key_path)
         wait_for_stage1_ready("node2", node2_ssh, key_path)
+        wait_for_stage1_ready("node3", node3_ssh, key_path)
 
         # Wave 2: Stage 2 local-Ansible CSR bootstrap on node1.
         endpoint1 = f"https://127.0.0.1:{node1_api}"
         endpoint2 = f"https://127.0.0.1:{node2_api}"
+        endpoint3 = f"https://127.0.0.1:{node3_api}"
+        ha_endpoints = f"{endpoint1},{endpoint2},{endpoint3}"
+
         log("bootstrapping node1 via Stage 2 local-Ansible CSR ceremony")
         run_clu(
             bin_dir,
@@ -581,7 +611,7 @@ def main() -> int:
         verify_cert_manager_live_cert(node1_ssh, key_path)
 
         # Join worker-1 in single-node mode via Stage 2 local Ansible.
-        log("joining worker-1 via Stage 2 local Ansible")
+        log("joining worker-1 via Stage 2 local Ansible (single-node mode)")
         run_clu(
             bin_dir,
             admin_cfg,
@@ -606,20 +636,19 @@ def main() -> int:
                 str(bin_dir),
             ],
         )
-        wait_for_k8s_nodes_ready(node1_ssh, key_path, ["node1", "worker-1"])
+        wait_for_k8s_nodes_ready(
+            node1_ssh, key_path, ["node1", "worker-1"], controllers=["node1"]
+        )
 
-        # Verify ML-KEM-1024 WireGuard preshared key is applied on both peers.
         time.sleep(7)
         wg1 = ssh_exec(node1_ssh, key_path, "sudo wg show wg0").stdout
         wgw = ssh_exec(worker1_ssh, key_path, "sudo wg show wg0").stdout
         assert "preshared key:" in wg1, f"node1 missing WG PSK:\n{wg1}"
         assert "preshared key:" in wgw, f"worker-1 missing WG PSK:\n{wgw}"
 
-        # Cluster 0 MUST still be in single-node mode after adding a worker.
+        # Cluster 0 MUST still be single-node; controller add MUST fail.
         st_w = run_clu(bin_dir, admin_cfg, ["--endpoint", endpoint1, "status"])
         assert "HA Mode:      single-node" in st_w.stdout
-
-        # Adding a controller BEFORE `clu cluster enable-ha` MUST fail cleanly.
         blocked = run_clu(
             bin_dir,
             admin_cfg,
@@ -649,7 +678,7 @@ def main() -> int:
         assert blocked.returncode != 0, "controller add must fail in single-node"
         assert "clu cluster enable-ha" in blocked.stderr
 
-        # Flip the permanent one-way HA switch.
+        # Flip permanent one-way HA switch.
         log("flipping permanent one-way HA switch (`clu cluster enable-ha`)")
         run_clu(
             bin_dir,
@@ -665,41 +694,44 @@ def main() -> int:
             ],
         )
 
-        # Join node2 as an HA controller via Stage 2 CSR ceremony.
-        log("joining HA controller node2 via Stage 2 local-Ansible CSR ceremony")
-        run_clu(
-            bin_dir,
-            admin_cfg,
-            [
-                "--endpoint",
-                endpoint1,
-                "node",
-                "add",
-                "node2",
-                "--role",
-                "controller",
-                "--node-endpoint",
-                f"{NODE2_LAN_IP}:51820",
-                "--ssh",
-                "ubuntu@127.0.0.1",
-                "--ssh-port",
-                str(node2_ssh),
-                "--ssh-key",
-                str(key_path),
-                "--stage-bins",
-                str(bin_dir),
-                "--passphrase",
-                RECOVERY_PASS,
-            ],
-        )
+        # Upgrade 1 -> 2 (node2) and 2 -> 3 (node3).
+        for ctrl_name, ctrl_ip, ctrl_ssh in [
+            ("node2", NODE2_LAN_IP, node2_ssh),
+            ("node3", NODE3_LAN_IP, node3_ssh),
+        ]:
+            log(f"joining HA controller {ctrl_name} via Stage 2 CSR ceremony")
+            run_clu(
+                bin_dir,
+                admin_cfg,
+                [
+                    "--endpoint",
+                    endpoint1,
+                    "node",
+                    "add",
+                    ctrl_name,
+                    "--role",
+                    "controller",
+                    "--node-endpoint",
+                    f"{ctrl_ip}:51820",
+                    "--ssh",
+                    "ubuntu@127.0.0.1",
+                    "--ssh-port",
+                    str(ctrl_ssh),
+                    "--ssh-key",
+                    str(key_path),
+                    "--stage-bins",
+                    str(bin_dir),
+                    "--passphrase",
+                    RECOVERY_PASS,
+                ],
+            )
+            ssh_exec(
+                ctrl_ssh,
+                key_path,
+                "systemctl is-active ucloud-etcd ucloud-ctl k3s clud",
+            )
 
-        ssh_exec(
-            node2_ssh,
-            key_path,
-            "systemctl is-active ucloud-etcd ucloud-ctl k3s clud",
-        )
-
-        # Verify ucloud-etcd Raft has both node1 and node2.
+        # Verify all 3 controllers are voting Raft members in ucloud-etcd.
         etcd_members = ssh_exec(
             node1_ssh,
             key_path,
@@ -708,64 +740,99 @@ def main() -> int:
             "--cert=/var/lib/ucloud/ctl/etcd-client.crt "
             "--key=/var/lib/ucloud/ctl/etcd-client.key member list",
         ).stdout
-        log(f"ucloud-etcd Raft members:\n{etcd_members.strip()}")
-        assert "node1" in etcd_members and "node2" in etcd_members
-
-        # Verify all 3 Kubernetes nodes are Ready.
-        wait_for_k8s_nodes_ready(
-            node1_ssh, key_path, ["node1", "node2", "worker-1"]
+        log(f"ucloud-etcd 3-node Raft members:\n{etcd_members.strip()}")
+        for name in ("node1", "node2", "node3"):
+            assert name in etcd_members, f"{name} missing from ucloud-etcd Raft"
+        assert "true" not in etcd_members.lower(), (
+            f"unexpected unpromoted learner:\n{etcd_members}"
         )
 
-        # Verify node1-issued founding admin authenticates directly on node2!
-        st_n2 = run_clu(bin_dir, admin_cfg, ["--endpoint", endpoint2, "status"])
-        log(f"Cluster 0 HA status queried from node2:\n{st_n2.stdout}")
-        assert "HA Mode:      ha (2/2 controllers ready" in st_n2.stdout
+        # Verify all 4 k3s nodes Ready and all 3 controllers hold control-plane,etcd.
+        wait_for_k8s_nodes_ready(
+            node1_ssh,
+            key_path,
+            ["node1", "node2", "node3", "worker-1"],
+            controllers=["node1", "node2", "node3"],
+        )
 
-        # Cross-controller user enrollment + multi-CA auth:
-        # Create bob on node1, enroll bob on node2 (signed by node2's local
-        # Identity CA!), then issue bob's service cert on node1!
-        invite_file = work / "bob.invite"
+        st_3 = wait_for_status_contains(
+            bin_dir,
+            admin_cfg,
+            endpoint3,
+            "HA Mode:      ha (3/3 controllers ready, quorum healthy)",
+        )
+        log(f"3-controller HA status (queried from node3):\n{st_3}")
+        assert "Nodes:        4/4 ready" in st_3
+
+        # FAILOVER TEST: hard power off primary controller node1!
+        log("FAILOVER TEST: powering off primary controller node1!")
+        vm_node1.stop()
+
+        # Verify automatic `clu` failover past dead node1 -> node2/node3 AND
+        # heartbeat-based liveness drops ready controllers to 2/3!
+        st_degraded = wait_for_status_contains(
+            bin_dir,
+            admin_cfg,
+            ha_endpoints,
+            "HA Mode:      ha (2/3 controllers ready, quorum healthy)",
+            timeout=90.0,
+        )
+        log(f"Failover status with node1 powered off:\n{st_degraded}")
+
+        nodes_down = run_clu(
+            bin_dir, admin_cfg, ["--endpoint", ha_endpoints, "node", "list"]
+        ).stdout
+        log(f"Node list with node1 powered off:\n{nodes_down.strip()}")
+        assert any(
+            line.startswith("node1 ") and "offline" in line
+            for line in nodes_down.splitlines()
+        ), f"expected node1 offline:\n{nodes_down}"
+
+        # Verify live writes succeed on 2/3 quorum while node1 is dead:
+        # create carol via failover endpoint, enroll on node3, issue cert on node2!
+        log("verifying live writes & multi-CA auth while node1 is powered off")
+        carol_invite = work / "carol.invite"
         run_clu(
             bin_dir,
             admin_cfg,
             [
                 "--endpoint",
-                endpoint1,
+                ha_endpoints,
                 "user",
                 "add",
-                "bob",
+                "carol",
                 "--role",
                 "developer",
                 "--out",
-                str(invite_file),
+                str(carol_invite),
             ],
         )
         run_clu(
             bin_dir,
-            bob_cfg,
-            ["--endpoint", endpoint2, "enroll", str(invite_file)],
+            carol_cfg,
+            ["--endpoint", endpoint3, "enroll", str(carol_invite)],
         )
         run_clu(
             bin_dir,
-            bob_cfg,
+            carol_cfg,
             [
                 "--endpoint",
-                endpoint1,
+                endpoint2,
                 "cert",
                 "issue",
-                "demo",
+                "app",
                 "--dns",
-                "demo.bob.svc.e2e.ucloud",
+                "app.carol.svc.e2e.ucloud",
                 "--out-dir",
-                str(work / "bob-certs"),
+                str(work / "carol-certs"),
             ],
         )
         bad_cert = run_clu(
             bin_dir,
-            bob_cfg,
+            carol_cfg,
             [
                 "--endpoint",
-                endpoint1,
+                endpoint2,
                 "cert",
                 "issue",
                 "steal",
@@ -778,7 +845,35 @@ def main() -> int:
         )
         assert bad_cert.returncode != 0, "cross-namespace cert must fail"
 
-        log("ALL 3-VM LIVE KVM E2E ASSERTIONS PASSED!")
+        # Verify k3s API still healthy on node2 while node1 is powered off.
+        k8s_failover = ssh_exec(
+            node2_ssh, key_path, "sudo k3s kubectl get nodes --no-headers"
+        ).stdout
+        log(f"k3s nodes from node2 while node1 offline:\n{k8s_failover.strip()}")
+        assert "node2" in k8s_failover and "node3" in k8s_failover
+
+        # RECOVERY TEST: power node1 back on and verify clean quorum rejoin!
+        log("RECOVERY TEST: powering node1 back on and verifying Raft rejoin")
+        vm_node1.start()
+
+        st_recovered = wait_for_status_contains(
+            bin_dir,
+            admin_cfg,
+            endpoint1,
+            "HA Mode:      ha (3/3 controllers ready, quorum healthy)",
+            timeout=180.0,
+        )
+        log(f"Recovered node1 status:\n{st_recovered}")
+
+        # Verify carol (created & enrolled on node3 while node1 was powered off)
+        # replicated via ucloud-etcd Raft and authenticates directly on node1!
+        carol_st = run_clu(
+            bin_dir, carol_cfg, ["--endpoint", endpoint1, "status"]
+        )
+        assert "HA Mode:      ha (3/3 controllers ready, quorum healthy)" in carol_st.stdout
+        log("carol (enrolled on node3 while node1 was off) authenticated on recovered node1!")
+
+        log("ALL 4-VM (3-CONTROLLER HA UPGRADE + FAILOVER + RECOVERY) E2E ASSERTIONS PASSED!")
         return 0
     finally:
         cleanup()

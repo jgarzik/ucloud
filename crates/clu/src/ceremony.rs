@@ -121,11 +121,6 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
     let admin_cert = run_stage2_controller_finish(&opts.ssh, &payload, true)?
         .context("missing signed founding admin certificate from node1")?;
 
-    let ep_override = opts.endpoint_override.or_else(|| {
-        cfg.network.expose_external_api.then(|| {
-            format!("https://{}:{}", cfg.node0.endpoint, cfg.network.api_port)
-        })
-    });
     let ctx_dir = save_context(
         &manifest,
         &admin_cert,
@@ -133,7 +128,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         &cfg.admin_username,
         Role::OrgAdmin,
         &format!("u-{}", cfg.admin_username),
-        ep_override,
+        opts.endpoint_override,
     )?;
 
     println!(

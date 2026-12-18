@@ -200,25 +200,36 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
 
 async fn wait_for_ha_raft_peer(initial_cluster: &str, self_wg_ip: Ipv4Addr) {
     let self_marker = format!("{self_wg_ip}:2400");
-    let peer_addr = initial_cluster.split(',').find_map(|entry| {
-        let url = entry.split('=').nth(1)?;
-        let host_port = url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        (host_port != self_marker).then(|| host_port.to_string())
-    });
-    let Some(addr) = peer_addr else {
+    let peer_addrs: Vec<String> = initial_cluster
+        .split(',')
+        .filter_map(|entry| {
+            let url = entry.split('=').nth(1)?;
+            let host_port = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            (host_port != self_marker).then(|| host_port.to_string())
+        })
+        .collect();
+    if peer_addrs.is_empty() {
         return;
-    };
+    }
     for _ in 0..40 {
-        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-            info!(peer = %addr, "existing ucloud-etcd Raft peer reachable over wg0");
-            return;
+        for addr in &peer_addrs {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                info!(
+                    peer = %addr,
+                    "existing ucloud-etcd Raft peer reachable over wg0"
+                );
+                return;
+            }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    warn!(peer = %addr, "timed out waiting for existing etcd Raft peer over wg0");
+    warn!(
+        peers = ?peer_addrs,
+        "timed out waiting for any existing etcd Raft peer over wg0"
+    );
 }
 
 async fn start_controller_etcd_and_ctl(
@@ -293,7 +304,7 @@ async fn start_controller_etcd_and_ctl(
 }
 
 /// Promotes this controller's newly synced `ucloud-etcd` Raft learner to a full
-/// voting member via an existing leader peer over `wg0:2399`.
+/// voting member via any reachable peer over `wg0:2399`.
 async fn promote_etcd_learner(
     initial_cluster: &str,
     self_wg_ip: Ipv4Addr,
@@ -302,9 +313,9 @@ async fn promote_etcd_learner(
     client_key_pem: &str,
 ) -> Result<()> {
     let self_peer_url = format!("https://{self_wg_ip}:2400");
-    let leader_client_ep = initial_cluster
+    let peer_client_eps: Vec<String> = initial_cluster
         .split(',')
-        .find_map(|entry| {
+        .filter_map(|entry| {
             let url = entry.split('=').nth(1)?;
             if url == self_peer_url {
                 return None;
@@ -316,83 +327,97 @@ async fn promote_etcd_learner(
                 .next()?;
             Some(format!("https://{host}:2399"))
         })
-        .context("could not resolve existing etcd peer client endpoint")?;
+        .collect();
+    if peer_client_eps.is_empty() {
+        bail!("could not resolve any existing etcd peer client endpoint");
+    }
 
     let client = ucloud_api::build_mtls_client(
         ca_pem,
         client_cert_pem,
         client_key_pem,
     )?;
-    let list_url = format!("{leader_client_ep}/v3/cluster/member/list");
-    let promote_url = format!("{leader_client_ep}/v3/cluster/member/promote");
 
     let mut last_err = String::new();
     for _ in 0..45 {
-        if let Ok(resp) = client
-            .post(&list_url)
-            .json(&serde_json::json!({}))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(member) = body
-                    .get("members")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter().find(|m| {
-                            m.get("peerURLs")
-                                .and_then(serde_json::Value::as_array)
-                                .is_some_and(|urls| {
-                                    urls.iter().any(|u| {
-                                        u.as_str()
-                                            == Some(self_peer_url.as_str())
-                                    })
-                                })
-                        })
-                    })
-                {
-                    let is_learner = member
-                        .get("isLearner")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    if !is_learner {
-                        info!("ucloud-etcd member is already a voting peer");
-                        return Ok(());
-                    }
-                    let id = member
-                        .get("ID")
-                        .and_then(|v| {
-                            v.as_str()
-                                .map(str::to_string)
-                                .or_else(|| v.as_u64().map(|n| n.to_string()))
-                        })
-                        .unwrap_or_default();
-                    let prom = client
-                        .post(&promote_url)
-                        .json(&serde_json::json!({ "ID": id }))
-                        .send()
-                        .await;
-                    match prom {
-                        Ok(r) if r.status().is_success() => {
-                            info!(
-                                member_id = %id,
-                                "promoted ucloud-etcd learner to voting Raft member"
-                            );
-                            return Ok(());
-                        }
-                        Ok(r) => {
-                            last_err = r.text().await.unwrap_or_default();
-                        }
-                        Err(e) => {
-                            last_err = e.to_string();
-                        }
-                    }
-                }
+        for peer_ep in &peer_client_eps {
+            match try_promote_via_peer(&client, peer_ep, &self_peer_url).await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(msg) => last_err = msg,
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     bail!("timed out promoting ucloud-etcd learner ({last_err})")
+}
+
+async fn try_promote_via_peer(
+    client: &reqwest::Client,
+    peer_ep: &str,
+    self_peer_url: &str,
+) -> std::result::Result<bool, String> {
+    let list_url = format!("{peer_ep}/v3/cluster/member/list");
+    let promote_url = format!("{peer_ep}/v3/cluster/member/promote");
+
+    let resp = client
+        .post(&list_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let body = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(member) = body
+        .get("members")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|m| {
+                m.get("peerURLs")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|urls| {
+                        urls.iter().any(|u| u.as_str() == Some(self_peer_url))
+                    })
+            })
+        })
+    else {
+        return Ok(false);
+    };
+
+    let is_learner = member
+        .get("isLearner")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !is_learner {
+        info!("ucloud-etcd member is already a voting peer");
+        return Ok(true);
+    }
+    let id = member
+        .get("ID")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    let prom = client
+        .post(&promote_url)
+        .json(&serde_json::json!({ "ID": id }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if prom.status().is_success() {
+        info!(
+            member_id = %id,
+            peer = %peer_ep,
+            "promoted ucloud-etcd learner to voting Raft member"
+        );
+        return Ok(true);
+    }
+    Err(prom.text().await.unwrap_or_default())
 }
 
 fn start_controller_k3s(

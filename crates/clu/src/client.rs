@@ -31,15 +31,38 @@ impl CluClient {
 
     pub fn endpoints(&self) -> Vec<String> {
         if let Some(ep) = &self.endpoint_override {
-            return vec![ep.trim_end_matches('/').to_string()];
+            let list: Vec<String> = ep
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
         }
-        self.ctx
+        // Prefer external/routable endpoints before overlay IPs so off-WG
+        // workstations fail over quickly across HA controllers while keeping
+        // WireGuard endpoints as fallbacks.
+        let wg_ips: Vec<String> = self
+            .ctx
             .manifest
             .bootstrap_cache
-            .cluster0_endpoints
+            .wireguard_peers
             .iter()
-            .map(|e| e.trim_end_matches('/').to_string())
-            .collect()
+            .map(|p| p.wireguard_ip.to_string())
+            .collect();
+        let mut external = Vec::new();
+        let mut overlay = Vec::new();
+        for raw in &self.ctx.manifest.bootstrap_cache.cluster0_endpoints {
+            let clean = raw.trim_end_matches('/').to_string();
+            if wg_ips.iter().any(|ip| clean.contains(ip)) {
+                overlay.push(clean);
+            } else {
+                external.push(clean);
+            }
+        }
+        external.extend(overlay);
+        external
     }
 
     pub async fn get_json<T: DeserializeOwned>(
@@ -53,6 +76,11 @@ impl CluClient {
             match http.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     return Ok(resp.json::<T>().await?);
+                }
+                Ok(resp) if is_failover_status(resp.status()) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    last_err = format!("{url} returned {status}: {body}");
                 }
                 Ok(resp) => {
                     let status = resp.status();
@@ -80,6 +108,11 @@ impl CluClient {
                 Ok(resp) if resp.status().is_success() => {
                     return Ok(resp.json::<T>().await?);
                 }
+                Ok(resp) if is_failover_status(resp.status()) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = format!("{url} returned {status}: {text}");
+                }
                 Ok(resp) => {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
@@ -104,6 +137,11 @@ impl CluClient {
             match http.post(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     return Ok(resp.json::<T>().await?);
+                }
+                Ok(resp) if is_failover_status(resp.status()) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = format!("{url} returned {status}: {text}");
                 }
                 Ok(resp) => {
                     let status = resp.status();
@@ -138,4 +176,13 @@ impl CluClient {
         )
         .map_err(Into::into)
     }
+}
+
+fn is_failover_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
 }
