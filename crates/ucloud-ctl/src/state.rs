@@ -326,6 +326,23 @@ impl AppState {
         Ok(psks)
     }
 
+    /// Deletes all stored WireGuard preshared keys referencing `peer_id`
+    /// (both outgoing `/ucloud/psks/<peer_id>/*` and incoming `/*/<peer_id>`).
+    pub async fn delete_peer_psks_for_peer(
+        &self,
+        peer_id: &NodeId,
+    ) -> Result<(), CtlError> {
+        let rows = self.store().list_prefix("/ucloud/psks/").await?;
+        let needle_out = format!("/ucloud/psks/{peer_id}/");
+        let needle_in = format!("/{peer_id}");
+        for (key, _) in rows {
+            if key.starts_with(&needle_out) || key.ends_with(&needle_in) {
+                let _ = self.store().delete(&key).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Refreshes and re-signs the Global Manifest Bootstrap Cache with the
     /// latest active WireGuard peers and controller API endpoints.
     pub async fn refresh_manifest_cache(

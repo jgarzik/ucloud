@@ -48,7 +48,7 @@ use uuid::Uuid;
 use crate::acme;
 use crate::k8s::{
     issue_user_kubeconfig_token, probe_k8s_health, reconcile_user_namespace,
-    render_kubeconfig_yaml, revoke_user_k8s_access,
+    render_kubeconfig_yaml, revoke_user_k8s_access, uncordon_k8s_node,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -827,6 +827,7 @@ async fn revoke_user(
                 &dev,
             )
             .await?;
+            let _ = state.delete_peer_psks_for_peer(&dev.device_id).await;
             wg_changed = true;
         }
     }
@@ -1006,6 +1007,7 @@ async fn revoke_wg_device(
     dev.revoked = true;
     dev.revoked_at = Some(Utc::now());
     put_json(state.store(), &key, &dev).await?;
+    let _ = state.delete_peer_psks_for_peer(&dev.device_id).await;
     let _ = state.refresh_manifest_cache().await?;
 
     Ok(Json(RevokeResponse {
@@ -1445,7 +1447,21 @@ async fn resume_maintenance(
     if req.clear_locks {
         let locks = list_reboot_locks(&state).await?;
         for lock in locks {
+            let _ =
+                uncordon_k8s_node(state.kubeconfig(), &lock.hostname).await;
             let _ = state.store().delete(&lock_key(&lock.node_id)).await;
+            let node_key = format!("/ucloud/nodes/{}", lock.node_id);
+            if let Some(mut node) =
+                get_json::<NodeRecord>(state.store(), &node_key).await?
+            {
+                node.cordoned = false;
+                node.reboot_requested_at = None;
+                node.reboot_force = false;
+                if node.state == NodeState::Draining {
+                    node.state = NodeState::Ready;
+                }
+                put_json(state.store(), &node_key, &node).await?;
+            }
         }
     }
     Ok(Json(maint_state))
@@ -1466,6 +1482,7 @@ async fn revoke_node(
     node.state = NodeState::Revoked;
     put_json(state.store(), &key, &node).await?;
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
+    let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
     let _ = state.refresh_manifest_cache().await?;
 
     Ok(Json(RevokeResponse {
@@ -2527,6 +2544,19 @@ mod tests {
             .unwrap()
     }
 
+    async fn resume_maint(srv: &TestServer, clear_locks: bool) {
+        let _: MaintenanceState = srv
+            .admin
+            .post(format!("{}/v1/maintenance/resume", srv.base))
+            .json(&ResumeMaintenanceRequest { clear_locks })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn maintenance_endpoints_enforce_rbac_and_manual_reboot_schedule() {
         let srv = spawn_test_server().await;
@@ -2595,16 +2625,7 @@ mod tests {
         assert!(!hb_paused.reboot_lease_granted);
 
         // Resume -> next heartbeat grants the reboot lease!
-        let _: MaintenanceState = srv
-            .admin
-            .post(format!("{}/v1/maintenance/resume", srv.base))
-            .json(&ResumeMaintenanceRequest { clear_locks: false })
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        resume_maint(&srv, false).await;
         let hb_go = send_reboot_hb(&srv, &node0_id, "boot-1", true).await;
         assert!(hb_go.reboot_lease_granted);
         assert!(hb_go.reboot_lock_id.is_some());
@@ -2619,5 +2640,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status.active_locks.len(), 1);
+
+        // Resuming with clear_locks must delete the lock AND uncordon the node.
+        resume_maint(&srv, true).await;
+        let nodes_after: Vec<NodeRecord> = srv
+            .admin
+            .get(format!("{}/v1/nodes", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let n0 = nodes_after.iter().find(|n| n.node_id == node0_id).unwrap();
+        assert!(!n0.cordoned);
+        assert!(n0.reboot_requested_at.is_none());
     }
 }

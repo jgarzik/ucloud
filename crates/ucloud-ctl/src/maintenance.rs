@@ -60,30 +60,28 @@ pub async fn evaluate_reboot_for_heartbeat(
     now: DateTime<Utc>,
     timeout_secs: i64,
 ) -> Result<RebootDecision, CtlError> {
-    let _guard = state.maintenance_guard().lock().await;
+    let guard = state.maintenance_guard().lock().await;
     let node_lock_key = lock_key(&node.node_id);
 
     // 1. Check if this node already holds an active reboot lock.
     if let Some(lock) =
         get_json::<RebootLockRecord>(state.store(), &node_lock_key).await?
     {
-        return handle_existing_lock(state, node, &lock, k3s_ready).await;
+        drop(guard);
+        return handle_existing_lock(state, node, &lock, k3s_ready, now).await;
     }
 
     // 2. Run circuit breaker across all active reboot locks.
     let mut maint_state = load_maintenance_state(state).await?;
     let active_locks = list_reboot_locks(state).await?;
-    if check_circuit_breaker(
+    let _ = check_circuit_breaker(
         state,
         &active_locks,
         &mut maint_state,
         now,
         timeout_secs,
     )
-    .await?
-    {
-        // Maintenance was just paused by the circuit breaker.
-    }
+    .await?;
 
     // 3. Determine whether this node is eligible to reboot right now.
     let policy = &state.config().maintenance;
@@ -107,6 +105,7 @@ pub async fn evaluate_reboot_for_heartbeat(
     let ha_mode = manifest.authoritative.governance.ha_mode;
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
+    let max_concurrent = usize::from(policy.max_concurrent_nodes.max(1));
 
     if !passes_safety_gates(
         state,
@@ -114,7 +113,7 @@ pub async fn evaluate_reboot_for_heartbeat(
         &all_nodes,
         &active_locks,
         ha_mode,
-        usize::from(policy.max_concurrent_nodes.max(1)),
+        max_concurrent,
         now,
     ) {
         return Ok(RebootDecision {
@@ -123,16 +122,27 @@ pub async fn evaluate_reboot_for_heartbeat(
         });
     }
 
-    // 5. Acquire lock, cordon/drain node, and transition to Rebooting.
-    acquire_drain_and_grant(
+    // 5. Claim durable Draining lock under guard, then release guard BEFORE
+    //    running kubectl cordon/drain so other nodes' heartbeats are never
+    //    blocked across long drains.
+    let Some(lock) = try_claim_draining_lock(
         state,
         node,
-        &all_nodes,
-        usize::from(policy.max_concurrent_nodes.max(1)),
+        max_concurrent,
         now,
         explicit_request,
     )
-    .await
+    .await?
+    else {
+        return Ok(RebootDecision {
+            lease_granted: false,
+            lock_id: None,
+        });
+    };
+    drop(guard);
+
+    drain_and_grant_lease(state, node, &all_nodes, lock, explicit_request)
+        .await
 }
 
 async fn handle_existing_lock(
@@ -140,6 +150,7 @@ async fn handle_existing_lock(
     node: &mut NodeRecord,
     lock: &RebootLockRecord,
     k3s_ready: bool,
+    now: DateTime<Utc>,
 ) -> Result<RebootDecision, CtlError> {
     if lock.phase == RebootPhase::Draining {
         node.state = NodeState::Draining;
@@ -152,7 +163,12 @@ async fn handle_existing_lock(
 
     let boot_changed = match (&lock.pre_reboot_boot_id, &node.boot_id) {
         (Some(before), Some(after)) => before != after,
-        (None, _) => !node.reboot_required,
+        (None, _) => {
+            !node.reboot_required
+                && lock
+                    .reboot_issued_at
+                    .is_some_and(|t| (now - t).num_seconds() > 15)
+        }
         (Some(_), None) => false,
     };
 
@@ -281,22 +297,21 @@ fn passes_safety_gates(
     true
 }
 
-async fn acquire_drain_and_grant(
+async fn try_claim_draining_lock(
     state: &AppState,
-    node: &mut NodeRecord,
-    all_nodes: &[NodeRecord],
+    node: &NodeRecord,
     max_concurrent: usize,
     now: DateTime<Utc>,
     explicit_request: bool,
-) -> Result<RebootDecision, CtlError> {
+) -> Result<Option<RebootLockRecord>, CtlError> {
     let lock_id = Uuid::now_v7().to_string();
     let reason = if explicit_request {
         "admin-requested reboot".to_string()
     } else {
         "unattended security update (/var/run/reboot-required)".to_string()
     };
-    let mut lock = RebootLockRecord {
-        lock_id: lock_id.clone(),
+    let lock = RebootLockRecord {
+        lock_id,
         node_id: node.node_id.clone(),
         hostname: node.hostname.clone(),
         role: node.role,
@@ -328,12 +343,19 @@ async fn acquire_drain_and_grant(
             .any(|l| l.node_id == node.node_id);
     if lost_ctrl_race || lost_conc_race {
         let _ = state.store().delete(&key).await;
-        return Ok(RebootDecision {
-            lease_granted: false,
-            lock_id: None,
-        });
+        return Ok(None);
     }
+    Ok(Some(lock))
+}
 
+async fn drain_and_grant_lease(
+    state: &AppState,
+    node: &mut NodeRecord,
+    all_nodes: &[NodeRecord],
+    mut lock: RebootLockRecord,
+    explicit_request: bool,
+) -> Result<RebootDecision, CtlError> {
+    let key = lock_key(&node.node_id);
     // Cordon, and drain on multi-node clusters (single-node clusters have no
     // peer node to reschedule pods onto, so cordoning avoids PDB deadlock).
     let active_node_count = all_nodes
@@ -362,6 +384,9 @@ async fn acquire_drain_and_grant(
         let _ = uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
         let _ = state.store().delete(&key).await;
         node.cordoned = false;
+        if explicit_request && !node.reboot_force {
+            node.reboot_requested_at = None;
+        }
         return Ok(RebootDecision {
             lease_granted: false,
             lock_id: None,
@@ -374,6 +399,7 @@ async fn acquire_drain_and_grant(
 
     node.state = NodeState::Draining;
     node.cordoned = true;
+    let lock_id = lock.lock_id;
     info!(
         node = %node.hostname,
         lock_id = %lock_id,

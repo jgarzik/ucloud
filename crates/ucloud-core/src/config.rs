@@ -300,6 +300,7 @@ impl ClusterConfig {
         validate_endpoint(&self.node0.endpoint)?;
         validate_cidrs(&self.network)?;
         validate_pki_policy(&self.pki)?;
+        validate_maintenance_policy(&self.maintenance)?;
         Ok(())
     }
 
@@ -402,6 +403,29 @@ fn validate_pki_policy(pki: &PkiPolicy) -> Result<(), CoreError> {
     }
 }
 
+fn validate_maintenance_policy(
+    policy: &MaintenancePolicy,
+) -> Result<(), CoreError> {
+    if policy.max_concurrent_nodes == 0 {
+        return Err(CoreError::InvalidConfig(
+            "maintenance.max_concurrent_nodes must be >= 1".to_string(),
+        ));
+    }
+    let w = policy.window_utc.trim();
+    if w.eq_ignore_ascii_case("always") || w == "00:00-24:00" {
+        return Ok(());
+    }
+    let valid = w.split_once('-').is_some_and(|(s, e)| {
+        parse_hhmm(s).is_some() && parse_hhmm(e).is_some()
+    });
+    if !valid {
+        return Err(CoreError::InvalidConfig(format!(
+            "maintenance.window_utc `{w}` must be `HH:MM-HH:MM` or `always`"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +492,15 @@ mod tests {
             ..MaintenancePolicy::default()
         };
         assert!(always.is_in_window(t_out));
+
+        let mut bad_win =
+            ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
+        bad_win.maintenance.window_utc = "3am-5am".to_string();
+        assert!(bad_win.validate().is_err());
+
+        let mut zero_conc =
+            ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
+        zero_conc.maintenance.max_concurrent_nodes = 0;
+        assert!(zero_conc.validate().is_err());
     }
 }

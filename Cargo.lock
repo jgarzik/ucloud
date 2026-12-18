@@ -516,6 +516,7 @@ dependencies = [
  "ucloud-ctl",
  "ucloud-manifest",
  "ucloud-pki",
+ "zeroize",
 ]
 
 [[package]]

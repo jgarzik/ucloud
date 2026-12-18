@@ -11,6 +11,7 @@ use ucloud_api::{
 };
 use ucloud_core::{NodeId, WgDeviceRecord, WireGuardPeer};
 use ucloud_pki::{PqPskKeypair, WireGuardKeypair};
+use zeroize::Zeroize;
 
 use crate::client::CluClient;
 use crate::context::{load_active_context, write_mode};
@@ -26,6 +27,12 @@ pub struct LocalWgState {
     pub public_key_b64: String,
     pub interface_name: String,
     pub config_path: PathBuf,
+}
+
+impl Drop for LocalWgState {
+    fn drop(&mut self) {
+        self.private_key_b64.zeroize();
+    }
 }
 
 pub fn load_local_wg_state(ctx_dir: &Path) -> Option<LocalWgState> {
@@ -86,7 +93,7 @@ pub async fn cmd_wg_config(
 
     let (priv_key, pub_key) = match load_local_wg_state(&ctx_dir) {
         Some(prev) if prev.device_name == dev_name => {
-            (prev.private_key_b64, prev.public_key_b64)
+            (prev.private_key_b64.clone(), prev.public_key_b64.clone())
         }
         _ => {
             let kp = WireGuardKeypair::generate();
@@ -353,9 +360,8 @@ fn run_privileged_output(bin: &str, args: &[&str]) -> Result<String> {
 }
 
 fn running_as_root() -> bool {
-    std::env::var("USER").is_ok_and(|u| u == "root")
-        || Command::new("id")
-            .arg("-u")
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
 }
