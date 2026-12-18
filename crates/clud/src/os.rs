@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
@@ -16,8 +16,33 @@ use ucloud_core::{
 #[derive(Debug, Clone)]
 pub struct FirewallSpec {
     pub wireguard_port: u16,
+    pub api_port: u16,
     pub expose_api_port: Option<u16>,
+    pub expose_public_ingress: bool,
     pub allow_breakglass_ssh: bool,
+    pub controller_wg_ips: Vec<Ipv4Addr>,
+    pub cluster_node_wg_ips: Vec<Ipv4Addr>,
+}
+
+/// Extracts `(controller_wg_ips, cluster_node_wg_ips)` from Global Manifest
+/// WireGuard peers, excluding workstation devices (`is_workstation == true`).
+pub fn firewall_peer_sets(
+    peers: &[WireGuardPeer],
+) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let mut controllers = BTreeSet::new();
+    let mut nodes = BTreeSet::new();
+    for p in peers {
+        if !p.is_workstation {
+            nodes.insert(p.wireguard_ip);
+            if p.is_relay {
+                controllers.insert(p.wireguard_ip);
+            }
+        }
+    }
+    (
+        controllers.into_iter().collect(),
+        nodes.into_iter().collect(),
+    )
 }
 
 /// Pluggable host OS driver trait.
@@ -303,18 +328,70 @@ pub fn install_k3s_wg_dropin(service_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Renders a deny-by-default nftables ruleset confining k3s/etcd/kubelet
-/// strictly to `wg0`.
+fn format_ipv4_set(ips: &[Ipv4Addr]) -> Option<String> {
+    let uniq: BTreeSet<Ipv4Addr> = ips.iter().copied().collect();
+    if uniq.is_empty() {
+        return None;
+    }
+    let joined = uniq
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("{{ {joined} }}"))
+}
+
+fn format_port_set(ports: &[u16]) -> String {
+    let uniq: BTreeSet<u16> = ports.iter().copied().collect();
+    let joined = uniq
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {joined} }}")
+}
+
+/// Renders a least-privilege, deny-by-default nftables ruleset:
+/// - Public/LAN NICs accept only WireGuard (+ optional external API, public
+///   ingress 80/443, and rate-limited break-glass SSH).
+/// - On `wg0`, `ucloud-etcd` (2399/2400) and `k3s` etcd (2379/2380) are
+///   restricted strictly to controller WireGuard IPs; kubelet (10250) and
+///   Flannel VXLAN (8472/udp) are restricted strictly to cluster nodes.
+/// - Workstation `wg0` peers can reach only `k3s` (6443), `ucloud-ctl`,
+///   internal ingress (80/443), and ping.
+/// - Pods (`cni0`, `flannel.1`) can reach only host DNS (53), `k3s` (6443),
+///   ACME (`api_port`), and ingress (80/443), and are blocked from host SSH,
+///   etcd, kubelet, and IPv4/IPv6 cloud IMDS.
 pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
-    let ssh_rule = if spec.allow_breakglass_ssh {
-        "        tcp dport 22 ct state new limit rate 15/minute burst 15 packets accept\n"
-            .to_string()
-    } else {
-        String::new()
+    let wg_general_ports = format_port_set(&[80, 443, 6443, spec.api_port]);
+    let pod_tcp_ports = format_port_set(&[53, 80, 443, 6443, spec.api_port]);
+
+    let ctrl_rule = match format_ipv4_set(&spec.controller_wg_ips) {
+        Some(set) => format!(
+            "        iifname \"wg0\" ip saddr {set} tcp dport {{ 2379, 2380, 2399, 2400 }} accept\n"
+        ),
+        None => String::new(),
+    };
+    let node_rules = match format_ipv4_set(&spec.cluster_node_wg_ips) {
+        Some(set) => format!(
+            "        iifname \"wg0\" ip saddr {set} udp dport 8472 accept\n\
+             \x20       iifname \"wg0\" ip saddr {set} tcp dport 10250 accept\n"
+        ),
+        None => String::new(),
     };
     let api_rule = match spec.expose_api_port {
         Some(port) => format!("        tcp dport {port} accept\n"),
         None => String::new(),
+    };
+    let ingress_rule = if spec.expose_public_ingress {
+        "        tcp dport { 80, 443 } accept\n"
+    } else {
+        ""
+    };
+    let ssh_rule = if spec.allow_breakglass_ssh {
+        "        tcp dport 22 ct state new limit rate 15/minute burst 15 packets accept\n"
+    } else {
+        ""
     };
 
     format!(
@@ -328,15 +405,21 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
                  icmp type echo-request limit rate 5/second accept\n\
                  icmpv6 type {{ echo-request, nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert }} accept\n\
                  udp dport {wg_port} accept\n\
-                 iifname \"wg0\" accept\n\
-                 iifname \"cni0\" accept\n\
-                 iifname \"flannel.1\" accept\n\
+                 iifname \"wg0\" icmp type echo-request accept\n\
+                 iifname \"wg0\" tcp dport {wg_general_ports} accept\n\
+         {ctrl_rule}\
+         {node_rules}\
+                 iifname {{ \"cni0\", \"flannel.1\" }} udp dport 53 accept\n\
+                 iifname {{ \"cni0\", \"flannel.1\" }} tcp dport {pod_tcp_ports} accept\n\
+                 iifname {{ \"cni0\", \"flannel.1\" }} drop\n\
          {api_rule}\
+         {ingress_rule}\
          {ssh_rule}\
              }}\n\
              chain forward {{\n\
                  type filter hook forward priority 0; policy accept;\n\
                  iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
+                 iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
              }}\n\
              chain output {{\n\
                  type filter hook output priority 0; policy accept;\n\
@@ -506,16 +589,78 @@ mod tests {
     fn renders_deny_by_default_nftables_and_wg_conf() {
         let rules = render_nftables_rules(&FirewallSpec {
             wireguard_port: 51820,
+            api_port: 8443,
             expose_api_port: Some(8443),
+            expose_public_ingress: false,
             allow_breakglass_ssh: false,
+            controller_wg_ips: vec![
+                Ipv4Addr::new(10, 90, 0, 1),
+                Ipv4Addr::new(10, 90, 0, 2),
+            ],
+            cluster_node_wg_ips: vec![
+                Ipv4Addr::new(10, 90, 0, 1),
+                Ipv4Addr::new(10, 90, 0, 2),
+                Ipv4Addr::new(10, 90, 0, 3),
+            ],
         });
         assert!(rules.contains("policy drop;"));
         assert!(rules.contains("169.254.169.254 drop"));
+        assert!(rules.contains("fd00:ec2::254 drop"));
         assert!(rules.contains("udp dport 51820 accept"));
         assert!(rules.contains("tcp dport 8443 accept"));
         assert!(!rules.contains("tcp dport 22"));
+        assert!(!rules.contains("iifname \"wg0\" accept"));
+        assert!(!rules.contains("iifname \"cni0\" accept"));
+        assert!(rules.contains(
+            "iifname \"wg0\" ip saddr { 10.90.0.1, 10.90.0.2 } \
+             tcp dport { 2379, 2380, 2399, 2400 } accept"
+        ));
+        assert!(rules.contains(
+            "iifname \"wg0\" ip saddr { 10.90.0.1, 10.90.0.2, 10.90.0.3 } \
+             tcp dport 10250 accept"
+        ));
+        assert!(rules.contains("iifname { \"cni0\", \"flannel.1\" } drop"));
 
         let peer_id = NodeId::new();
+        let ws_id = NodeId::new();
+        let (ctrls, nodes) = firewall_peer_sets(&[
+            WireGuardPeer {
+                node_id: NodeId::new(),
+                hostname: "node1".to_string(),
+                public_key: "K1".to_string(),
+                preshared_key_id: None,
+                wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+                endpoint: None,
+                is_relay: true,
+                is_workstation: false,
+            },
+            WireGuardPeer {
+                node_id: peer_id.clone(),
+                hostname: "worker-1".to_string(),
+                public_key: "K2".to_string(),
+                preshared_key_id: None,
+                wireguard_ip: Ipv4Addr::new(10, 90, 0, 2),
+                endpoint: None,
+                is_relay: false,
+                is_workstation: false,
+            },
+            WireGuardPeer {
+                node_id: ws_id,
+                hostname: "bob-laptop".to_string(),
+                public_key: "K3".to_string(),
+                preshared_key_id: None,
+                wireguard_ip: Ipv4Addr::new(10, 90, 0, 5),
+                endpoint: None,
+                is_relay: false,
+                is_workstation: true,
+            },
+        ]);
+        assert_eq!(ctrls, vec![Ipv4Addr::new(10, 90, 0, 1)]);
+        assert_eq!(
+            nodes,
+            vec![Ipv4Addr::new(10, 90, 0, 1), Ipv4Addr::new(10, 90, 0, 2)]
+        );
+
         let mut psks = BTreeMap::new();
         psks.insert(peer_id.clone(), "PQPSK_TEST_BASE64".to_string());
         let wg = render_wg_quick_conf(
@@ -531,6 +676,7 @@ mod tests {
                 wireguard_ip: Ipv4Addr::new(10, 90, 0, 2),
                 endpoint: Some("192.168.77.11:51820".to_string()),
                 is_relay: false,
+                is_workstation: false,
             }],
             &psks,
         );

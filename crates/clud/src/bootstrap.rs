@@ -13,8 +13,8 @@ use ucloud_pki::K3sCaBundle;
 
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    install_k3s_wg_dropin, run_cmd, write_file_mode, FirewallSpec, OsDriver,
-    UbuntuLtsDriver,
+    firewall_peer_sets, install_k3s_wg_dropin, run_cmd, write_file_mode,
+    FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
 
 const ETCD_VERSION: &str = "v3.5.17";
@@ -147,14 +147,20 @@ fn configure_node0_host(
         &empty_psks,
     )?;
 
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&bundle.manifest.bootstrap_cache.wireguard_peers);
     driver.apply_firewall(&FirewallSpec {
         wireguard_port: bundle.config.network.wireguard_port,
+        api_port: bundle.config.network.api_port,
         expose_api_port: bundle
             .config
             .network
             .expose_external_api
             .then_some(bundle.config.network.api_port),
+        expose_public_ingress: bundle.config.network.expose_public_ingress,
         allow_breakglass_ssh: bundle.config.node0.keep_breakglass_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
     })
 }
 
@@ -223,10 +229,12 @@ pub fn setup_ucloud_etcd_unit(
            --initial-cluster={cluster} \\\n\
            --initial-cluster-state={state} \\\n\
            --client-cert-auth=true \\\n\
+           --client-cert-allowed-cn=ucloud-etcd-client \\\n\
            --trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
            --cert-file=/var/lib/ucloud/etcd/tls/server.crt \\\n\
            --key-file=/var/lib/ucloud/etcd/tls/server.key \\\n\
            --peer-client-cert-auth=true \\\n\
+           --peer-client-cert-allowed-cn=ucloud-etcd-peer \\\n\
            --peer-trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
            --peer-cert-file=/var/lib/ucloud/etcd/tls/peer.crt \\\n\
            --peer-key-file=/var/lib/ucloud/etcd/tls/peer.key\n\
@@ -691,6 +699,14 @@ fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
         wireguard_private_key: bundle.node0_wg_private_key.clone(),
         peer_psks: BTreeMap::new(),
         applied_maintenance_policy: Some(bundle.config.maintenance.clone()),
+        api_port: bundle.config.network.api_port,
+        expose_api_port: bundle
+            .config
+            .network
+            .expose_external_api
+            .then_some(bundle.config.network.api_port),
+        expose_public_ingress: bundle.config.network.expose_public_ingress,
+        allow_breakglass_ssh: bundle.config.node0.keep_breakglass_ssh,
     };
     write_file_mode(
         &node_dir.join("state.json"),

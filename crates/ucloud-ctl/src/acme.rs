@@ -10,13 +10,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ucloud_api::AcmeDirectory;
-use ucloud_core::IssuedCertRecord;
+use ucloud_core::{IssuedCertRecord, NodeRecord, NodeState};
 use ucloud_pki::{sign_infra_csr, InfraCertRequest};
 use uuid::Uuid;
 
 use crate::server::PeerSocketAddr;
 use crate::state::AppState;
-use crate::store::{get_json, put_json};
+use crate::store::{get_json, list_json, put_json};
 use crate::CtlError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,30 +28,47 @@ struct AcmeOrder {
 }
 
 /// Enforces that ACME endpoints are reachable only from cluster-internal
-/// addresses (loopback, WireGuard overlay, or pod CIDR) — never the public
-/// or external LAN interface.
-fn ensure_internal_acme_peer(
+/// infrastructure (loopback, pod CIDR, or active cluster node WireGuard IPs)
+/// — never public/LAN interfaces or workstation WireGuard devices.
+async fn ensure_internal_acme_peer(
     state: &AppState,
     peer: &PeerSocketAddr,
 ) -> Result<(), CtlError> {
     let ip = peer.0.ip();
-    if is_internal_cluster_ip(state, ip) {
+    if is_internal_acme_ip(state, ip).await? {
         return Ok(());
     }
     Err(CtlError::Forbidden(format!(
-        "ACME endpoint is restricted to internal cluster networks (got {ip})"
+        "ACME endpoint is restricted to cluster nodes and pod networks \
+         (rejected {ip})"
     )))
 }
 
-pub fn is_internal_cluster_ip(state: &AppState, ip: IpAddr) -> bool {
+pub async fn is_internal_acme_ip(
+    state: &AppState,
+    ip: IpAddr,
+) -> Result<bool, CtlError> {
     if ip.is_loopback() {
-        return true;
+        return Ok(true);
     }
-    if let IpAddr::V4(v4) = ip {
-        let net = &state.config().network;
-        return net.wireguard_cidr.contains(&v4) || net.pod_cidr.contains(&v4);
+    let IpAddr::V4(v4) = ip else {
+        return Ok(false);
+    };
+    let net = &state.config().network;
+    if net.pod_cidr.contains(&v4) {
+        return Ok(true);
     }
-    false
+    if net.wireguard_cidr.contains(&v4) {
+        // Allow only registered active cluster nodes (controllers/workers),
+        // never workstation WireGuard peers (`WgDeviceRecord`).
+        let nodes: Vec<NodeRecord> =
+            list_json(state.store(), "/ucloud/nodes/").await?;
+        let is_cluster_node = nodes
+            .iter()
+            .any(|n| n.state != NodeState::Revoked && n.wireguard_ip == v4);
+        return Ok(is_cluster_node);
+    }
+    Ok(false)
 }
 
 /// Validates an ACME DNS identifier: must reside under `.<org_domain>` or
@@ -95,7 +112,7 @@ pub async fn directory(
     Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<AcmeDirectory>, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let base = external_base_url(&state, &headers);
     Ok(Json(AcmeDirectory {
         new_nonce: format!("{base}/acme/new-nonce"),
@@ -109,7 +126,7 @@ pub async fn new_nonce(
     Extension(peer): Extension<PeerSocketAddr>,
     method: axum::http::Method,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let nonce = fresh_nonce();
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&nonce) {
@@ -130,7 +147,7 @@ pub async fn new_account(
     headers: HeaderMap,
     body: String,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let payload = decode_jws_payload(&body).unwrap_or_else(|_| json!({}));
     let base = external_base_url(&state, &headers);
     let acct_id = "ucloud-default-acct";
@@ -165,7 +182,7 @@ pub async fn get_account(
     headers: HeaderMap,
     Path(acct_id): Path<String>,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let base = external_base_url(&state, &headers);
     Ok((
         StatusCode::OK,
@@ -183,7 +200,7 @@ pub async fn new_order(
     headers: HeaderMap,
     body: String,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let payload = decode_jws_payload(&body)?;
     let org_domain = &state.config().org_domain;
 
@@ -248,7 +265,7 @@ pub async fn get_order(
     headers: HeaderMap,
     Path(order_id): Path<String>,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let order: AcmeOrder =
         get_json(state.store(), &format!("/ucloud/acme/orders/{order_id}"))
             .await?
@@ -282,7 +299,7 @@ pub async fn finalize_order(
     Path(order_id): Path<String>,
     body: String,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let key = format!("/ucloud/acme/orders/{order_id}");
     let mut order: AcmeOrder =
         get_json(state.store(), &key).await?.ok_or_else(|| {
@@ -362,7 +379,7 @@ pub async fn get_cert(
     Extension(peer): Extension<PeerSocketAddr>,
     Path(order_id): Path<String>,
 ) -> Result<impl IntoResponse, CtlError> {
-    ensure_internal_acme_peer(&state, &peer)?;
+    ensure_internal_acme_peer(&state, &peer).await?;
     let order: AcmeOrder =
         get_json(state.store(), &format!("/ucloud/acme/orders/{order_id}"))
             .await?

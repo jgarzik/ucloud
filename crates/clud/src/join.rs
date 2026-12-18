@@ -12,8 +12,8 @@ use ucloud_pki::{generate_p384_csr, PqPskKeypair, WireGuardKeypair};
 use crate::bootstrap::install_clud_service;
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    install_k3s_wg_dropin, run_cmd, write_file_mode, FirewallSpec, OsDriver,
-    UbuntuLtsDriver,
+    firewall_peer_sets, install_k3s_wg_dropin, run_cmd, write_file_mode,
+    FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
 
 /// Joins a worker node to Cluster 0 using a signed single-use `NodeJoinBundle`.
@@ -52,10 +52,16 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         &peer_psks,
     )?;
 
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&bundle.manifest.bootstrap_cache.wireguard_peers);
     driver.apply_firewall(&FirewallSpec {
         wireguard_port: bundle.wireguard_port,
+        api_port: 8443,
         expose_api_port: None,
+        expose_public_ingress: false,
         allow_breakglass_ssh: bundle.keep_breakglass_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
     })?;
 
     let capabilities = driver.collect_capabilities();
@@ -89,6 +95,17 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         &joined.wireguard_peers,
         &peer_psks,
     )?;
+    let (joined_ctrls, joined_nodes) =
+        firewall_peer_sets(&joined.wireguard_peers);
+    driver.apply_firewall(&FirewallSpec {
+        wireguard_port: bundle.wireguard_port,
+        api_port: 8443,
+        expose_api_port: None,
+        expose_public_ingress: false,
+        allow_breakglass_ssh: bundle.keep_breakglass_ssh,
+        controller_wg_ips: joined_ctrls,
+        cluster_node_wg_ips: joined_nodes,
+    })?;
 
     persist_joined_node(
         &bundle,
@@ -143,6 +160,10 @@ fn persist_joined_node(
         wireguard_private_key: wg_private_key.to_string(),
         peer_psks,
         applied_maintenance_policy: None,
+        api_port: 8443,
+        expose_api_port: None,
+        expose_public_ingress: false,
+        allow_breakglass_ssh: bundle.keep_breakglass_ssh,
     };
     write_file_mode(
         &node_dir.join("state.json"),

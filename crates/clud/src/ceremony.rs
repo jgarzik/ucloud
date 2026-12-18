@@ -24,7 +24,8 @@ use crate::bootstrap::{
 };
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    run_cmd, write_file_mode, FirewallSpec, OsDriver, UbuntuLtsDriver,
+    firewall_peer_sets, run_cmd, write_file_mode, FirewallSpec, OsDriver,
+    UbuntuLtsDriver,
 };
 
 const PENDING_KEYS_PATH: &str = "/var/lib/ucloud/ctl/pending-keys.json";
@@ -139,14 +140,20 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
         &peer_psks,
     )?;
 
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&payload.manifest.bootstrap_cache.wireguard_peers);
     driver.apply_firewall(&FirewallSpec {
         wireguard_port: payload.config.network.wireguard_port,
+        api_port: payload.config.network.api_port,
         expose_api_port: payload
             .config
             .network
             .expose_external_api
             .then_some(payload.config.network.api_port),
+        expose_public_ingress: payload.config.network.expose_public_ingress,
         allow_breakglass_ssh: payload.config.node0.keep_breakglass_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
     })?;
 
     if let Some(ha) = &payload.ha_join {
@@ -720,6 +727,14 @@ fn persist_controller_node_state(
         wireguard_private_key: pending.wireguard_private_key.clone(),
         peer_psks,
         applied_maintenance_policy: Some(payload.config.maintenance.clone()),
+        api_port: payload.config.network.api_port,
+        expose_api_port: payload
+            .config
+            .network
+            .expose_external_api
+            .then_some(payload.config.network.api_port),
+        expose_public_ingress: payload.config.network.expose_public_ingress,
+        allow_breakglass_ssh: payload.config.node0.keep_breakglass_ssh,
     };
     write_file_mode(
         &node_dir.join("state.json"),

@@ -462,6 +462,7 @@ mod tests {
                 wireguard_ip: "10.90.0.1".parse().unwrap(),
                 endpoint: Some("192.168.77.10:51820".to_string()),
                 is_relay: true,
+                is_workstation: false,
             }],
             clusters: vec![ClusterDirectoryEntry {
                 cluster_id: clu0_id,

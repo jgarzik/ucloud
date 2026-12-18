@@ -499,6 +499,7 @@ fn build_initial_manifest(
                 config.node0.endpoint, config.network.wireguard_port
             )),
             is_relay: true,
+            is_workstation: false,
         }],
         clusters: vec![ClusterDirectoryEntry {
             cluster_id: cluster0_id.clone(),

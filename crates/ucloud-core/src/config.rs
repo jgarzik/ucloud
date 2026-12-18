@@ -58,6 +58,8 @@ pub struct NetworkConfig {
     pub service_cidr: Ipv4Net,
     pub api_port: u16,
     pub expose_external_api: bool,
+    #[serde(default)]
+    pub expose_public_ingress: bool,
 }
 
 impl Default for NetworkConfig {
@@ -69,6 +71,7 @@ impl Default for NetworkConfig {
             service_cidr: "10.92.0.0/16".parse().expect("valid CIDR"),
             api_port: 8443,
             expose_external_api: true,
+            expose_public_ingress: false,
         }
     }
 }

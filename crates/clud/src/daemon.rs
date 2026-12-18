@@ -12,7 +12,14 @@ use ucloud_api::{
 use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_manifest::GlobalManifest;
 
-use crate::os::{write_file_mode, OsDriver, UbuntuLtsDriver};
+use crate::os::{
+    firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
+    UbuntuLtsDriver,
+};
+
+const fn default_api_port() -> u16 {
+    8443
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStateFile {
@@ -27,6 +34,14 @@ pub struct NodeStateFile {
     pub peer_psks: BTreeMap<NodeId, String>,
     #[serde(default)]
     pub applied_maintenance_policy: Option<MaintenancePolicy>,
+    #[serde(default = "default_api_port")]
+    pub api_port: u16,
+    #[serde(default)]
+    pub expose_api_port: Option<u16>,
+    #[serde(default)]
+    pub expose_public_ingress: bool,
+    #[serde(default)]
+    pub allow_breakglass_ssh: bool,
 }
 
 /// Runs the continuous node reconciliation and heartbeat loop.
@@ -99,62 +114,93 @@ async fn heartbeat_once(
         }
         let body: NodeHeartbeatResponse = resp.json().await?;
         current_manifest.verify_update(&body.manifest)?;
+        apply_heartbeat_response(
+            driver,
+            &manifest_path,
+            state_path,
+            &current_manifest,
+            state,
+            body,
+        )?;
+        return Ok(());
+    }
+    Ok(())
+}
 
-        let psks_changed =
-            body.peer_psks != state.peer_psks && !body.peer_psks.is_empty();
-        let manifest_advanced = body.manifest.bootstrap_cache.revision
-            > current_manifest.bootstrap_cache.revision
-            || body.manifest.authoritative.revision
-                > current_manifest.authoritative.revision;
+fn apply_heartbeat_response(
+    driver: &dyn OsDriver,
+    manifest_path: &Path,
+    state_path: &Path,
+    current_manifest: &GlobalManifest,
+    state: &mut NodeStateFile,
+    body: NodeHeartbeatResponse,
+) -> Result<()> {
+    let psks_changed =
+        body.peer_psks != state.peer_psks && !body.peer_psks.is_empty();
+    let manifest_advanced = body.manifest.bootstrap_cache.revision
+        > current_manifest.bootstrap_cache.revision
+        || body.manifest.authoritative.revision
+            > current_manifest.authoritative.revision;
 
-        let mut state_dirty = false;
-        if psks_changed {
-            for (peer_id, psk) in body.peer_psks {
-                state.peer_psks.insert(peer_id, psk);
-            }
+    let mut state_dirty = false;
+    if psks_changed {
+        for (peer_id, psk) in body.peer_psks {
+            state.peer_psks.insert(peer_id, psk);
+        }
+        state_dirty = true;
+    }
+
+    if let Some(policy) = body.maintenance_policy {
+        if state.applied_maintenance_policy.as_ref() != Some(&policy) {
+            driver.configure_unattended_upgrades(&policy)?;
+            state.applied_maintenance_policy = Some(policy);
             state_dirty = true;
         }
+    }
 
-        if let Some(policy) = body.maintenance_policy {
-            if state.applied_maintenance_policy.as_ref() != Some(&policy) {
-                driver.configure_unattended_upgrades(&policy)?;
-                state.applied_maintenance_policy = Some(policy);
-                state_dirty = true;
-            }
-        }
+    if state_dirty {
+        write_file_mode(
+            state_path,
+            &serde_json::to_string_pretty(state)?,
+            0o600,
+        )?;
+    }
 
-        if state_dirty {
-            write_file_mode(
-                state_path,
-                &serde_json::to_string_pretty(state)?,
-                0o600,
-            )?;
+    if manifest_advanced || psks_changed {
+        write_file_mode(
+            manifest_path,
+            &body.manifest.to_pretty_json()?,
+            0o644,
+        )?;
+        driver.configure_wireguard(
+            state.wireguard_ip,
+            state.wireguard_prefix_len,
+            state.wireguard_port,
+            &state.wireguard_private_key,
+            &body.wireguard_peers,
+            &state.peer_psks,
+        )?;
+        if manifest_advanced {
+            let (controller_wg_ips, cluster_node_wg_ips) =
+                firewall_peer_sets(&body.wireguard_peers);
+            driver.apply_firewall(&FirewallSpec {
+                wireguard_port: state.wireguard_port,
+                api_port: state.api_port,
+                expose_api_port: state.expose_api_port,
+                expose_public_ingress: state.expose_public_ingress,
+                allow_breakglass_ssh: state.allow_breakglass_ssh,
+                controller_wg_ips,
+                cluster_node_wg_ips,
+            })?;
         }
+    }
 
-        if manifest_advanced || psks_changed {
-            write_file_mode(
-                &manifest_path,
-                &body.manifest.to_pretty_json()?,
-                0o644,
-            )?;
-            driver.configure_wireguard(
-                state.wireguard_ip,
-                state.wireguard_prefix_len,
-                state.wireguard_port,
-                &state.wireguard_private_key,
-                &body.wireguard_peers,
-                &state.peer_psks,
-            )?;
-        }
-
-        if body.reboot_lease_granted {
-            info!(
-                lock_id = ?body.reboot_lock_id,
-                "received coordinated reboot lease from Cluster 0"
-            );
-            driver.trigger_reboot()?;
-        }
-        return Ok(());
+    if body.reboot_lease_granted {
+        info!(
+            lock_id = ?body.reboot_lock_id,
+            "received coordinated reboot lease from Cluster 0"
+        );
+        driver.trigger_reboot()?;
     }
     Ok(())
 }

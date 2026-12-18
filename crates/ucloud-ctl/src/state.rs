@@ -392,6 +392,7 @@ impl AppState {
                 wireguard_ip: n.wireguard_ip,
                 endpoint: n.endpoint,
                 is_relay: n.role == NodeRole::Controller,
+                is_workstation: false,
             })
             .collect();
 
@@ -410,6 +411,7 @@ impl AppState {
                     wireguard_ip: d.wireguard_ip,
                     endpoint: None,
                     is_relay: false,
+                    is_workstation: true,
                 });
             }
         }

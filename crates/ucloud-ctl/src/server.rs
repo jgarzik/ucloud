@@ -438,6 +438,19 @@ async fn enable_ha(
     }))
 }
 
+fn reject_reserved_infra_name(
+    value: &str,
+    field: &str,
+) -> Result<(), CtlError> {
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("ucloud-etcd") || lower.starts_with("ucloud-ctl") {
+        return Err(CtlError::Forbidden(format!(
+            "{field} `{value}` uses a reserved Cluster 0 control-plane prefix"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_wg_pubkey(pubkey: &str) -> Result<(), CtlError> {
     if pubkey.contains(char::is_whitespace) {
         return Err(CtlError::BadRequest(
@@ -625,6 +638,7 @@ async fn create_user(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageUsers)?;
     validate_dns_label(&req.username, "username")?;
+    reject_reserved_infra_name(&req.username, "username")?;
 
     let key = format!("/ucloud/principals/{}", req.username);
     if let Some(existing) =
@@ -1087,6 +1101,7 @@ async fn create_node(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageNodes)?;
     validate_dns_label(&req.hostname, "hostname")?;
+    reject_reserved_infra_name(&req.hostname, "hostname")?;
 
     if req.role == NodeRole::Controller {
         let manifest = state.current_manifest().await?;
@@ -1521,6 +1536,7 @@ async fn issue_service_cert(
             dns_names: req.dns_names.clone(),
         },
     )?;
+    reject_reserved_infra_name(&req.common_name, "common_name")?;
 
     let max_ttl = state.config().pki.service_cert_ttl_days;
     let ttl_days = req.ttl_days.unwrap_or(max_ttl).min(max_ttl).max(1);
@@ -2655,5 +2671,87 @@ mod tests {
         let n0 = nodes_after.iter().find(|n| n.node_id == node0_id).unwrap();
         assert!(!n0.cordoned);
         assert!(n0.reboot_requested_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn blocks_reserved_etcd_cn_and_workstation_acme_access() {
+        let srv = spawn_test_server().await;
+        let (_created, bob) = enroll_test_developer(&srv, "bob").await;
+
+        // Nobody (not even OrgAdmin) may create a user or service cert with
+        // reserved `ucloud-etcd-*` CNs used by etcd `--client-cert-allowed-cn`.
+        let bad_user = srv
+            .admin
+            .post(format!("{}/v1/users", srv.base))
+            .json(&CreateUserRequest {
+                username: "ucloud-etcd-client".to_string(),
+                email: None,
+                kind: PrincipalKind::Human,
+                role: Role::Developer,
+                constraints: PolicyConstraints::default(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_user.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let (csr, _) = generate_p384_csr(
+            "ucloud-etcd-client",
+            &["app.bob.svc.acme.ucloud".to_string()],
+            &[],
+        )
+        .unwrap();
+        let bad_svc = bob
+            .post(format!("{}/v1/certs/service", srv.base))
+            .json(&IssueServiceCertRequest {
+                common_name: "ucloud-etcd-client".to_string(),
+                dns_names: vec!["app.bob.svc.acme.ucloud".to_string()],
+                ip_addrs: vec![],
+                csr_pem: csr,
+                ttl_days: Some(7),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_svc.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // ACME IP allowlist allows cluster nodes & pods, rejects workstation WG
+        // IPs and external IPs.
+        let store = Arc::new(MemoryStore::default());
+        let state = AppState::seed_from_bundle(
+            store,
+            &srv.init.bootstrap_bundle,
+            None,
+        )
+        .await
+        .unwrap();
+        // node0 WireGuard IP (10.90.0.1) is a cluster node -> allowed.
+        assert!(acme::is_internal_acme_ip(
+            &state,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 90, 0, 1))
+        )
+        .await
+        .unwrap());
+        // Pod CIDR IP (10.91.0.42) -> allowed.
+        assert!(acme::is_internal_acme_ip(
+            &state,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 91, 0, 42))
+        )
+        .await
+        .unwrap());
+        // Unregistered/workstation WG IP (10.90.0.99) -> DENIED!
+        assert!(!acme::is_internal_acme_ip(
+            &state,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 90, 0, 99))
+        )
+        .await
+        .unwrap());
+        // Public/LAN IP -> DENIED!
+        assert!(!acme::is_internal_acme_ip(
+            &state,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 5))
+        )
+        .await
+        .unwrap());
     }
 }

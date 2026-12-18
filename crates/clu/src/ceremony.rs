@@ -251,6 +251,7 @@ fn build_genesis_manifest(
                 cfg.node0.endpoint, cfg.network.wireguard_port
             )),
             is_relay: true,
+            is_workstation: false,
         }],
         clusters: vec![ClusterDirectoryEntry {
             cluster_id: org_root.cluster0_id.clone(),

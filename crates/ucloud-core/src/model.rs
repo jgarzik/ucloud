@@ -35,6 +35,8 @@ pub struct WireGuardPeer {
     pub wireguard_ip: Ipv4Addr,
     pub endpoint: Option<String>,
     pub is_relay: bool,
+    #[serde(default)]
+    pub is_workstation: bool,
 }
 
 /// Disk capability discovered by `clud` for future storage pooling.
