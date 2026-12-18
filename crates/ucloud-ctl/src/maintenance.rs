@@ -435,11 +435,30 @@ mod tests {
         cfg.maintenance.max_concurrent_nodes = max_concurrent;
         let mut init =
             init_organization(&cfg, Some("test-passphrase")).unwrap();
-        init.bootstrap_bundle
-            .manifest
-            .authoritative
-            .governance
-            .ha_mode = ha_mode;
+        if ha_mode == HaMode::Ha {
+            let root_kp = init
+                .recovery_kit
+                .unseal_with_passphrase("test-passphrase")
+                .unwrap();
+            let root_ca = init
+                .bootstrap_bundle
+                .manifest
+                .authoritative
+                .root_ca_cert_pem
+                .clone();
+            let mut next_auth =
+                init.bootstrap_bundle.manifest.authoritative.clone();
+            next_auth.revision += 1;
+            next_auth.governance.ha_mode = HaMode::Ha;
+            init.bootstrap_bundle.manifest = init
+                .bootstrap_bundle
+                .manifest
+                .update_authoritative(
+                    next_auth,
+                    &[(&root_kp, root_ca.as_str())],
+                )
+                .unwrap();
+        }
         let store = Arc::new(MemoryStore::default());
         let state =
             AppState::seed_from_bundle(store, &init.bootstrap_bundle, None)

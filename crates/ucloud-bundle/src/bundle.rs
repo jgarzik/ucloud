@@ -13,7 +13,8 @@ use ucloud_core::{
 };
 use ucloud_manifest::{
     AuthoritativeSection, BootstrapCacheSection, ClusterDirectoryEntry,
-    GlobalManifest, GovernancePolicy, MANIFEST_SCHEMA_VERSION,
+    ControllerCaEntry, GlobalManifest, GovernancePolicy,
+    MANIFEST_SCHEMA_VERSION,
 };
 use ucloud_pki::{
     generate_org_pki, issue_infra_cert, issue_user_cert, CaMaterial,
@@ -474,19 +475,29 @@ fn build_initial_manifest(
         root_public_key: pki.root_keypair.public_key()?,
         governance_signers: vec![],
         root_ca_cert_pem: pki.root_ca_cert_pem.clone(),
-        identity_ca_cert_pem: pki.identity_ca.cert_pem.clone(),
-        infra_ca_cert_pem: pki.infra_ca.cert_pem.clone(),
-        extra_identity_cas: vec![],
-        extra_infra_cas: vec![],
+        identity_cas: vec![ControllerCaEntry {
+            controller_node_id: node0_id.clone(),
+            hostname: config.node0.hostname.clone(),
+            cert_pem: pki.identity_ca.cert_pem.clone(),
+            revoked: false,
+        }],
+        infra_cas: vec![ControllerCaEntry {
+            controller_node_id: node0_id.clone(),
+            hostname: config.node0.hostname.clone(),
+            cert_pem: pki.infra_ca.cert_pem.clone(),
+            revoked: false,
+        }],
         founding_admins: vec![config.admin_username.clone()],
         governance: GovernancePolicy::default(),
         issued_at: Utc::now(),
     };
 
+    let cache_now = Utc::now();
     let bootstrap_cache = BootstrapCacheSection {
         revision: 1,
         org_id: org_id.clone(),
-        updated_at: Utc::now(),
+        updated_at: cache_now,
+        expires_at: BootstrapCacheSection::default_expires_at(cache_now),
         cluster0_endpoints: endpoints.clone(),
         wireguard_peers: vec![WireGuardPeer {
             node_id: node0_id.clone(),

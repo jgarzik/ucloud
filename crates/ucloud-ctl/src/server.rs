@@ -568,13 +568,13 @@ async fn validate_controller_registration(
     let has_id_ca = req
         .updated_manifest
         .authoritative
-        .extra_identity_cas
+        .identity_cas
         .iter()
         .any(|c| c.controller_node_id == req.node_id && !c.revoked);
     let has_infra_ca = req
         .updated_manifest
         .authoritative
-        .extra_infra_cas
+        .infra_cas
         .iter()
         .any(|c| c.controller_node_id == req.node_id && !c.revoked);
     if !has_id_ca || !has_infra_ca {
@@ -2232,20 +2232,18 @@ mod tests {
 
         let mut next = manifest.authoritative.clone();
         next.revision += 1;
-        next.extra_identity_cas
-            .push(ucloud_manifest::ControllerCaEntry {
-                controller_node_id: node_id.clone(),
-                hostname: hostname.to_string(),
-                cert_pem: id_cert.clone(),
-                revoked: false,
-            });
-        next.extra_infra_cas
-            .push(ucloud_manifest::ControllerCaEntry {
-                controller_node_id: node_id.clone(),
-                hostname: hostname.to_string(),
-                cert_pem: inf_cert,
-                revoked: false,
-            });
+        next.identity_cas.push(ucloud_manifest::ControllerCaEntry {
+            controller_node_id: node_id.clone(),
+            hostname: hostname.to_string(),
+            cert_pem: id_cert.clone(),
+            revoked: false,
+        });
+        next.infra_cas.push(ucloud_manifest::ControllerCaEntry {
+            controller_node_id: node_id.clone(),
+            hostname: hostname.to_string(),
+            cert_pem: inf_cert,
+            revoked: false,
+        });
         let updated = manifest
             .update_authoritative(next, &[(root_kp, root_pem.as_str())])
             .unwrap();

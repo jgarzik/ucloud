@@ -416,9 +416,12 @@ impl AppState {
             }
         }
 
+        let now = Utc::now();
         let mut next_cache = current.bootstrap_cache.clone();
         next_cache.revision += 1;
-        next_cache.updated_at = Utc::now();
+        next_cache.updated_at = now;
+        next_cache.expires_at =
+            ucloud_manifest::BootstrapCacheSection::default_expires_at(now);
         next_cache.cluster0_endpoints = endpoints;
         next_cache.wireguard_peers = peers;
 

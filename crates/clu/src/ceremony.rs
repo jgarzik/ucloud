@@ -219,10 +219,18 @@ fn build_genesis_manifest(
         root_public_key: root_pub,
         governance_signers: Vec::new(),
         root_ca_cert_pem: org_root.root_ca_cert_pem.clone(),
-        identity_ca_cert_pem: identity_ca_cert_pem.to_string(),
-        infra_ca_cert_pem: infra_ca_cert_pem.to_string(),
-        extra_identity_cas: Vec::new(),
-        extra_infra_cas: Vec::new(),
+        identity_cas: vec![ControllerCaEntry {
+            controller_node_id: node0_id.clone(),
+            hostname: cfg.node0.hostname.clone(),
+            cert_pem: identity_ca_cert_pem.to_string(),
+            revoked: false,
+        }],
+        infra_cas: vec![ControllerCaEntry {
+            controller_node_id: node0_id.clone(),
+            hostname: cfg.node0.hostname.clone(),
+            cert_pem: infra_ca_cert_pem.to_string(),
+            revoked: false,
+        }],
         founding_admins: vec![cfg.admin_username.clone()],
         governance: GovernancePolicy::default(),
         issued_at: Utc::now(),
@@ -236,10 +244,12 @@ fn build_genesis_manifest(
             cfg.node0.endpoint, cfg.network.api_port
         ));
     }
+    let now = Utc::now();
     let cache = BootstrapCacheSection {
         revision: 1,
         org_id: org_root.org_id.clone(),
-        updated_at: Utc::now(),
+        updated_at: now,
+        expires_at: BootstrapCacheSection::default_expires_at(now),
         cluster0_endpoints: endpoints.clone(),
         wireguard_peers: vec![WireGuardPeer {
             node_id: node0_id.clone(),
@@ -472,13 +482,13 @@ fn append_controller_cas_and_sign(
 ) -> Result<GlobalManifest> {
     let mut next_auth = current.authoritative.clone();
     next_auth.revision += 1;
-    next_auth.extra_identity_cas.push(ControllerCaEntry {
+    next_auth.identity_cas.push(ControllerCaEntry {
         controller_node_id: node_id.clone(),
         hostname: hostname.to_string(),
         cert_pem: id_ca_cert.to_string(),
         revoked: false,
     });
-    next_auth.extra_infra_cas.push(ControllerCaEntry {
+    next_auth.infra_cas.push(ControllerCaEntry {
         controller_node_id: node_id.clone(),
         hostname: hostname.to_string(),
         cert_pem: infra_ca_cert.to_string(),
