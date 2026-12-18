@@ -8,6 +8,7 @@ members = [
     "crates/ucloud-api",
     "crates/ucloud-ctl",
     "crates/clud",
+    "crates/clu",
 ]
 
 [workspace.package]
@@ -42,6 +43,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 cms = { version = "0.3.0-rc.2", features = ["builder", "pem", "std"] }
 const-oid = "0.10"
 der = { version = "0.8", features = ["pem", "std"] }
+dialoguer = "0.12"
 hex = "0.4"
 hyper = { version = "1.6", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
@@ -62,6 +64,7 @@ sha2 = "0.11"
 signature = "3.0"
 spki = { version = "0.8", features = ["pem", "std"] }
 subtle = "2.6"
+tempfile = "3.19"
 thiserror = "2.0"
 time = "0.3"
 tokio = { version = "1.44", features = ["full"] }
