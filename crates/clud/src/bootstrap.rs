@@ -229,12 +229,11 @@ pub fn setup_ucloud_etcd_unit(
            --initial-cluster={cluster} \\\n\
            --initial-cluster-state={state} \\\n\
            --client-cert-auth=true \\\n\
-           --client-cert-allowed-cn=ucloud-etcd-client \\\n\
            --trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
            --cert-file=/var/lib/ucloud/etcd/tls/server.crt \\\n\
            --key-file=/var/lib/ucloud/etcd/tls/server.key \\\n\
            --peer-client-cert-auth=true \\\n\
-           --peer-client-cert-allowed-cn=ucloud-etcd-peer \\\n\
+           --peer-cert-allowed-cn=ucloud-etcd-peer \\\n\
            --peer-trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
            --peer-cert-file=/var/lib/ucloud/etcd/tls/peer.crt \\\n\
            --peer-key-file=/var/lib/ucloud/etcd/tls/peer.key\n\

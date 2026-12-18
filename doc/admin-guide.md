@@ -342,6 +342,28 @@ clu node reboot worker-1
 clu node reboot node2 --force
 ```
 
+## Firewall and network isolation
+
+Every node runs a persistent deny-by-default `nftables` ruleset
+(`ucloud-nftables.service`, `table inet ucloud`) dynamically reconciled by
+`clud` from the signed Global Manifest:
+
+- **Public/LAN interfaces:** open only UDP `51820` (WireGuard), optional TCP
+  `8443` (`ucloud-ctl`, controlled by `[network].expose_external_api`),
+  optional TCP `80`/`443` (`[network].expose_public_ingress`, default `false`),
+  and optional rate-limited break-glass SSH (`22`).
+- **Controller-only overlay ports (`wg0`):** TCP `2399`/`2400` (`ucloud-etcd`,
+  with Raft peer port locked by `--peer-cert-allowed-cn=ucloud-etcd-peer`) and
+  TCP `2379`/`2380` (`k3s` etcd) accept traffic strictly from controller
+  WireGuard IPs.
+- **Cluster-node-only overlay ports (`wg0`):** TCP `10250` (kubelet) and UDP
+  `8472` (Flannel VXLAN) accept traffic strictly from registered cluster nodes.
+- **Workstation `wg0` peers:** permitted on TCP `6443` (`k3s` API), `8443`
+  (`ucloud-ctl`, with `/acme/*` rejected `403`), `80`/`443`, and ping only.
+- **Pod interfaces (`cni0`, `flannel.1`):** permitted on host DNS (`53`),
+  `6443`, `8443`, and `80`/`443` only; host SSH/etcd/kubelet and IPv4/IPv6
+  cloud IMDS (`169.254.169.254`, `fd00:ec2::254`) are dropped.
+
 ## Operations and troubleshooting
 
 - **Inspect host daemons on a controller:**

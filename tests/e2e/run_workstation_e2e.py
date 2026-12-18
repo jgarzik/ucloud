@@ -605,7 +605,51 @@ def main() -> int:
             check=False,
         )
         assert deny_wg_rev.returncode != 0, "bob must not revoke alice's WG device"
-        log("Developer `bob` connected over WG, deployed in u-bob, and RBAC isolation verified!")
+
+        # Least-privilege wg0 firewall & crypto isolation checks:
+        # Bob's workstation over wg0 MUST be blocked from ucloud-etcd (2399),
+        # k3s etcd (2379), kubelet (10250), AND internal ACME (/acme/directory).
+        for blocked_port, label in (
+            (2399, "ucloud-etcd"),
+            (2379, "k3s-etcd"),
+            (10250, "kubelet"),
+        ):
+            probe = ssh_exec(
+                laptop_ssh,
+                key_path,
+                f"timeout 3 bash -c 'cat < /dev/null > /dev/tcp/10.90.0.1/{blocked_port}'",
+                check=False,
+            )
+            assert (
+                probe.returncode != 0
+            ), f"bob over wg0 must be blocked from {label} (port {blocked_port})"
+
+        acme_code = ssh_exec(
+            laptop_ssh,
+            key_path,
+            "curl -sk -o /dev/null -w '%{http_code}' https://10.90.0.1:8443/acme/directory",
+        ).stdout.strip()
+        assert (
+            acme_code == "403"
+        ), f"workstation over wg0 must get 403 on /acme/directory (got {acme_code})"
+
+        # Verify node1 ucloud-etcd enforces --peer-cert-allowed-cn and
+        # nftables has no blanket wg0/cni0 accept.
+        etcd_unit = ssh_exec(
+            node1_ssh,
+            key_path,
+            "cat /etc/systemd/system/ucloud-etcd.service",
+        ).stdout
+        assert "--peer-cert-allowed-cn=ucloud-etcd-peer" in etcd_unit
+        nft_out = ssh_exec(
+            node1_ssh, key_path, "sudo nft list table inet ucloud"
+        ).stdout
+        assert 'iifname "wg0" accept' not in nft_out
+        assert 'iifname "cni0" accept' not in nft_out
+        log(
+            "Developer `bob` connected over WG, deployed in u-bob, and "
+            "RBAC + wg0/etcd/kubelet/ACME isolation verified!"
+        )
 
         # 3. RE-INVITE EXISTING ACTIVE USER (2ND WORKSTATION / EXPIRED CERT)
         log("3. Testing `clu user invite bob` for second workstation enrollment")
