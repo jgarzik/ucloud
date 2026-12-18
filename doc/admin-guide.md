@@ -313,10 +313,39 @@ authentication (`401`), all owned workstation WireGuard peers (purged from
 `wg0` on every controller within 5 seconds), and Kubernetes `ServiceAccount`
 bindings (invalidating cached `kubeconfig` tokens immediately).
 
+## Step 7: Coordinated OS patching and reboots
+
+Every node runs `unattended-upgrades` for Ubuntu security updates with
+`Automatic-Reboot "false"`. Instead of rebooting simultaneously and breaking
+Raft quorum, `clud` reports `/var/run/reboot-required` and its kernel
+`boot_id` on each heartbeat while `ucloud-ctl` acts as the cluster reboot
+coordinator:
+
+- Enforces the UTC maintenance window (`[maintenance].window_utc`) and
+  `max_concurrent_nodes` (default `1`).
+- In `ha` mode, never reboots more than one controller at a time and blocks
+  controller reboots unless all peer controllers are `Ready`.
+- Cordons and drains workloads (honoring PodDisruptionBudgets unless `--force`
+  is passed), grants a reboot lease, waits for the node to return with a new
+  `boot_id` and active `k3s`/`k3s-agent`, and automatically uncordons it.
+- Trips a circuit breaker (pausing automatic reboots) if a rebooted node does
+  not recover within 15 minutes, preventing a bad kernel update from cascading.
+
+Admin commands:
+
+```bash
+clu maintenance status
+clu maintenance pause --reason "release freeze"
+clu maintenance resume
+clu maintenance resume --clear-locks
+clu node reboot worker-1
+clu node reboot node2 --force
+```
+
 ## Operations and troubleshooting
 
 - **Inspect host daemons on a controller:**
-  `systemctl status ucloud-etcd ucloud-ctl k3s clud`
+  `systemctl status ucloud-nftables wg-quick@wg0 ucloud-etcd ucloud-ctl k3s clud`
 - **Inspect `ucloud-etcd` Raft members:**
   ```bash
   sudo etcdctl --endpoints=https://127.0.0.1:2399 \

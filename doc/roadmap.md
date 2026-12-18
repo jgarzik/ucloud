@@ -18,8 +18,8 @@ bootstrap, HA Raft/k3s controllers, PKI, WireGuard PSKs, and `clu` foundation:
 - Cluster-wide user workload commands in `clu` abstracting Kubernetes
   complexity (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
   `clu df`, `clu ulimit`, `clu service`).
-- Autonomous maintenance agent loop enforcing staged, health-aware OS and
-  `k3s` rolling upgrades within policy windows.
+- Automated `k3s` version upgrades extending the built-in OS reboot
+  coordinator (`clu maintenance`) within policy windows.
 
 ## Phase 4: Federation and ecosystem expansion
 

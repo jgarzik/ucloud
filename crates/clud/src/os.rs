@@ -153,8 +153,7 @@ impl OsDriver for UbuntuLtsDriver {
             let _ = std::fs::remove_file(tmp);
             res?;
         } else {
-            run_cmd("wg-quick", &["up", "wg0"])?;
-            let _ = run_cmd("systemctl", &["enable", "wg-quick@wg0"]);
+            run_cmd("systemctl", &["enable", "--now", "wg-quick@wg0"])?;
         }
         info!(ip = %local_ip, peers = peers.len(), "reconciled wg0 mesh");
         Ok(())

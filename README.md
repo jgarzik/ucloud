@@ -26,9 +26,10 @@ universal root of trust.
   (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`
   controllers.
 - **Full OS ownership:** A privileged host daemon (`clud`) manages the host OS
-  (`unattended-upgrades`, deny-by-default `nftables` with IMDS pod isolation,
-  WireGuard with ML-KEM-1024 preshared keys, `k3s`), while unprivileged
-  `ucloud-ctl` owns PKI and governance.
+  (`unattended-upgrades` with cluster-coordinated serial reboots, persistent
+  deny-by-default `nftables` with IMDS pod isolation, WireGuard with
+  ML-KEM-1024 preshared keys, `k3s`), while unprivileged `ucloud-ctl` owns PKI,
+  reboot coordination, and governance.
 - **Infrastructure independence:** No central SaaS provider, proprietary VPN
   coordinator, public DNS requirement, or blockchain dependency.
 
