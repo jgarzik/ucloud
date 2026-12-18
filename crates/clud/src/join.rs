@@ -9,11 +9,11 @@ use ucloud_bundle::NodeJoinBundle;
 use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_pki::{generate_p384_csr, PqPskKeypair, WireGuardKeypair};
 
-use crate::bootstrap::install_clud_service;
+use crate::bootstrap::{install_clud_service, install_k3s_agent};
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    firewall_peer_sets, install_k3s_wg_dropin, run_cmd, write_file_mode,
-    FirewallSpec, OsDriver, UbuntuLtsDriver,
+    firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
+    UbuntuLtsDriver,
 };
 
 /// Joins a worker node to Cluster 0 using a signed single-use `NodeJoinBundle`.
@@ -54,15 +54,12 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
 
     let (controller_wg_ips, cluster_node_wg_ips) =
         firewall_peer_sets(&bundle.manifest.bootstrap_cache.wireguard_peers);
-    driver.apply_firewall(&FirewallSpec {
-        wireguard_port: bundle.wireguard_port,
-        api_port: 8443,
-        expose_api_port: None,
-        expose_public_ingress: false,
-        allow_breakglass_ssh: bundle.keep_breakglass_ssh,
+    apply_worker_firewall(
+        &driver,
+        &bundle,
         controller_wg_ips,
         cluster_node_wg_ips,
-    })?;
+    )?;
 
     let capabilities = driver.collect_capabilities();
     let join_req = NodeJoinRequest {
@@ -97,15 +94,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
     )?;
     let (joined_ctrls, joined_nodes) =
         firewall_peer_sets(&joined.wireguard_peers);
-    driver.apply_firewall(&FirewallSpec {
-        wireguard_port: bundle.wireguard_port,
-        api_port: 8443,
-        expose_api_port: None,
-        expose_public_ingress: false,
-        allow_breakglass_ssh: bundle.keep_breakglass_ssh,
-        controller_wg_ips: joined_ctrls,
-        cluster_node_wg_ips: joined_nodes,
-    })?;
+    apply_worker_firewall(&driver, &bundle, joined_ctrls, joined_nodes)?;
 
     persist_joined_node(
         &bundle,
@@ -116,8 +105,14 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
     )?;
 
     wait_for_wg_k3s(&joined.k3s_server_url).await;
-    install_k3s_worker(
-        bundle.role,
+    if bundle.role != NodeRole::Worker {
+        bail!(
+            "controller nodes must join via `clu node add --role controller \
+             --ssh <target>` (CSR ceremony)"
+        );
+    }
+    install_k3s_agent(
+        &driver,
         bundle.assigned_wg_ip,
         &joined.k3s_server_url,
         &joined.k3s_token,
@@ -127,6 +122,23 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(bundle_path);
     info!("node join complete");
     Ok(())
+}
+
+fn apply_worker_firewall(
+    driver: &dyn OsDriver,
+    bundle: &NodeJoinBundle,
+    controller_wg_ips: Vec<std::net::Ipv4Addr>,
+    cluster_node_wg_ips: Vec<std::net::Ipv4Addr>,
+) -> Result<()> {
+    driver.apply_firewall(&FirewallSpec {
+        wireguard_port: bundle.wireguard_port,
+        api_port: 8443,
+        expose_api_port: None,
+        expose_public_ingress: false,
+        allow_breakglass_ssh: bundle.keep_breakglass_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
+    })
 }
 
 fn persist_joined_node(
@@ -222,32 +234,4 @@ async fn wait_for_wg_k3s(server_url: &str) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     warn!(addr, "k3s server over wg0 not yet reachable; continuing");
-}
-
-fn install_k3s_worker(
-    role: NodeRole,
-    wg_ip: std::net::Ipv4Addr,
-    server_url: &str,
-    k3s_token: &str,
-) -> Result<()> {
-    if Path::new("/usr/local/bin/k3s").exists() {
-        return Ok(());
-    }
-    let subcmd = match role {
-        NodeRole::Controller => "server",
-        NodeRole::Worker => "agent",
-    };
-    let cmd = format!(
-        "curl -sfL https://get.k3s.io | \
-         K3S_URL='{server_url}' K3S_TOKEN='{k3s_token}' \
-         INSTALL_K3S_EXEC='{subcmd} --node-ip={wg_ip} --flannel-iface=wg0' \
-         sh -s -"
-    );
-    run_cmd("bash", &["-euo", "pipefail", "-c", &cmd])?;
-    let unit_name = match role {
-        NodeRole::Controller => "k3s",
-        NodeRole::Worker => "k3s-agent",
-    };
-    install_k3s_wg_dropin(unit_name)?;
-    Ok(())
 }

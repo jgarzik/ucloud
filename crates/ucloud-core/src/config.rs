@@ -318,6 +318,53 @@ impl ClusterConfig {
     }
 }
 
+/// Validates a WireGuard endpoint (`host:port`, `ipv4:port`, or `[ipv6]:port`)
+/// rejecting whitespace, newlines, control characters, and port 0.
+pub fn validate_wg_endpoint(value: &str) -> Result<(), CoreError> {
+    if value.is_empty()
+        || value.len() > 260
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CoreError::InvalidConfig(
+            "wireguard endpoint must not be empty or contain whitespace/control \
+             characters"
+                .to_string(),
+        ));
+    }
+    if let Ok(sock) = value.parse::<std::net::SocketAddr>() {
+        if sock.port() == 0 {
+            return Err(CoreError::InvalidConfig(
+                "wireguard endpoint port must be non-zero".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let Some((host, port_str)) = value.rsplit_once(':') else {
+        return Err(CoreError::InvalidConfig(format!(
+            "wireguard endpoint `{value}` must be `<host>:<port>`"
+        )));
+    };
+    let port: u16 = port_str.parse().map_err(|_| {
+        CoreError::InvalidConfig(format!(
+            "wireguard endpoint `{value}` has invalid port `{port_str}`"
+        ))
+    })?;
+    if port == 0 {
+        return Err(CoreError::InvalidConfig(
+            "wireguard endpoint port must be non-zero".to_string(),
+        ));
+    }
+    let valid_host = host.parse::<IpAddr>().is_ok()
+        || validate_domain_name(host, "endpoint").is_ok()
+        || validate_dns_label(host, "endpoint").is_ok();
+    if !valid_host {
+        return Err(CoreError::InvalidConfig(format!(
+            "wireguard endpoint `{value}` has invalid host `{host}`"
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_domain_name(
     value: &str,
     field: &str,
@@ -532,5 +579,13 @@ mod tests {
             ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
         bad_domain.org_domain = "acme.ucloud;rm -rf /".to_string();
         assert!(bad_domain.validate().is_err());
+
+        assert!(validate_wg_endpoint("192.168.77.10:51820").is_ok());
+        assert!(validate_wg_endpoint("node1.example.com:51820").is_ok());
+        assert!(validate_wg_endpoint("[2001:db8::1]:51820").is_ok());
+        assert!(
+            validate_wg_endpoint("192.168.77.10:51820\nPreUp = id").is_err()
+        );
+        assert!(validate_wg_endpoint("192.168.77.10:0").is_err());
     }
 }

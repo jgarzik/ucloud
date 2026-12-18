@@ -179,6 +179,8 @@ pub struct RegisterControllerResponse {
     pub etcd_initial_cluster: String,
     pub k3s_server_url: String,
     pub k3s_token: String,
+    #[serde(default)]
+    pub k3s_agent_token: String,
     pub manifest: GlobalManifest,
     pub peer_psks: BTreeMap<NodeId, String>,
 }

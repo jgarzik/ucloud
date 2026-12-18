@@ -98,6 +98,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
     let (admin_csr_pem, admin_key_pem) =
         generate_p384_csr(&cfg.admin_username, &[], &[])?;
     let k3s_token_bytes: [u8; 32] = rand::rng().random();
+    let k3s_agent_token_bytes: [u8; 32] = rand::rng().random();
     let payload = ControllerApplyPayload {
         version: 1,
         config: cfg.clone(),
@@ -110,6 +111,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         identity_ca_cert_pem: id_ca_cert,
         infra_ca_cert_pem: infra_ca_cert,
         k3s_token: hex::encode(k3s_token_bytes),
+        k3s_agent_token: hex::encode(k3s_agent_token_bytes),
         ha_join: None,
         admin_csr_pem: Some(admin_csr_pem),
     };
@@ -521,6 +523,7 @@ fn build_ha_controller_payload(
         identity_ca_cert_pem: id_ca_cert,
         infra_ca_cert_pem: infra_ca_cert,
         k3s_token: reg.k3s_token.clone(),
+        k3s_agent_token: reg.k3s_agent_token,
         ha_join: Some(HaControllerJoinInfo {
             etcd_initial_cluster: reg.etcd_initial_cluster,
             k3s_server_url: reg.k3s_server_url,

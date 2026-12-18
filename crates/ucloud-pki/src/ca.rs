@@ -139,6 +139,7 @@ pub fn sign_sub_ca_csr(
     branch: SubCaBranch,
     ttl_days: u32,
 ) -> Result<String, PkiError> {
+    verify_csr_is_p384(csr_pem)?;
     let root_kp = KeyPair::from_pem(root_keypair.p384_private_key_pem())
         .map_err(|e| PkiError::Key(e.to_string()))?;
     let issuer = Issuer::from_ca_cert_pem(root_ca_cert_pem, root_kp)
@@ -296,6 +297,30 @@ pub struct InfraCertRequest<'a> {
     pub dns_names: &'a [String],
     pub ip_addrs: &'a [IpAddr],
     pub ttl_days: u32,
+    /// Include `ClientAuth` EKU (true for node/controller/etcd certs; false
+    /// for service/ACME TLS server certificates so they cannot authenticate
+    /// as Kubernetes or control-plane clients).
+    pub client_auth: bool,
+}
+
+/// Verifies that a submitted PKCS#10 CSR uses an ECDSA P-384 (`secp384r1`)
+/// public key, rejecting weaker curves (e.g. P-256) or RSA keys.
+pub fn verify_csr_is_p384(csr_pem: &str) -> Result<(), PkiError> {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::prelude::FromDer;
+
+    let der = pem_to_der(csr_pem)?;
+    let (_, csr) = X509CertificationRequest::from_der(&der)
+        .map_err(|e| PkiError::Certificate(format!("invalid CSR DER: {e}")))?;
+    p384::PublicKey::from_public_key_der(
+        csr.certification_request_info.subject_pki.raw,
+    )
+    .map_err(|_| {
+        PkiError::Key(
+            "CSR public key must use ECDSA P-384 (secp384r1)".to_string(),
+        )
+    })?;
+    Ok(())
 }
 
 /// Signs a client-submitted CSR under the User/Identity CA.
@@ -308,6 +333,7 @@ pub fn sign_user_csr(
     csr_pem: &str,
     req: &UserCertRequest<'_>,
 ) -> Result<IssuedCertBundle, PkiError> {
+    verify_csr_is_p384(csr_pem)?;
     let issuer = issuer_from_material(identity_ca)?;
     let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
         .map_err(|e| PkiError::Certificate(e.to_string()))?;
@@ -361,6 +387,7 @@ pub fn sign_infra_csr(
     csr_pem: &str,
     req: &InfraCertRequest<'_>,
 ) -> Result<IssuedCertBundle, PkiError> {
+    verify_csr_is_p384(csr_pem)?;
     let issuer = issuer_from_material(infra_ca)?;
     let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
         .map_err(|e| PkiError::Certificate(e.to_string()))?;
@@ -379,10 +406,14 @@ pub fn sign_infra_csr(
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
     ];
-    csr.params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
+    csr.params.extended_key_usages = if req.client_auth {
+        vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ]
+    } else {
+        vec![ExtendedKeyUsagePurpose::ServerAuth]
+    };
     csr.params.not_before = to_offset_dt(not_before);
     csr.params.not_after = to_offset_dt(not_after);
 
@@ -760,5 +791,66 @@ mod tests {
             info.spiffe_uri.as_deref(),
             Some(format!("spiffe://{org_id}/principal/human/alice").as_str())
         );
+    }
+
+    #[test]
+    fn rejects_p256_csr_and_omits_client_auth_on_service_certs() {
+        let org_id = OrgId::new();
+        let pki =
+            generate_org_pki(&org_id, "acme", &PkiPolicy::default()).unwrap();
+
+        // Generate a P-256 CSR and assert both user and infra signers reject it.
+        let p256_kp =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut p256_params = CertificateParams::default();
+        p256_params
+            .distinguished_name
+            .push(DnType::CommonName, "weak");
+        let weak_csr = p256_params
+            .serialize_request(&p256_kp)
+            .unwrap()
+            .pem()
+            .unwrap();
+        assert!(sign_user_csr(
+            &pki.identity_ca,
+            &pki.root_ca_cert_pem,
+            &weak_csr,
+            &UserCertRequest {
+                org_id: &org_id,
+                username: "weak",
+                kind: PrincipalKind::Human,
+                role: Role::Developer,
+                ttl_days: 7,
+            },
+        )
+        .is_err());
+
+        // Service cert with `client_auth: false` must NOT carry ClientAuth EKU.
+        let (p384_csr, _) = generate_p384_csr(
+            "web.bob.svc.acme.ucloud",
+            &["web.bob.svc.acme.ucloud".to_string()],
+            &[],
+        )
+        .unwrap();
+        let svc = sign_infra_csr(
+            &pki.infra_ca,
+            &pki.root_ca_cert_pem,
+            &p384_csr,
+            &InfraCertRequest {
+                org_id: &org_id,
+                common_name: "web.bob.svc.acme.ucloud",
+                spiffe_path: "service/bob/web",
+                dns_names: &["web.bob.svc.acme.ucloud".to_string()],
+                ip_addrs: &[],
+                ttl_days: 14,
+                client_auth: false,
+            },
+        )
+        .unwrap();
+        let der = pem_to_der(&svc.cert_pem).unwrap();
+        let (_, x509) = X509Certificate::from_der(&der).unwrap();
+        let eku = x509.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.server_auth);
+        assert!(!eku.client_auth);
     }
 }

@@ -833,12 +833,15 @@ pub async fn cmd_cert_issue(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    let (csr_pem, key_pem) = generate_p384_csr(&name, &dns_names, &ip_addrs)?;
+    let common_name =
+        dns_names.first().cloned().unwrap_or_else(|| name.clone());
+    let (csr_pem, key_pem) =
+        generate_p384_csr(&common_name, &dns_names, &ip_addrs)?;
     let cert: IssuedCertBundle = client
         .post_json(
             "/v1/certs/service",
             &IssueServiceCertRequest {
-                common_name: name.clone(),
+                common_name,
                 dns_names,
                 ip_addrs,
                 csr_pem,

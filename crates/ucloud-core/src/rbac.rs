@@ -54,6 +54,9 @@ impl FromStr for PrincipalKind {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Role {
+    /// Non-human cluster node identity (`clud`): strictly limited to own
+    /// heartbeat, own certificate renewal, and manifest read.
+    Node,
     Viewer,
     Developer,
     MaintenanceAgent,
@@ -65,6 +68,7 @@ pub enum Role {
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Node => f.write_str("node"),
             Self::Viewer => f.write_str("viewer"),
             Self::Developer => f.write_str("developer"),
             Self::MaintenanceAgent => f.write_str("maintenance-agent"),
@@ -80,6 +84,7 @@ impl FromStr for Role {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "node" => Ok(Self::Node),
             "viewer" => Ok(Self::Viewer),
             "developer" => Ok(Self::Developer),
             "maintenance-agent" => Ok(Self::MaintenanceAgent),
@@ -106,6 +111,8 @@ pub struct PolicyConstraints {
 pub enum Action {
     ReadStatus,
     ReadManifest,
+    NodeHeartbeat { node_id: String },
+    RenewNodeCert { node_id: String },
     RenewSelfCert,
     ManageOwnWgDevice,
     RevokeWgDevice { owner_username: String },
@@ -140,8 +147,41 @@ pub fn authorize(
     action: &Action,
 ) -> Result<(), CoreError> {
     match action {
-        Action::ReadStatus | Action::ReadManifest | Action::RenewSelfCert => {
-            Ok(())
+        Action::ReadManifest => Ok(()),
+        Action::ReadStatus => {
+            require_min_role(caller, Role::Viewer, "read cluster status")
+        }
+        Action::NodeHeartbeat { node_id } => {
+            if (caller.role == Role::Node && caller.username == *node_id)
+                || caller.role >= Role::OrgAdmin
+            {
+                Ok(())
+            } else {
+                Err(CoreError::Unauthorized(
+                    "node may only report its own heartbeat".to_string(),
+                ))
+            }
+        }
+        Action::RenewNodeCert { node_id } => {
+            if caller.role == Role::Node && caller.username == *node_id {
+                Ok(())
+            } else {
+                Err(CoreError::Unauthorized(
+                    "node may only renew its own certificate".to_string(),
+                ))
+            }
+        }
+        Action::RenewSelfCert => {
+            if caller.role == Role::Node
+                || caller.kind == PrincipalKind::Service
+            {
+                Err(CoreError::Unauthorized(
+                    "node/service identities must use node certificate renewal"
+                        .to_string(),
+                ))
+            } else {
+                Ok(())
+            }
         }
         Action::ManageOwnWgDevice | Action::RequestKubeconfig => {
             if caller.kind == PrincipalKind::Service {
@@ -155,32 +195,13 @@ pub fn authorize(
             }
         }
         Action::RevokeWgDevice { owner_username } => {
-            if caller.role >= Role::ClusterAdmin
-                || caller.username == *owner_username
-            {
-                Ok(())
-            } else {
-                Err(CoreError::Unauthorized(format!(
-                    "`{}` cannot revoke WireGuard devices owned by \
-                     `{owner_username}`",
-                    caller.username
-                )))
-            }
+            require_owner_or_admin(caller, owner_username, "WireGuard devices")
         }
         Action::IssueServiceCert { dns_names } => {
             authorize_service_cert(caller, dns_names)
         }
         Action::RevokeServiceCert { owner_username } => {
-            if caller.role >= Role::ClusterAdmin
-                || caller.username == *owner_username
-            {
-                Ok(())
-            } else {
-                Err(CoreError::Unauthorized(format!(
-                    "`{}` cannot revoke certificates owned by `{owner_username}`",
-                    caller.username
-                )))
-            }
+            require_owner_or_admin(caller, owner_username, "certificates")
         }
         Action::ManageUsers => {
             require_min_role(caller, Role::OrgAdmin, "manage users")
@@ -211,6 +232,24 @@ pub fn authorize(
     }
 }
 
+fn require_owner_or_admin(
+    caller: &CallerIdentity,
+    owner_username: &str,
+    resource: &str,
+) -> Result<(), CoreError> {
+    if caller.role >= Role::ClusterAdmin
+        || (caller.kind != PrincipalKind::Service
+            && caller.username == owner_username)
+    {
+        Ok(())
+    } else {
+        Err(CoreError::Unauthorized(format!(
+            "`{}` cannot revoke {resource} owned by `{owner_username}`",
+            caller.username
+        )))
+    }
+}
+
 fn require_min_role(
     caller: &CallerIdentity,
     min: Role,
@@ -235,10 +274,11 @@ fn authorize_service_cert(
             "service cert requires at least one DNS name".to_string(),
         ));
     }
-    if caller.role == Role::Viewer {
-        return Err(CoreError::Unauthorized(
-            "viewer role cannot issue service certificates".to_string(),
-        ));
+    if caller.role <= Role::Viewer {
+        return Err(CoreError::Unauthorized(format!(
+            "role `{}` cannot issue service certificates",
+            caller.role
+        )));
     }
     if caller.role >= Role::ClusterAdmin {
         return Ok(());

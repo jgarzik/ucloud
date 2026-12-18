@@ -589,6 +589,7 @@ mod tests {
                 dns_names: &dns_names,
                 ip_addrs: &ip_addrs,
                 ttl_days: 30,
+                client_auth: true,
             },
         )
         .unwrap();
@@ -837,6 +838,7 @@ mod tests {
                 dns_names: &[],
                 ip_addrs: &[],
                 ttl_days: 30,
+                client_auth: true,
             },
         )
         .unwrap();

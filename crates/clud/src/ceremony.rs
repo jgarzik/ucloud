@@ -19,8 +19,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::bootstrap::{
     deploy_cert_manager_with_org_ca, ensure_system_user, install_clud_service,
-    install_k3s_primary, install_ucloud_ctl_unit, setup_ucloud_etcd_unit,
-    wait_for_ctl_health, write_k3s_custom_cas, EtcdUnitParams,
+    install_k3s_ha_server, install_k3s_primary, install_ucloud_ctl_unit,
+    setup_ucloud_etcd_unit, wait_for_ctl_health, write_k3s_custom_cas,
+    EtcdUnitParams,
 };
 use crate::daemon::NodeStateFile;
 use crate::os::{
@@ -171,7 +172,7 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
         &pending,
     )
     .await?;
-    start_controller_k3s(&payload, &infra_ca)?;
+    start_controller_k3s(&driver, &payload, &infra_ca)?;
 
     if let Some(admin_csr_pem) = &payload.admin_csr_pem {
         let admin_cert = sign_user_csr(
@@ -428,17 +429,20 @@ async fn try_promote_via_peer(
 }
 
 fn start_controller_k3s(
+    driver: &dyn OsDriver,
     payload: &ControllerApplyPayload,
     infra_ca: &CaMaterial,
 ) -> Result<()> {
     if let Some(ha) = &payload.ha_join {
         return install_k3s_ha_server(
+            driver,
             payload.wireguard_ip,
             &payload.config.org_domain,
             payload.config.network.pod_cidr,
             payload.config.network.service_cidr,
             &ha.k3s_server_url,
             &ha.k3s_token,
+            &payload.k3s_agent_token,
         );
     }
 
@@ -454,11 +458,13 @@ fn start_controller_k3s(
     );
     write_k3s_custom_cas(&k3s_cas, &parent_chain)?;
     install_k3s_primary(
+        driver,
         payload.wireguard_ip,
         &payload.config.org_domain,
         payload.config.network.pod_cidr,
         payload.config.network.service_cidr,
         &payload.k3s_token,
+        &payload.k3s_agent_token,
     )?;
     if payload.config.deploy_cert_manager {
         deploy_cert_manager_with_org_ca(
@@ -486,7 +492,7 @@ fn issue_local_controller_certs(
     let root_pem = &payload.manifest.authoritative.root_ca_cert_pem;
     let wg_ip = payload.wireguard_ip;
 
-    let ctl_dns = vec![
+    let mut ctl_dns = vec![
         format!("c0.{}", payload.config.org_domain),
         format!("ctl.{}", payload.config.org_domain),
         payload.hostname.clone(),
@@ -497,6 +503,10 @@ fn issue_local_controller_certs(
         if !ctl_ips.contains(&ip) {
             ctl_ips.push(ip);
         }
+    } else if !payload.external_endpoint.is_empty()
+        && !ctl_dns.contains(&payload.external_endpoint)
+    {
+        ctl_dns.push(payload.external_endpoint.clone());
     }
 
     let controller = issue_infra_cert(
@@ -509,6 +519,7 @@ fn issue_local_controller_certs(
             dns_names: &ctl_dns,
             ip_addrs: &ctl_ips,
             ttl_days: payload.config.pki.node_cert_ttl_days,
+            client_auth: true,
         },
     )?;
 
@@ -519,43 +530,24 @@ fn issue_local_controller_certs(
         payload.hostname.clone(),
     ];
     let etcd_ttl = payload.config.pki.intermediate_ca_ttl_days;
-
-    let etcd_server = issue_infra_cert(
-        infra_ca,
-        root_pem,
-        &InfraCertRequest {
-            org_id,
-            common_name: "ucloud-etcd-server",
-            spiffe_path: &format!("etcd/server/{}", payload.hostname),
-            dns_names: &etcd_dns,
-            ip_addrs: &etcd_ips,
-            ttl_days: etcd_ttl,
-        },
-    )?;
-    let etcd_peer = issue_infra_cert(
-        infra_ca,
-        root_pem,
-        &InfraCertRequest {
-            org_id,
-            common_name: "ucloud-etcd-peer",
-            spiffe_path: &format!("etcd/peer/{}", payload.hostname),
-            dns_names: &etcd_dns,
-            ip_addrs: &etcd_ips,
-            ttl_days: etcd_ttl,
-        },
-    )?;
-    let etcd_client = issue_infra_cert(
-        infra_ca,
-        root_pem,
-        &InfraCertRequest {
-            org_id,
-            common_name: "ucloud-etcd-client",
-            spiffe_path: &format!("etcd/client/{}", payload.hostname),
-            dns_names: &etcd_dns,
-            ip_addrs: &etcd_ips,
-            ttl_days: etcd_ttl,
-        },
-    )?;
+    let issue_etcd = |cn: &str, kind: &str| {
+        issue_infra_cert(
+            infra_ca,
+            root_pem,
+            &InfraCertRequest {
+                org_id,
+                common_name: cn,
+                spiffe_path: &format!("etcd/{kind}/{}", payload.hostname),
+                dns_names: &etcd_dns,
+                ip_addrs: &etcd_ips,
+                ttl_days: etcd_ttl,
+                client_auth: true,
+            },
+        )
+    };
+    let etcd_server = issue_etcd("ucloud-etcd-server", "server")?;
+    let etcd_peer = issue_etcd("ucloud-etcd-peer", "peer")?;
+    let etcd_client = issue_etcd("ucloud-etcd-client", "client")?;
 
     let node_dns = vec![
         payload.hostname.clone(),
@@ -571,6 +563,7 @@ fn issue_local_controller_certs(
             dns_names: &node_dns,
             ip_addrs: &ctl_ips,
             ttl_days: payload.config.pki.node_cert_ttl_days,
+            client_auth: true,
         },
     )?;
 
@@ -650,6 +643,7 @@ fn stage_ctl_files(
             etcd_client_cert: certs.etcd_client.clone(),
             node0_cert: certs.node.clone(),
             k3s_token: payload.k3s_token.clone(),
+            k3s_agent_token: payload.k3s_agent_token.clone(),
         };
         write_file_mode(
             &ctl_dir.join("seed-bundle.json"),
@@ -657,40 +651,6 @@ fn stage_ctl_files(
             0o600,
         )?;
     }
-    Ok(())
-}
-
-fn install_k3s_ha_server(
-    wg_ip: Ipv4Addr,
-    org_domain: &str,
-    pod_cidr: ipnet::Ipv4Net,
-    svc_cidr: ipnet::Ipv4Net,
-    server_url: &str,
-    k3s_token: &str,
-) -> Result<()> {
-    if Path::new("/usr/local/bin/k3s").exists() {
-        return Ok(());
-    }
-    info!(server_url, "joining secondary HA k3s server over wg0");
-    let cmd = format!(
-        "curl -sfL https://get.k3s.io | \
-         K3S_TOKEN='{k3s_token}' \
-         INSTALL_K3S_EXEC='server --server {server_url} \
-         --node-ip={wg_ip} --advertise-address={wg_ip} \
-         --flannel-iface=wg0 \
-         --cluster-cidr={pod_cidr} --service-cidr={svc_cidr} \
-         --tls-san={wg_ip} --tls-san=c0.{org_domain} \
-         --write-kubeconfig-mode=0640' sh -s -"
-    );
-    if let Err(err) = run_cmd("bash", &["-euo", "pipefail", "-c", &cmd]) {
-        let logs =
-            run_cmd("journalctl", &["-u", "k3s", "--no-pager", "-n", "40"])
-                .unwrap_or_default();
-        bail!("{err}\n{logs}");
-    }
-    let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
-    let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
-    crate::os::install_k3s_wg_dropin("k3s")?;
     Ok(())
 }
 

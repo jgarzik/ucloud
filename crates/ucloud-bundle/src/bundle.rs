@@ -50,6 +50,8 @@ pub struct BootstrapBundle {
     pub etcd_client_cert: IssuedCertBundle,
     pub node0_cert: IssuedCertBundle,
     pub k3s_token: String,
+    #[serde(default)]
+    pub k3s_agent_token: String,
 }
 
 /// Complete output of `init_organization`.
@@ -183,6 +185,8 @@ pub struct ControllerApplyPayload {
     pub identity_ca_cert_pem: String,
     pub infra_ca_cert_pem: String,
     pub k3s_token: String,
+    #[serde(default)]
+    pub k3s_agent_token: String,
     pub ha_join: Option<HaControllerJoinInfo>,
     /// Optional founding admin CSR generated locally on the admin's
     /// workstation during primary `node1` bootstrap; signed locally by
@@ -308,6 +312,7 @@ pub fn init_organization(
     )?;
 
     let k3s_token_bytes: [u8; 32] = rand::rng().random();
+    let k3s_agent_bytes: [u8; 32] = rand::rng().random();
     let bootstrap_bundle = BootstrapBundle {
         version: 1,
         config: config.clone(),
@@ -325,6 +330,7 @@ pub fn init_organization(
         etcd_client_cert: certs.etcd_client,
         node0_cert: certs.node0,
         k3s_token: hex::encode(k3s_token_bytes),
+        k3s_agent_token: hex::encode(k3s_agent_bytes),
     };
 
     Ok(InitArtifacts {
@@ -344,7 +350,7 @@ fn issue_node0_certs(
     node0_wg_ip: Ipv4Addr,
     pki: &OrgPkiBootstrap,
 ) -> Result<Node0CertSet, BundleError> {
-    let ctl_dns = vec![
+    let mut ctl_dns = vec![
         format!("c0.{}", config.org_domain),
         format!("ctl.{}", config.org_domain),
         config.node0.hostname.clone(),
@@ -356,6 +362,10 @@ fn issue_node0_certs(
         if !ctl_ips.contains(&ip) {
             ctl_ips.push(ip);
         }
+    } else if !config.node0.endpoint.is_empty()
+        && !ctl_dns.contains(&config.node0.endpoint)
+    {
+        ctl_dns.push(config.node0.endpoint.clone());
     }
 
     let controller = issue_infra_cert(
@@ -368,6 +378,7 @@ fn issue_node0_certs(
             dns_names: &ctl_dns,
             ip_addrs: &ctl_ips,
             ttl_days: config.pki.node_cert_ttl_days,
+            client_auth: true,
         },
     )?;
 
@@ -379,43 +390,26 @@ fn issue_node0_certs(
         config.node0.hostname.clone(),
     ];
     let etcd_ttl = config.pki.intermediate_ca_ttl_days;
-
-    let etcd_server = issue_infra_cert(
-        &pki.infra_ca,
-        &pki.root_ca_cert_pem,
-        &InfraCertRequest {
-            org_id,
-            common_name: "ucloud-etcd-server",
-            spiffe_path: "etcd/server/cluster-0",
-            dns_names: &etcd_dns,
-            ip_addrs: &etcd_ips,
-            ttl_days: etcd_ttl,
-        },
-    )?;
-    let etcd_peer = issue_infra_cert(
-        &pki.infra_ca,
-        &pki.root_ca_cert_pem,
-        &InfraCertRequest {
-            org_id,
-            common_name: "ucloud-etcd-peer",
-            spiffe_path: "etcd/peer/cluster-0",
-            dns_names: &etcd_dns,
-            ip_addrs: &etcd_ips,
-            ttl_days: etcd_ttl,
-        },
-    )?;
-    let etcd_client = issue_infra_cert(
-        &pki.infra_ca,
-        &pki.root_ca_cert_pem,
-        &InfraCertRequest {
-            org_id,
-            common_name: "ucloud-etcd-client",
-            spiffe_path: "etcd/client/ucloud-ctl",
-            dns_names: &etcd_dns,
-            ip_addrs: &etcd_ips,
-            ttl_days: etcd_ttl,
-        },
-    )?;
+    let issue_etcd = |cn: &str, spiffe: &str| {
+        issue_infra_cert(
+            &pki.infra_ca,
+            &pki.root_ca_cert_pem,
+            &InfraCertRequest {
+                org_id,
+                common_name: cn,
+                spiffe_path: spiffe,
+                dns_names: &etcd_dns,
+                ip_addrs: &etcd_ips,
+                ttl_days: etcd_ttl,
+                client_auth: true,
+            },
+        )
+    };
+    let etcd_server =
+        issue_etcd("ucloud-etcd-server", "etcd/server/cluster-0")?;
+    let etcd_peer = issue_etcd("ucloud-etcd-peer", "etcd/peer/cluster-0")?;
+    let etcd_client =
+        issue_etcd("ucloud-etcd-client", "etcd/client/ucloud-ctl")?;
 
     let node0_dns = vec![
         config.node0.hostname.clone(),
@@ -431,6 +425,7 @@ fn issue_node0_certs(
             dns_names: &node0_dns,
             ip_addrs: &ctl_ips,
             ttl_days: config.pki.node_cert_ttl_days,
+            client_auth: true,
         },
     )?;
 

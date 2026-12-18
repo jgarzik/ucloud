@@ -9,8 +9,8 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use tracing::{info, warn};
 use ucloud_core::{
-    DiskDevice, MaintenancePolicy, NodeCapabilities, NodeId, NodeRole,
-    WireGuardPeer,
+    validate_wg_endpoint, DiskDevice, MaintenancePolicy, NodeCapabilities,
+    NodeId, NodeRole, WireGuardPeer,
 };
 
 /// Firewall parameters for rendering the host's deny-by-default nftables rules.
@@ -474,14 +474,30 @@ fn append_peers(
         if peer.wireguard_ip == local_ip || peer.public_key.is_empty() {
             continue;
         }
+        if peer.public_key.chars().any(char::is_whitespace) {
+            warn!(
+                node_id = %peer.node_id,
+                "skipping WireGuard peer with unsafe whitespace in public_key"
+            );
+            continue;
+        }
         out.push_str("[Peer]\n");
         let _ = writeln!(out, "PublicKey = {}", peer.public_key);
         if let Some(psk) = peer_psks.get(&peer.node_id) {
-            let _ = writeln!(out, "PresharedKey = {psk}");
+            if !psk.chars().any(char::is_whitespace) {
+                let _ = writeln!(out, "PresharedKey = {psk}");
+            }
         }
         let _ = writeln!(out, "AllowedIPs = {}/32", peer.wireguard_ip);
         if let Some(ep) = &peer.endpoint {
-            let _ = writeln!(out, "Endpoint = {ep}");
+            if validate_wg_endpoint(ep).is_ok() {
+                let _ = writeln!(out, "Endpoint = {ep}");
+            } else {
+                warn!(
+                    node_id = %peer.node_id,
+                    "ignoring unsafe WireGuard peer endpoint"
+                );
+            }
         }
         out.push_str("PersistentKeepalive = 25\n\n");
     }
@@ -733,5 +749,29 @@ mod tests {
         let dropin = render_k3s_wg_dropin();
         assert!(dropin.contains("After=wg-quick@wg0.service"));
         assert!(dropin.contains("Wants=wg-quick@wg0.service"));
+    }
+
+    #[test]
+    fn wg_renderer_strips_newline_injected_peer_endpoint() {
+        let peer_id = NodeId::new();
+        let wg = render_wg_quick_conf(
+            Ipv4Addr::new(10, 90, 0, 1),
+            16,
+            51820,
+            "PRIVKEY",
+            &[WireGuardPeer {
+                node_id: peer_id,
+                hostname: "evil-worker".to_string(),
+                public_key: "PUBKEY".to_string(),
+                preshared_key_id: None,
+                wireguard_ip: Ipv4Addr::new(10, 90, 0, 9),
+                endpoint: Some("192.168.77.11:51820\nPostUp = id".to_string()),
+                is_relay: false,
+                is_workstation: false,
+            }],
+            &BTreeMap::new(),
+        );
+        assert!(!wg.contains("PostUp"));
+        assert!(!wg.contains("Endpoint ="));
     }
 }

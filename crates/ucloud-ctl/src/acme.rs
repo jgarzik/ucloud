@@ -332,6 +332,7 @@ pub async fn finalize_order(
             dns_names: &order.dns_names,
             ip_addrs: &[],
             ttl_days: state.config().pki.service_cert_ttl_days,
+            client_auth: false,
         },
     )?;
 

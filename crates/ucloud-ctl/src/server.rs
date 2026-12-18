@@ -31,11 +31,11 @@ use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
 };
 use ucloud_core::{
-    authorize, validate_dns_label, Action, CallerIdentity, ClusterStatus,
-    EnrollmentTokenRecord, HaMode, IssuedCertRecord, MaintenanceState,
-    NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
-    PolicyConstraints, PrincipalId, PrincipalKind, PrincipalRecord, Role,
-    TokenPurpose, WgDeviceRecord,
+    authorize, validate_dns_label, validate_wg_endpoint, Action,
+    CallerIdentity, ClusterStatus, EnrollmentTokenRecord, HaMode,
+    IssuedCertRecord, MaintenanceState, NodeCapabilities, NodeId, NodeRecord,
+    NodeRole, NodeState, PolicyConstraints, PrincipalId, PrincipalKind,
+    PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -309,7 +309,7 @@ async fn authenticate_node_caller(
     Ok(CallerIdentity {
         username: node.node_id.to_string(),
         kind: PrincipalKind::Service,
-        role: Role::Operator,
+        role: Role::Node,
         org_domain: state.config().org_domain.clone(),
         constraints: PolicyConstraints::default(),
     })
@@ -325,7 +325,10 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 async fn get_manifest(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
 ) -> Result<Json<GlobalManifest>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadManifest)?;
     Ok(Json(state.current_manifest().await?))
 }
 
@@ -477,6 +480,9 @@ async fn register_controller(
     authorize(&caller, &Action::EnableHa)?;
     validate_dns_label(&req.hostname, "hostname")?;
     validate_wg_pubkey(&req.wireguard_pubkey)?;
+    if let Some(ep) = &req.endpoint {
+        validate_wg_endpoint(ep)?;
+    }
 
     let existing_nodes =
         validate_controller_registration(&state, &req).await?;
@@ -527,6 +533,11 @@ async fn register_controller(
     let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
         .await?
         .unwrap_or_default();
+    let k3s_agent_token: String =
+        get_json(state.store(), "/ucloud/k3s_agent_token")
+            .await?
+            .filter(|s: &String| !s.is_empty())
+            .unwrap_or_else(|| k3s_token.clone());
     let k3s_server_url = format!("https://{}:6443", state.local_wg_ip());
 
     // Add the new controller to ucloud-etcd as a non-voting Raft learner AFTER
@@ -544,6 +555,7 @@ async fn register_controller(
         etcd_initial_cluster,
         k3s_server_url,
         k3s_token,
+        k3s_agent_token,
         manifest,
         peer_psks,
     }))
@@ -850,7 +862,9 @@ async fn revoke_user(
     }
 
     // Immediately invalidate any cached Kubernetes kubeconfig tokens.
-    revoke_user_k8s_access(state.kubeconfig(), &principal).await;
+    revoke_user_k8s_access(state.kubeconfig(), &principal)
+        .await
+        .map_err(CtlError::Storage)?;
 
     Ok(Json(RevokeResponse {
         revoked: true,
@@ -1102,6 +1116,9 @@ async fn create_node(
     authorize(&caller, &Action::ManageNodes)?;
     validate_dns_label(&req.hostname, "hostname")?;
     reject_reserved_infra_name(&req.hostname, "hostname")?;
+    if let Some(ep) = &req.endpoint {
+        validate_wg_endpoint(ep)?;
+    }
 
     if req.role == NodeRole::Controller {
         let manifest = state.current_manifest().await?;
@@ -1220,6 +1237,9 @@ async fn join_node(
         ));
     };
     validate_wg_pubkey(&req.wireguard_pubkey)?;
+    if let Some(ep) = &req.endpoint {
+        validate_wg_endpoint(ep)?;
+    }
 
     let node_key = format!("/ucloud/nodes/{node_id}");
     let mut node: NodeRecord = get_json(state.store(), &node_key)
@@ -1245,6 +1265,7 @@ async fn join_node(
             dns_names: &dns_names,
             ip_addrs: &ip_addrs,
             ttl_days: state.config().pki.node_cert_ttl_days,
+            client_auth: true,
         },
     )?;
 
@@ -1276,9 +1297,18 @@ async fn join_node(
     .await?;
 
     let manifest = state.refresh_manifest_cache().await?;
-    let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
-        .await?
-        .unwrap_or_default();
+    // Workers receive ONLY the least-privilege k3s agent token so a
+    // compromised worker cannot join k3s as a control-plane server.
+    let k3s_token: String = if node.role == NodeRole::Worker {
+        get_json(state.store(), "/ucloud/k3s_agent_token")
+            .await?
+            .filter(|s: &String| !s.is_empty())
+            .unwrap_or_default()
+    } else {
+        get_json(state.store(), "/ucloud/k3s_token")
+            .await?
+            .unwrap_or_default()
+    };
     let k3s_server_url = format!("https://{}:6443", state.local_wg_ip());
     let wireguard_peers = manifest.bootstrap_cache.wireguard_peers.clone();
 
@@ -1300,11 +1330,12 @@ async fn node_heartbeat(
     Json(req): Json<NodeHeartbeatRequest>,
 ) -> Result<Json<NodeHeartbeatResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
-    if caller.username != node_id && caller.role < Role::ClusterAdmin {
-        return Err(CtlError::Forbidden(
-            "node may only report its own heartbeat".into(),
-        ));
-    }
+    authorize(
+        &caller,
+        &Action::NodeHeartbeat {
+            node_id: node_id.clone(),
+        },
+    )?;
 
     let key = format!("/ucloud/nodes/{node_id}");
     let mut node: NodeRecord = get_json(state.store(), &key)
@@ -1537,6 +1568,22 @@ async fn issue_service_cert(
         },
     )?;
     reject_reserved_infra_name(&req.common_name, "common_name")?;
+    if !req
+        .dns_names
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(&req.common_name))
+    {
+        return Err(CtlError::Forbidden(format!(
+            "common_name `{}` must match one of the authorized dns_names",
+            req.common_name
+        )));
+    }
+    if !req.ip_addrs.is_empty() && caller.role < Role::ClusterAdmin {
+        return Err(CtlError::Forbidden(
+            "only cluster-admin or org-admin may mint certificates with IP SANs"
+                .into(),
+        ));
+    }
 
     let max_ttl = state.config().pki.service_cert_ttl_days;
     let ttl_days = req.ttl_days.unwrap_or(max_ttl).min(max_ttl).max(1);
@@ -1554,6 +1601,7 @@ async fn issue_service_cert(
             dns_names: &req.dns_names,
             ip_addrs: &req.ip_addrs,
             ttl_days,
+            client_auth: false,
         },
     )?;
     record_issued_cert(
@@ -1999,32 +2047,49 @@ mod tests {
         let bob = build_mtls_client(&ca, &enrolled.cert.chain_pem, &bob_key)
             .unwrap();
 
-        // Attack: `bob` requests a service cert with CN="alice" in his own
-        // DNS namespace, then attempts to authenticate to ucloud-ctl as alice.
+        // Layer 1: `bob` requesting a service cert with CN="alice" outside his
+        // authorized DNS names is rejected immediately with 403 Forbidden.
         let (spoof_csr, spoof_key) = generate_p384_csr(
             "alice",
             &["web.bob.svc.acme.ucloud".to_string()],
             &[],
         )
         .unwrap();
-        let spoof_cert: IssuedCertBundle = bob
+        let blocked_issue = bob
             .post(format!("{}/v1/certs/service", srv.base))
             .json(&IssueServiceCertRequest {
                 common_name: "alice".to_string(),
                 dns_names: vec!["web.bob.svc.acme.ucloud".to_string()],
                 ip_addrs: vec![],
-                csr_pem: spoof_csr,
+                csr_pem: spoof_csr.clone(),
                 ttl_days: Some(7),
             })
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        assert_eq!(blocked_issue.status(), reqwest::StatusCode::FORBIDDEN);
 
+        // Layer 2 (defense in depth): even if an Infra CA signed a cert with
+        // CN="alice" and ClientAuth EKU, ucloud-ctl rejects it because human
+        // principals must chain strictly to an active Identity CA.
+        let direct_cert = sign_infra_csr(
+            &srv.init.bootstrap_bundle.infra_ca,
+            &srv.init.manifest.authoritative.root_ca_cert_pem,
+            &spoof_csr,
+            &InfraCertRequest {
+                org_id: &srv.init.manifest.authoritative.org_id,
+                common_name: "alice",
+                spiffe_path: "service/bob/alice",
+                dns_names: &["web.bob.svc.acme.ucloud".to_string()],
+                ip_addrs: &[],
+                ttl_days: 7,
+                client_auth: true,
+            },
+        )
+        .unwrap();
         let attacker =
-            build_mtls_client(&ca, &spoof_cert.chain_pem, &spoof_key).unwrap();
+            build_mtls_client(&ca, &direct_cert.chain_pem, &spoof_key)
+                .unwrap();
         let resp = attacker
             .get(format!("{}/v1/status", srv.base))
             .send()
@@ -2097,7 +2162,7 @@ mod tests {
             .unseal_with_passphrase("very-secure-passphrase")
             .unwrap();
         let current: GlobalManifest = srv
-            .pinned
+            .admin
             .get(format!("{}/v1/manifest", srv.base))
             .send()
             .await
@@ -2508,7 +2573,7 @@ mod tests {
             .unwrap();
         assert_eq!(rev.status(), reqwest::StatusCode::OK);
         let after_manifest: GlobalManifest = srv
-            .pinned
+            .admin
             .get(format!("{}/v1/manifest", srv.base))
             .send()
             .await
@@ -2751,5 +2816,220 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    #[tokio::test]
+    async fn blocks_service_cert_cn_spoofing_ip_sans_and_unauth_manifest() {
+        let srv = spawn_test_server().await;
+        let (_created, bob) = enroll_test_developer(&srv, "bob").await;
+
+        // Unauthenticated /v1/manifest must return 401.
+        let unauth_manifest = srv
+            .pinned
+            .get(format!("{}/v1/manifest", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_manifest.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // Developer attempting to spoof k3s request-header CN
+        // `system:auth-proxy` with authorized DNS SAN must be denied (403).
+        let (csr, _) = generate_p384_csr(
+            "system:auth-proxy",
+            &["app.bob.svc.acme.ucloud".to_string()],
+            &[],
+        )
+        .unwrap();
+        let spoof_cn = bob
+            .post(format!("{}/v1/certs/service", srv.base))
+            .json(&IssueServiceCertRequest {
+                common_name: "system:auth-proxy".to_string(),
+                dns_names: vec!["app.bob.svc.acme.ucloud".to_string()],
+                ip_addrs: vec![],
+                csr_pem: csr.clone(),
+                ttl_days: Some(7),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof_cn.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Developer attempting to request an arbitrary IP SAN (e.g.
+        // controller WG IP 10.90.0.1) must be denied (403).
+        let spoof_ip = bob
+            .post(format!("{}/v1/certs/service", srv.base))
+            .json(&IssueServiceCertRequest {
+                common_name: "app.bob.svc.acme.ucloud".to_string(),
+                dns_names: vec!["app.bob.svc.acme.ucloud".to_string()],
+                ip_addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    10, 90, 0, 1,
+                ))],
+                csr_pem: csr,
+                ttl_days: Some(7),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof_ip.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn blocks_endpoint_injection_and_isolates_worker_tokens_and_rbac() {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+
+        // Newline-injected WireGuard endpoint must be rejected (400).
+        let bad_ep = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-bad".to_string(),
+                role: NodeRole::Worker,
+                endpoint: Some("192.168.77.20:51820\nPostUp = id".to_string()),
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ep.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Enroll a valid worker and verify:
+        // 1) It receives k3s_agent_token != k3s_token (cannot join as server).
+        // 2) Its node cert authenticates as Role::Node: allowed own heartbeat
+        //    and /v1/manifest, denied /v1/users, /v1/maintenance/pause, and
+        //    /v1/nodes/{node0}/reboot.
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-iso".to_string(),
+                role: NodeRole::Worker,
+                endpoint: Some("192.168.77.21:51820".to_string()),
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let wg = WireGuardKeypair::generate();
+        let (csr, key) = generate_p384_csr("worker-iso", &[], &[]).unwrap();
+        // Also verify join rejects injected endpoint.
+        let bad_join = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                csr_pem: csr.clone(),
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                endpoint: Some(
+                    "192.168.77.21:51820\nAllowedIPs = 0.0.0.0/0".to_string(),
+                ),
+                pq_encapsulation_key_b64: None,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_join.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                csr_pem: csr,
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                endpoint: Some("192.168.77.21:51820".to_string()),
+                pq_encapsulation_key_b64: None,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(joined.k3s_token, "");
+        assert_ne!(joined.k3s_token, srv.init.bootstrap_bundle.k3s_token);
+        assert_eq!(
+            joined.k3s_token,
+            srv.init.bootstrap_bundle.k3s_agent_token
+        );
+
+        let worker_client =
+            build_mtls_client(&ca, &joined.node_cert.chain_pem, &key).unwrap();
+        assert_worker_least_privilege(
+            &srv,
+            &worker_client,
+            &joined.node.node_id,
+        )
+        .await;
+    }
+
+    async fn assert_worker_least_privilege(
+        srv: &TestServer,
+        worker_client: &reqwest::Client,
+        worker_id: &NodeId,
+    ) {
+        let own_hb = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: Some("boot-w1".into()),
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(own_hb.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            worker_client
+                .get(format!("{}/v1/manifest", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            worker_client
+                .get(format!("{}/v1/users", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            worker_client
+                .post(format!("{}/v1/maintenance/pause", srv.base))
+                .json(&PauseMaintenanceRequest { reason: None })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            worker_client
+                .post(format!(
+                    "{}/v1/nodes/{}/reboot",
+                    srv.base, srv.init.bootstrap_bundle.node0_id
+                ))
+                .json(&NodeRebootRequest::default())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
     }
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::BootstrapBundle;
 use ucloud_core::{
@@ -59,9 +60,15 @@ impl AppState {
             .is_none()
         {
             put_json(store.as_ref(), "/ucloud/config", &bundle.config).await?;
-            put_json(store.as_ref(), "/ucloud/manifest", &bundle.manifest)
-                .await?;
             put_json(store.as_ref(), "/ucloud/k3s_token", &bundle.k3s_token)
+                .await?;
+            let agent_tok = if bundle.k3s_agent_token.is_empty() {
+                let raw: [u8; 32] = rand::rng().random();
+                hex::encode(raw)
+            } else {
+                bundle.k3s_agent_token.clone()
+            };
+            put_json(store.as_ref(), "/ucloud/k3s_agent_token", &agent_tok)
                 .await?;
 
             let admin = PrincipalRecord {
@@ -112,6 +119,11 @@ impl AppState {
                 &node0,
             )
             .await?;
+            // Write `/ucloud/manifest` LAST as the atomic seed-complete marker
+            // so a partial first-boot failure can safely retry without locking
+            // out the founding admin.
+            put_json(store.as_ref(), "/ucloud/manifest", &bundle.manifest)
+                .await?;
         }
 
         let keys = ControllerKeys {

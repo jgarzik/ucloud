@@ -22,6 +22,12 @@ const ETCD_SHA256_AMD64: &str =
     "eff6ac621d41711085d0f38fab17d8fa3705f6326c3ff11301a1f5a71fc94edd";
 const ETCD_SHA256_ARM64: &str =
     "7d717a62520bf39fa1115dfbb1df79479ff74b5eda0914f4132bfa60a48b9549";
+const K3S_VERSION: &str = "v1.31.6+k3s1";
+const K3S_VERSION_URL: &str = "v1.31.6%2Bk3s1";
+const K3S_SHA256_AMD64: &str =
+    "9f82f06b4cf318fcf4eeda3f4fedaa10c0cebc418b1a047e72b104f5ea7874c5";
+const K3S_SHA256_ARM64: &str =
+    "1909a4904e5b426e2aac50ef1a72821a9a03e744ea896f26b7e415a490fdfac6";
 const CERT_MANAGER_VERSION: &str = "v1.17.1";
 
 /// Parameters for configuring `ucloud-etcd` (single-node or HA Raft member).
@@ -99,11 +105,13 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     );
     write_k3s_custom_cas(&bundle.k3s_cas, &k3s_parent_chain)?;
     install_k3s_primary(
+        &driver,
         bundle.node0_wg_ip,
         &bundle.config.org_domain,
         bundle.config.network.pod_cidr,
         bundle.config.network.service_cidr,
         &bundle.k3s_token,
+        &bundle.k3s_agent_token,
     )?;
 
     if bundle.config.deploy_cert_manager {
@@ -415,37 +423,238 @@ pub async fn wait_for_ctl_health(
     );
 }
 
+/// Downloads the pinned `k3s` release binary, verifies its SHA-256 digest,
+/// installs `/usr/local/bin/k3s`, and links `kubectl`/`crictl`/`ctr`.
+pub fn ensure_k3s_binary() -> Result<()> {
+    if !Path::new("/usr/local/bin/k3s").exists() {
+        let (bin_name, expected_sha) = match std::env::consts::ARCH {
+            "aarch64" => ("k3s-arm64", K3S_SHA256_ARM64),
+            _ => ("k3s", K3S_SHA256_AMD64),
+        };
+        let url = format!(
+            "https://github.com/k3s-io/k3s/releases/download/\
+             {K3S_VERSION_URL}/{bin_name}"
+        );
+        info!(
+            version = K3S_VERSION,
+            url = %url,
+            "downloading and verifying SHA-256 of pinned k3s binary"
+        );
+        run_cmd(
+            "bash",
+            &[
+                "-euo",
+                "pipefail",
+                "-c",
+                &format!(
+                    "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+                     curl -fsSL '{url}' -o \"$tmp/k3s\"; \
+                     echo '{expected_sha}  '$tmp'/k3s' | sha256sum -c -; \
+                     install -m 0755 \"$tmp/k3s\" /usr/local/bin/k3s"
+                ),
+            ],
+        )?;
+    }
+    for link in ["kubectl", "crictl", "ctr"] {
+        let target = format!("/usr/local/bin/{link}");
+        if !Path::new(&target).exists() {
+            let _ = std::os::unix::fs::symlink("/usr/local/bin/k3s", &target);
+        }
+    }
+    Ok(())
+}
+
+/// Renders the `k3s.service` systemd unit for a primary (`--cluster-init`) or
+/// secondary HA (`--server <url>`) controller. Tokens are read strictly from
+/// `0600` `/etc/rancher/k3s/k3s.env`, never placed on command-line argv.
+pub fn render_k3s_server_unit(
+    wg_ip: Ipv4Addr,
+    org_domain: &str,
+    pod_cidr: ipnet::Ipv4Net,
+    svc_cidr: ipnet::Ipv4Net,
+    join_server_url: Option<&str>,
+) -> String {
+    let cluster_flag = match join_server_url {
+        Some(url) => format!("--server {url}"),
+        None => "--cluster-init".to_string(),
+    };
+    format!(
+        "[Unit]\n\
+         Description=Lightweight Kubernetes (Ulti-cloud Cluster 0)\n\
+         After=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\
+         Wants=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\n\
+         [Service]\n\
+         Type=notify\n\
+         EnvironmentFile=-/etc/rancher/k3s/k3s.env\n\
+         KillMode=process\n\
+         Delegate=yes\n\
+         LimitNOFILE=1048576\n\
+         LimitNPROC=infinity\n\
+         LimitCORE=infinity\n\
+         TasksMax=infinity\n\
+         TimeoutStartSec=0\n\
+         Restart=always\n\
+         RestartSec=5s\n\
+         ExecStartPre=-/sbin/modprobe br_netfilter\n\
+         ExecStartPre=-/sbin/modprobe overlay\n\
+         ExecStart=/usr/local/bin/k3s server \\\n\
+           {cluster_flag} \\\n\
+           --node-ip={wg_ip} \\\n\
+           --advertise-address={wg_ip} \\\n\
+           --flannel-iface=wg0 \\\n\
+           --cluster-cidr={pod_cidr} \\\n\
+           --service-cidr={svc_cidr} \\\n\
+           --tls-san={wg_ip} \\\n\
+           --tls-san=c0.{org_domain} \\\n\
+           --write-kubeconfig-mode=0640\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+/// Renders the `k3s-agent.service` systemd unit for a worker node. Server URL
+/// and least-privilege agent token are read from `0600`
+/// `/etc/rancher/k3s/k3s-agent.env`.
+pub fn render_k3s_agent_unit(wg_ip: Ipv4Addr) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Lightweight Kubernetes Agent (Ulti-cloud worker)\n\
+         After=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\
+         Wants=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\n\
+         [Service]\n\
+         Type=exec\n\
+         EnvironmentFile=-/etc/rancher/k3s/k3s-agent.env\n\
+         KillMode=process\n\
+         Delegate=yes\n\
+         LimitNOFILE=1048576\n\
+         LimitNPROC=infinity\n\
+         LimitCORE=infinity\n\
+         TasksMax=infinity\n\
+         TimeoutStartSec=0\n\
+         Restart=always\n\
+         RestartSec=5s\n\
+         ExecStartPre=-/sbin/modprobe br_netfilter\n\
+         ExecStartPre=-/sbin/modprobe overlay\n\
+         ExecStart=/usr/local/bin/k3s agent \\\n\
+           --node-ip={wg_ip} \\\n\
+           --flannel-iface=wg0\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+fn write_k3s_server_env(token: &str, agent_token: &str) -> Result<()> {
+    let env = if agent_token.is_empty() {
+        format!("K3S_TOKEN={token}\n")
+    } else {
+        format!("K3S_TOKEN={token}\nK3S_AGENT_TOKEN={agent_token}\n")
+    };
+    write_file_mode(Path::new("/etc/rancher/k3s/k3s.env"), &env, 0o600)
+}
+
 pub fn install_k3s_primary(
+    driver: &dyn OsDriver,
     wg_ip: Ipv4Addr,
     org_domain: &str,
     pod_cidr: ipnet::Ipv4Net,
     svc_cidr: ipnet::Ipv4Net,
     token: &str,
+    agent_token: &str,
 ) -> Result<()> {
-    if !Path::new("/usr/local/bin/k3s").exists() {
-        info!("installing k3s server with chained custom org CAs");
-        let cmd = format!(
-            "curl -sfL https://get.k3s.io | \
-             INSTALL_K3S_EXEC='server --cluster-init \
-             --node-ip={wg_ip} --advertise-address={wg_ip} \
-             --flannel-iface=wg0 \
-             --cluster-cidr={pod_cidr} --service-cidr={svc_cidr} \
-             --tls-san={wg_ip} --tls-san=c0.{org_domain} \
-             --write-kubeconfig-mode=0640' \
-             K3S_TOKEN='{token}' sh -s -"
-        );
-        if let Err(err) = run_cmd("bash", &["-euo", "pipefail", "-c", &cmd]) {
-            let logs = run_cmd(
-                "journalctl",
-                &["-u", "k3s", "--no-pager", "-n", "40"],
-            )
-            .unwrap_or_default();
-            bail!("{err}\n{logs}");
-        }
+    install_k3s_server_inner(
+        driver,
+        wg_ip,
+        org_domain,
+        pod_cidr,
+        svc_cidr,
+        None,
+        token,
+        agent_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_k3s_ha_server(
+    driver: &dyn OsDriver,
+    wg_ip: Ipv4Addr,
+    org_domain: &str,
+    pod_cidr: ipnet::Ipv4Net,
+    svc_cidr: ipnet::Ipv4Net,
+    server_url: &str,
+    token: &str,
+    agent_token: &str,
+) -> Result<()> {
+    install_k3s_server_inner(
+        driver,
+        wg_ip,
+        org_domain,
+        pod_cidr,
+        svc_cidr,
+        Some(server_url),
+        token,
+        agent_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_k3s_server_inner(
+    driver: &dyn OsDriver,
+    wg_ip: Ipv4Addr,
+    org_domain: &str,
+    pod_cidr: ipnet::Ipv4Net,
+    svc_cidr: ipnet::Ipv4Net,
+    join_server_url: Option<&str>,
+    token: &str,
+    agent_token: &str,
+) -> Result<()> {
+    ensure_k3s_binary()?;
+    std::fs::create_dir_all("/etc/rancher/k3s")?;
+    write_k3s_server_env(token, agent_token)?;
+    let unit = render_k3s_server_unit(
+        wg_ip,
+        org_domain,
+        pod_cidr,
+        svc_cidr,
+        join_server_url,
+    );
+    if let Err(err) = driver.install_systemd_unit("k3s.service", &unit) {
+        let logs =
+            run_cmd("journalctl", &["-u", "k3s", "--no-pager", "-n", "40"])
+                .unwrap_or_default();
+        bail!("{err}\n{logs}");
     }
     let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
+    for _ in 0..30 {
+        if Path::new("/etc/rancher/k3s/k3s.yaml").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
     install_k3s_wg_dropin("k3s")?;
+    Ok(())
+}
+
+pub fn install_k3s_agent(
+    driver: &dyn OsDriver,
+    wg_ip: Ipv4Addr,
+    server_url: &str,
+    agent_token: &str,
+) -> Result<()> {
+    ensure_k3s_binary()?;
+    std::fs::create_dir_all("/etc/rancher/k3s")?;
+    let env = format!("K3S_URL={server_url}\nK3S_TOKEN={agent_token}\n");
+    write_file_mode(Path::new("/etc/rancher/k3s/k3s-agent.env"), &env, 0o600)?;
+    let unit = render_k3s_agent_unit(wg_ip);
+    if let Err(err) = driver.install_systemd_unit("k3s-agent.service", &unit) {
+        let logs = run_cmd(
+            "journalctl",
+            &["-u", "k3s-agent", "--no-pager", "-n", "40"],
+        )
+        .unwrap_or_default();
+        bail!("{err}\n{logs}");
+    }
+    install_k3s_wg_dropin("k3s-agent")?;
     Ok(())
 }
 
@@ -745,5 +954,29 @@ mod tests {
             "spec:\n  acme:\n    server: https://10.90.0.1:8443/acme/directory\n"
         ));
         assert!(yaml.contains("            ingressClassName: traefik\n"));
+    }
+
+    #[test]
+    fn renders_secret_free_k3s_systemd_units() {
+        let pod_cidr: ipnet::Ipv4Net = "10.91.0.0/16".parse().unwrap();
+        let svc_cidr: ipnet::Ipv4Net = "10.92.0.0/16".parse().unwrap();
+        let srv = render_k3s_server_unit(
+            Ipv4Addr::new(10, 90, 0, 1),
+            "acme.ucloud",
+            pod_cidr,
+            svc_cidr,
+            None,
+        );
+        assert!(srv.contains("EnvironmentFile=-/etc/rancher/k3s/k3s.env"));
+        assert!(srv.contains("--cluster-init"));
+        assert!(srv.contains("wg-quick@wg0.service"));
+        assert!(!srv.contains("K3S_TOKEN"));
+
+        let agent = render_k3s_agent_unit(Ipv4Addr::new(10, 90, 0, 2));
+        assert!(
+            agent.contains("EnvironmentFile=-/etc/rancher/k3s/k3s-agent.env")
+        );
+        assert!(agent.contains("--node-ip=10.90.0.2"));
+        assert!(!agent.contains("K3S_TOKEN"));
     }
 }

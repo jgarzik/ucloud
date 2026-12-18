@@ -5,9 +5,9 @@ pub mod model;
 pub mod rbac;
 
 pub use config::{
-    validate_dns_label, validate_domain_name, BootstrapDelivery,
-    ClusterConfig, HaMode, HostOs, MaintenancePolicy, NetworkConfig,
-    Node0Config, PkiPolicy, StorageConfig, UserQuotaDefaults,
+    validate_dns_label, validate_domain_name, validate_wg_endpoint,
+    BootstrapDelivery, ClusterConfig, HaMode, HostOs, MaintenancePolicy,
+    NetworkConfig, Node0Config, PkiPolicy, StorageConfig, UserQuotaDefaults,
 };
 pub use error::CoreError;
 pub use ids::{ClusterId, NetworkId, NodeId, OrgId, PrincipalId};

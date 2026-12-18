@@ -144,12 +144,12 @@ pub async fn issue_user_kubeconfig_token(
 pub async fn revoke_user_k8s_access(
     kubeconfig: Option<&Path>,
     principal: &PrincipalRecord,
-) {
+) -> Result<(), String> {
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
-        return;
+        return Ok(());
     };
     let bin = kubectl_bin();
-    let _ = Command::new(bin)
+    let sa_out = Command::new(bin)
         .env("KUBECONFIG", kc_path)
         .args([
             "-n",
@@ -158,23 +158,38 @@ pub async fn revoke_user_k8s_access(
             "serviceaccount",
             "ucloud-user",
             "--ignore-not-found",
+            "--request-timeout=15s",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    let _ = Command::new(bin)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !sa_out.status.success() {
+        return Err(format!(
+            "failed deleting ServiceAccount ucloud-user in {}: {}",
+            principal.k8s_namespace,
+            String::from_utf8_lossy(&sa_out.stderr).trim()
+        ));
+    }
+    let crb_out = Command::new(bin)
         .env("KUBECONFIG", kc_path)
         .args([
             "delete",
             "clusterrolebinding",
             &format!("ucloud-admin-{}", principal.username),
             "--ignore-not-found",
+            "--request-timeout=15s",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !crb_out.status.success() {
+        return Err(format!(
+            "failed deleting ClusterRoleBinding for {}: {}",
+            principal.username,
+            String::from_utf8_lossy(&crb_out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Marks a Kubernetes node unschedulable prior to coordinated maintenance.
@@ -302,7 +317,7 @@ pub fn render_user_k8s_yaml(
     let cluster_role = match principal.role {
         Role::OrgAdmin | Role::ClusterAdmin => "admin",
         Role::Operator | Role::Developer | Role::MaintenanceAgent => "edit",
-        Role::Viewer => "view",
+        Role::Viewer | Role::Node => "view",
     };
 
     let mut yaml = format!(
@@ -341,9 +356,6 @@ pub fn render_user_k8s_yaml(
             "  name: ucloud-owner\n",
             "  namespace: {ns}\n",
             "subjects:\n",
-            "  - kind: User\n",
-            "    name: {user}\n",
-            "    apiGroup: rbac.authorization.k8s.io\n",
             "  - kind: ServiceAccount\n",
             "    name: ucloud-user\n",
             "    namespace: {ns}\n",
@@ -438,7 +450,10 @@ mod tests {
             "kind: ServiceAccount\nmetadata:\n  name: ucloud-user\n"
         ));
         assert!(yaml.contains("spec:\n  hard:\n    requests.cpu:"));
-        assert!(yaml.contains("subjects:\n  - kind: User\n    name: bob\n"));
+        assert!(yaml.contains(
+            "subjects:\n  - kind: ServiceAccount\n    name: ucloud-user\n"
+        ));
+        assert!(!yaml.contains("kind: User"));
         assert!(!yaml.contains("kind: ClusterRoleBinding"));
 
         let mut admin = principal;
