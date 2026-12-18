@@ -683,6 +683,7 @@ fn install_k3s_ha_server(
     }
     let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
     let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
+    crate::os::install_k3s_wg_dropin("k3s")?;
     Ok(())
 }
 

@@ -13,7 +13,8 @@ use ucloud_pki::K3sCaBundle;
 
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    run_cmd, write_file_mode, FirewallSpec, OsDriver, UbuntuLtsDriver,
+    install_k3s_wg_dropin, run_cmd, write_file_mode, FirewallSpec, OsDriver,
+    UbuntuLtsDriver,
 };
 
 const ETCD_VERSION: &str = "v3.5.17";
@@ -206,8 +207,8 @@ pub fn setup_ucloud_etcd_unit(
     let unit = format!(
         "[Unit]\n\
          Description=Ulti-cloud dedicated Cluster 0 etcd\n\
-         After=network-online.target wg-quick@wg0.service\n\
-         Wants=network-online.target\n\n\
+         After=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\
+         Wants=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\n\
          [Service]\n\
          User=ucloud-etcd\n\
          Group=ucloud-etcd\n\
@@ -437,6 +438,7 @@ pub fn install_k3s_primary(
     }
     let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
     let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
+    install_k3s_wg_dropin("k3s")?;
     Ok(())
 }
 
@@ -700,8 +702,8 @@ fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
 pub fn install_clud_service(driver: &dyn OsDriver) -> Result<()> {
     let unit = "[Unit]\n\
                 Description=Ulti-cloud Host OS and Node Agent\n\
-                After=network-online.target wg-quick@wg0.service\n\
-                Wants=network-online.target\n\n\
+                After=network-online.target wg-quick@wg0.service ucloud-nftables.service\n\
+                Wants=network-online.target wg-quick@wg0.service\n\n\
                 [Service]\n\
                 ExecStart=/usr/local/bin/clud run --state-dir /var/lib/ucloud/node\n\
                 Restart=always\n\

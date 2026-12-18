@@ -12,7 +12,8 @@ use ucloud_pki::{generate_p384_csr, PqPskKeypair, WireGuardKeypair};
 use crate::bootstrap::install_clud_service;
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    run_cmd, write_file_mode, FirewallSpec, OsDriver, UbuntuLtsDriver,
+    install_k3s_wg_dropin, run_cmd, write_file_mode, FirewallSpec, OsDriver,
+    UbuntuLtsDriver,
 };
 
 /// Joins a worker node to Cluster 0 using a signed single-use `NodeJoinBundle`.
@@ -221,5 +222,10 @@ fn install_k3s_worker(
          sh -s -"
     );
     run_cmd("bash", &["-euo", "pipefail", "-c", &cmd])?;
+    let unit_name = match role {
+        NodeRole::Controller => "k3s",
+        NodeRole::Worker => "k3s-agent",
+    };
+    install_k3s_wg_dropin(unit_name)?;
     Ok(())
 }

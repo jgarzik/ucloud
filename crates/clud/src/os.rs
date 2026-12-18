@@ -58,9 +58,7 @@ impl OsDriver for UbuntuLtsDriver {
         &self,
         policy: &MaintenancePolicy,
     ) -> Result<()> {
-        let reboot_time =
-            policy.window_utc.split('-').next().unwrap_or("03:00");
-        let cfg = render_unattended_upgrades_cfg(policy, reboot_time);
+        let cfg = render_unattended_upgrades_cfg(policy);
         write_file_mode(
             Path::new("/etc/apt/apt.conf.d/50ucloud-unattended-upgrades"),
             &cfg,
@@ -90,7 +88,14 @@ impl OsDriver for UbuntuLtsDriver {
             0o644,
         )?;
         run_cmd("nft", &["-f", "/etc/nftables.d/ucloud.nft"])?;
-        let _ = run_cmd("systemctl", &["enable", "nftables"]);
+        // Disable stock nftables.service so Ubuntu's `/etc/nftables.conf`
+        // (`flush ruleset`) never wipes `table inet ucloud` or k3s chains on
+        // reboot, and install our own pre-network persistence unit.
+        let _ = run_cmd("systemctl", &["disable", "nftables"]);
+        self.install_systemd_unit(
+            "ucloud-nftables.service",
+            &render_nftables_service_unit(),
+        )?;
         Ok(())
     }
 
@@ -113,6 +118,11 @@ impl OsDriver for UbuntuLtsDriver {
             peer_psks,
         );
         write_file_mode(Path::new("/etc/wireguard/wg0.conf"), &conf, 0o600)?;
+        write_file_mode(
+            Path::new("/etc/sysctl.d/99-ucloud.conf"),
+            &render_sysctl_conf(),
+            0o644,
+        )?;
         let _ = run_cmd("sysctl", &["-w", "net.ipv4.ip_forward=1"]);
 
         // Reconcile wg0 idempotently without dropping active tunnels when
@@ -176,19 +186,74 @@ impl OsDriver for UbuntuLtsDriver {
     }
 }
 
-pub fn render_unattended_upgrades_cfg(
-    policy: &MaintenancePolicy,
-    reboot_time: &str,
-) -> String {
-    let reboot = if policy.auto_reboot { "true" } else { "false" };
-    format!(
-        "Unattended-Upgrade::Allowed-Origins {{\n\
-         \x20   \"${{distro_id}}:${{distro_codename}}-security\";\n\
-         }};\n\
-         Unattended-Upgrade::Automatic-Reboot \"{reboot}\";\n\
-         Unattended-Upgrade::Automatic-Reboot-Time \"{reboot_time}\";\n\
-         Unattended-Upgrade::Remove-Unused-Dependencies \"true\";\n"
+/// Renders the `unattended-upgrades` apt configuration.
+///
+/// Unilateral `Automatic-Reboot` is ALWAYS disabled so nodes never reboot
+/// simultaneously and break Raft quorum. `unattended-upgrades` installs
+/// security updates and writes `/var/run/reboot-required`, which `clud` and
+/// `ucloud-ctl` coordinate serially with drain and quorum checks.
+pub fn render_unattended_upgrades_cfg(_policy: &MaintenancePolicy) -> String {
+    concat!(
+        "// Managed by Ulti-cloud clud. Reboots are coordinated by ucloud-ctl\n",
+        "// via /var/run/reboot-required so HA quorum is never broken.\n",
+        "Unattended-Upgrade::Allowed-Origins {\n",
+        "    \"${distro_id}:${distro_codename}-security\";\n",
+        "};\n",
+        "Unattended-Upgrade::Automatic-Reboot \"false\";\n",
+        "Unattended-Upgrade::Remove-Unused-Dependencies \"true\";\n",
     )
+    .to_string()
+}
+
+/// Renders the persistent systemd unit that loads `/etc/nftables.d/ucloud.nft`
+/// before networking comes up on every boot.
+pub fn render_nftables_service_unit() -> String {
+    concat!(
+        "[Unit]\n",
+        "Description=Ulti-cloud deny-by-default nftables firewall\n",
+        "DefaultDependencies=no\n",
+        "Before=network-pre.target shutdown.target\n",
+        "Wants=network-pre.target\n",
+        "Conflicts=shutdown.target\n\n",
+        "[Service]\n",
+        "Type=oneshot\n",
+        "RemainAfterExit=yes\n",
+        "ExecStart=/usr/sbin/nft -f /etc/nftables.d/ucloud.nft\n",
+        "ExecReload=/usr/sbin/nft -f /etc/nftables.d/ucloud.nft\n\n",
+        "[Install]\n",
+        "WantedBy=sysinit.target multi-user.target\n",
+    )
+    .to_string()
+}
+
+/// Renders persistent kernel sysctls required for WireGuard + k3s routing.
+pub fn render_sysctl_conf() -> String {
+    concat!(
+        "# Managed by Ulti-cloud clud\n",
+        "net.ipv4.ip_forward = 1\n",
+    )
+    .to_string()
+}
+
+/// Renders a systemd drop-in ensuring `k3s` / `k3s-agent` waits for `wg0` and
+/// the Ulti-cloud firewall before starting after reboot.
+pub fn render_k3s_wg_dropin() -> String {
+    concat!(
+        "[Unit]\n",
+        "After=wg-quick@wg0.service ucloud-nftables.service\n",
+        "Wants=wg-quick@wg0.service ucloud-nftables.service\n",
+    )
+    .to_string()
+}
+
+/// Installs the `wg-quick@wg0` ordering drop-in for `k3s` or `k3s-agent`.
+pub fn install_k3s_wg_dropin(service_name: &str) -> Result<()> {
+    let path = format!(
+        "/etc/systemd/system/{service_name}.service.d/10-ucloud-wg.conf"
+    );
+    write_file_mode(Path::new(&path), &render_k3s_wg_dropin(), 0o644)?;
+    let _ = run_cmd("systemctl", &["daemon-reload"]);
+    Ok(())
 }
 
 /// Renders a deny-by-default nftables ruleset confining k3s/etcd/kubelet
@@ -425,5 +490,27 @@ mod tests {
         assert!(wg.contains("Address = 10.90.0.1/16"));
         assert!(wg.contains("PresharedKey = PQPSK_TEST_BASE64"));
         assert!(wg.contains("AllowedIPs = 10.90.0.2/32"));
+    }
+
+    #[test]
+    fn host_os_configs_persist_across_reboot_and_disable_unilateral_reboots() {
+        let policy = MaintenancePolicy {
+            auto_reboot: true,
+            ..MaintenancePolicy::default()
+        };
+        let apt_cfg = render_unattended_upgrades_cfg(&policy);
+        assert!(apt_cfg.contains("Automatic-Reboot \"false\""));
+        assert!(!apt_cfg.contains("Automatic-Reboot \"true\""));
+
+        let nft_unit = render_nftables_service_unit();
+        assert!(nft_unit.contains("Before=network-pre.target"));
+        assert!(nft_unit.contains("/etc/nftables.d/ucloud.nft"));
+
+        let sysctl = render_sysctl_conf();
+        assert!(sysctl.contains("net.ipv4.ip_forward = 1"));
+
+        let dropin = render_k3s_wg_dropin();
+        assert!(dropin.contains("After=wg-quick@wg0.service"));
+        assert!(dropin.contains("Wants=wg-quick@wg0.service"));
     }
 }
