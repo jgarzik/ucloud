@@ -1,7 +1,7 @@
 # Ulti-cloud roadmap
 
-Upcoming milestones beyond the zero-to-one Cluster 0, PKI, WireGuard, and
-`clu` foundation:
+Upcoming milestones beyond the zero-to-one Cluster 0, two-stage local-Ansible
+bootstrap, HA Raft/k3s controllers, PKI, WireGuard PSKs, and `clu` foundation:
 
 ## Phase 2: Shared storage and cluster services
 
@@ -12,6 +12,8 @@ Upcoming milestones beyond the zero-to-one Cluster 0, PKI, WireGuard, and
   discovery mapped onto Kubernetes node labels and taints).
 - Optional workstation WireGuard mode (`clu wg up` / `clu wg down`) for
   direct private-network access to internal cluster services.
+- Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
+  in Global Manifest recovery metadata.
 
 ## Phase 3: Linux-inspired workload UX
 
@@ -25,8 +27,6 @@ Upcoming milestones beyond the zero-to-one Cluster 0, PKI, WireGuard, and
 
 - Subordinate clusters with per-cluster delegated Infrastructure CAs and
   offline local scheduling autonomy during WAN partitions.
-- Multi-node HA Cluster 0 (`ucloud-etcd` 3/5-node Raft quorum and HA
-  `ucloud-ctl`).
 - Additional `OsDriver` implementations (Debian, Fedora/Rocky, NixOS).
 - RFC 10073 Composite ML-DSA-87+P-384 X.509 leaf certificates once upstream
   `k3s`/Go supports composite X.509 chains, plus YubiKey/PKCS#11 hardware

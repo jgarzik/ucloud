@@ -1,18 +1,21 @@
 # Ulti-cloud administrator guide
 
-This guide covers initializing a new Ulti-cloud organization, safeguarding
-the offline Org Root CA, bootstrapping Cluster 0 Node 0 on Ubuntu 24.04 LTS,
-and managing users, AI agents, nodes, and certificates.
+This guide covers initializing an Ulti-cloud organization's offline Org Root,
+provisioning Ubuntu 24.04 LTS hosts with secret-free Stage 1 `cloud-init`,
+bootstrapping Cluster 0 over local Ansible, switching to HA mode, and
+managing users, AI agents, and nodes.
 
 ## Prerequisites
 
 - Target hosts running **Ubuntu 24.04 LTS** dedicated exclusively to
   Ulti-cloud (`clud` manages apt upgrades, `nftables`, WireGuard, and `k3s`).
-- `clu` installed on your admin workstation.
-- Prebuilt `clud` and `ucloud-ctl` binaries accessible either locally (for
-  `--stage-bins`) or at an HTTPS URL (for `--binary-base-url`).
+- `clu` installed on your admin workstation (no Ansible installation is
+  required on your workstation; Stage 2 playbooks are embedded in `clu` and
+  execute locally on each server).
+- Prebuilt `clud` and `ucloud-ctl` binaries alongside `clu` (or in a directory
+  passed via `--stage-bins`).
 
-## Step 1: Initialize the organization
+## Step 1: Initialize the Org Root (Wave 1)
 
 ### Interactive interview (default)
 
@@ -27,7 +30,7 @@ Prompts cover:
 
 1. Organization name (DNS-safe, e.g. `acme`, yielding `acme.ucloud`)
 2. Founding admin username (defaults to `$USER`)
-3. Cluster 0 Node 0 IP/hostname and delivery format (`cloud-init`,
+3. Cluster 0 primary controller IP/hostname and delivery format (`cloud-init`,
    `autoinstall`, `script`, or `ssh`)
 4. WireGuard overlay CIDR (default `10.90.0.0/16`)
 5. Offline Org Root recovery protection (Argon2id passphrase or Shamir M-of-N
@@ -35,12 +38,13 @@ Prompts cover:
 6. Autonomous Ubuntu maintenance window in UTC (default `03:00-05:00`)
 
 Pass `--advanced` to customize pod/service CIDRs, certificate TTLs,
-break-glass SSH, or Day 1 `cert-manager` deployment. Every interactive run
-writes `ucloud.toml` so future runs are reproducible.
+break-glass SSH, or Day 1 `cert-manager` deployment. Interactive runs print
+your 24-word BIP-39 Org Root recovery sheet and run a 2-word confirmation
+quiz (skip with `--yes` or `--config`).
 
 ### Preseed configuration (`--config`)
 
-Skip the interview completely with a TOML preseed file:
+Skip the interview with a TOML preseed file:
 
 ```toml
 org_name = "acme"
@@ -49,8 +53,8 @@ admin_username = "alice"
 deploy_cert_manager = true
 
 [node0]
-hostname = "c0-node0"
-endpoint = "192.168.77.10"
+hostname = "node1"
+endpoint = "203.0.113.10"
 ssh_user = "ubuntu"
 keep_breakglass_ssh = true
 delivery = "cloud-init"
@@ -101,14 +105,19 @@ UCLOUD_RECOVERY_PASSPHRASE='your-strong-passphrase' \
   clu init --config ucloud.toml --output-dir ./acme-init
 ```
 
-### Offline Org Root custody
+Optionally pass `--ssh-pubkey ~/.ssh/id_ed25519.pub` if your cloud provider
+or KVM setup does not inject an `ubuntu` SSH key automatically. Pass
+`--no-paper-file` if you prefer not to write `paper-backup.txt` to disk.
 
-`clu init` writes `recovery-kit.ucloud-recovery.json` (and `shamir-shares.txt`
-when Shamir is enabled). The offline dual Org Root keypair (ECDSA P-384 +
-ML-DSA-87) is **never** included in `bootstrap-bundle.json` and never touches
-Cluster 0.
+### Offline Org Root custody and recovery
 
-Verify your recovery kit before moving it to offline storage:
+`clu init` stores a passphrase- or Shamir-sealed Org Root record at
+`~/.config/ucloud/roots/<org>.root.json` (`0600`) and writes
+`recovery-kit.ucloud-recovery.json` plus `paper-backup.txt` in `--output-dir`.
+The 24-word BIP-39 phrase deterministically derives both the ECDSA P-384 and
+ML-DSA-87 Org Root keypairs via `HKDF-SHA384`.
+
+Verify your recovery kit before moving it offline:
 
 ```bash
 clu recovery verify --kit ./acme-init/recovery-kit.ucloud-recovery.json
@@ -123,46 +132,140 @@ clu recovery verify \
   --share 'ucloud-share-v1:...'
 ```
 
-Move the recovery kit (and distribute Shamir shares separately) to offline
-media immediately after verification.
+To reconstruct your local Org Root on a new workstation from the paper backup:
 
-## Step 2: Bootstrap Cluster 0 Node 0
+```bash
+clu recovery restore \
+  --org-name acme \
+  --org-id org_... \
+  --mnemonic "word1 word2 ... word24"
+```
 
-Choose any delivery method generated in `./acme-init/`:
+## Step 2: Provision servers with secret-free Stage 1 `cloud-init`
 
-- **Cloud VM (`cloud-init`):** Pass `cloud-init.yaml` as instance user-data
-  (with `--binary-base-url` set during `clu init` so the host downloads `clud`
-  and `ucloud-ctl`).
-- **Bare metal ISO/PXE (`autoinstall`):** Serve `autoinstall.yaml` to Ubuntu
-  Subiquity.
-- **Existing Ubuntu 24.04 LTS host via SSH push:**
+`./acme-init/cloud-init.yaml` is ~600 bytes and contains **zero secrets,
+private keys, or certificates**. It installs `ansible-core`,
+`wireguard-tools`, `nftables`, `unattended-upgrades`, `curl`,
+`ca-certificates`, and `jq`, preserving your provider's injected SSH keys on
+OVH, AWS, or Hetzner unless `--ssh-pubkey` was passed.
+
+You can paste the same `cloud-init.yaml` into your provider's install UI for
+one server (`node1`) or for all three servers (`node1`, `node2`, `node3`)
+simultaneously. For bare-metal ISO/PXE installs, serve `autoinstall.yaml` to
+Ubuntu Subiquity.
+
+## Step 3: Bootstrap Cluster 0 `node1` (Wave 2)
+
+Once `node1` finishes Stage 1 `cloud-init` and accepts SSH, run:
 
 ```bash
 clu bootstrap \
-  --bundle ./acme-init/bootstrap-bundle.json \
-  --ssh ubuntu@192.168.77.10 \
+  --org acme \
+  --ssh ubuntu@203.0.113.10 \
   --stage-bins ./target/release
 ```
 
-On Node 0, `clud bootstrap` configures:
+What happens under the hood:
 
-1. Hostname, `unattended-upgrades`, and deny-by-default `nftables`
-2. Native kernel WireGuard `wg0` (`10.90.0.1/16`)
-3. Dedicated `ucloud-etcd.service` (mTLS, isolated from k3s)
-4. Unprivileged `ucloud-ctl.service` (seeds `ucloud-etcd`, removes seed file)
-5. `k3s` server with custom org-chained CAs under
-   `/var/lib/rancher/k3s/server/tls/`
-6. `cert-manager` + `ucloud-ca` `ClusterIssuer` pointing to `ucloud-ctl` ACME
-7. `clud.service` reconciliation daemon, then shreds `bootstrap-bundle.json`
+1. **Stage 2a:** `clu` uploads `clud`, `ucloud-ctl`, and the embedded Stage 2
+   playbook to `/tmp/ucloud-stage/` and runs `ansible-playbook -c local` on
+   `node1`. The playbook verifies SHA-256 digests and runs
+   `clud keygen-controller`, which generates `node1`'s `User/Identity CA`,
+   `Infrastructure CA`, and WireGuard keys locally (`0600`) and exports only
+   public CSRs.
+2. **Workstation signing:** `clu` unlocks your local Org Root in RAM, signs
+   `node1`'s two CA CSRs, dual-signs genesis `GlobalManifest` rev 1
+   (`ha_mode = single-node`), and generates your founding admin P-384 keypair
+   and CSR locally.
+3. **Stage 2b:** `clu` pushes only public signed certs, the manifest, and
+   your admin CSR. `clud apply-controller` configures `nftables` (blocking
+   pod access to `169.254.169.254/32`), brings up `wg0` (`10.90.0.1`), starts
+   dedicated `ucloud-etcd` (`2399`/`2400`) and unprivileged `ucloud-ctl`
+   (`8443`), initializes `k3s` with custom org-chained CAs, deploys
+   `cert-manager` wired to `ClusterIssuer/ucloud-ca`, signs your founding
+   admin CSR locally with `node1`'s `Identity CA`, starts `clud.service`, and
+   shreds `/tmp/ucloud-stage/`.
 
-Verify Node 0 is active (your founding admin context was already saved by
-`clu init`):
+Verify Cluster 0 is active:
 
 ```bash
 clu status
 ```
 
-## Step 3: Manage users and AI agents
+Expected output shows `HA Mode: single-node (1 controller)`, `k3s=ready`, and
+`cert-manager=ready`.
+
+## Step 4: Add worker nodes (single-node mode)
+
+Cluster 0 remains in `single-node` mode as worker nodes join.
+
+### SSH push via local Ansible (reachable hosts)
+
+```bash
+clu node add worker-1 \
+  --role worker \
+  --node-endpoint 203.0.113.11:51820 \
+  --ssh ubuntu@203.0.113.11 \
+  --stage-bins ./target/release
+```
+
+### Pull join (NATted edge nodes or cloud-init VMs)
+
+Omit `--ssh` to emit `cloud-init.yaml`, `join.sh`, and `join-bundle.json`
+into `--out-dir`:
+
+```bash
+clu node add pi-edge-1 --role worker --out-dir ./pi-edge-1
+```
+
+Each worker generates its own WireGuard, ECDSA P-384, and ML-KEM-1024 keys
+locally, derives a post-quantum WireGuard `PresharedKey` with Cluster 0,
+joins `wg0` and `k3s-agent`, and starts `clud.service`.
+
+## Step 5: Enable HA mode and add secondary controllers
+
+Adding controller nodes is blocked while Cluster 0 is in `single-node` mode.
+When you are ready to run a multi-controller Cluster 0 (3 controllers
+recommended for Raft quorum tolerance):
+
+1. Flip the permanent one-way HA switch (requires a human `org-admin` and
+   local Org Root unlock):
+
+```bash
+clu cluster enable-ha
+```
+
+2. Join `node2` and `node3` as HA controllers using the Stage 2 local-Ansible
+   CSR ceremony:
+
+```bash
+clu node add node2 \
+  --role controller \
+  --node-endpoint 203.0.113.12:51820 \
+  --ssh ubuntu@203.0.113.12 \
+  --stage-bins ./target/release
+
+clu node add node3 \
+  --role controller \
+  --node-endpoint 203.0.113.13:51820 \
+  --ssh ubuntu@203.0.113.13 \
+  --stage-bins ./target/release
+```
+
+Each secondary controller generates its own per-host `User/Identity CA` and
+`Infrastructure CA` keys locally, has its CSRs signed by your Org Root, joins
+`ucloud-etcd` safely as a Raft learner before automatic promotion to a full
+voting member over `wg0:2399`, joins `k3s server` over `wg0`, and shares
+fresh 256-bit WireGuard preshared keys with peer controllers.
+
+Verify HA quorum:
+
+```bash
+clu status
+clu node list
+```
+
+## Step 6: Manage users, AI agents, and nodes
 
 Add a human developer:
 
@@ -178,63 +281,32 @@ clu user add patch-bot --kind agent --role maintenance-agent --out bot.invite
 
 Built-in roles: `viewer`, `developer`, `maintenance-agent`, `operator`,
 `cluster-admin`, `org-admin`. Only human `org-admin` principals can authorize
-governance updates; `maintenance-agent` principals are bounded to their
-configured concurrency limit and cannot escalate permissions.
+governance updates or run `clu cluster enable-ha`.
 
-List or immediately revoke principals:
+List or immediately revoke principals and nodes:
 
 ```bash
 clu user list
 clu user revoke bob
-```
-
-Revocation takes effect on the next mTLS API call or certificate renewal
-attempt.
-
-## Step 4: Onboard and manage nodes
-
-### SSH push (reachable hosts)
-
-```bash
-clu node add worker-1 \
-  --role worker \
-  --node-endpoint 192.168.77.11:51820 \
-  --ssh ubuntu@192.168.77.11 \
-  --stage-bins ./target/release
-```
-
-### Pull join (NATted edge nodes or cloud-init VMs)
-
-Omit `--ssh` to emit `cloud-init.yaml`, `join.sh`, and `join-bundle.json`
-into `--out-dir`:
-
-```bash
-clu node add pi-edge-1 --role worker --out-dir ./pi-edge-1
-```
-
-Boot the node with `cloud-init.yaml` or execute `join.sh` on the host. The
-node generates its own WireGuard, ECDSA P-384, and ML-KEM-1024 keys locally,
-exchanges the single-use join token with Cluster 0, joins `wg0`, and starts
-`k3s-agent`. Cluster 0 automatically increments and re-signs the Global
-Manifest Bootstrap Cache so all peers converge via `clud`.
-
-List or revoke nodes:
-
-```bash
 clu node list
 clu node revoke <node-id>
 ```
 
-Revoking a node removes it from the Global Manifest WireGuard peer cache and
-rejects its mTLS credentials immediately.
-
 ## Operations and troubleshooting
 
-- **Inspect host daemons on Node 0:**
+- **Inspect host daemons on a controller:**
   `systemctl status ucloud-etcd ucloud-ctl k3s clud`
-- **Inspect WireGuard mesh:** `sudo wg show wg0`
-- **Inspect firewall:** `sudo nft list table inet ucloud`
+- **Inspect `ucloud-etcd` Raft members:**
+  ```bash
+  sudo etcdctl --endpoints=https://127.0.0.1:2399 \
+    --cacert=/var/lib/ucloud/ctl/ca.crt \
+    --cert=/var/lib/ucloud/ctl/etcd-client.crt \
+    --key=/var/lib/ucloud/ctl/etcd-client.key member list
+  ```
+- **Inspect WireGuard mesh and PSKs:** `sudo wg show wg0`
+- **Inspect firewall and IMDS drop rule:** `sudo nft list table inet ucloud`
 - **Verify Global Manifest integrity:** `clu manifest inspect`
 - **Backup Cluster 0 org state:** Snapshot `ucloud-etcd` with `etcdctl` using
-  the mTLS certs in `/var/lib/ucloud/ctl/` alongside a copy of `manifest.json`.
-  Keep `recovery-kit.ucloud-recovery.json` offline and independent of Cluster 0.
+  the mTLS certs in `/var/lib/ucloud/ctl/` alongside a copy of
+  `manifest.json`. Keep `paper-backup.txt` and
+  `recovery-kit.ucloud-recovery.json` offline and independent of Cluster 0.

@@ -13,17 +13,22 @@ universal root of trust.
 
 **Goals:**
 
-- **Zero-to-one opinionated bootstrap:** Take a fresh Ubuntu 24.04 LTS host
-  to a live Cluster 0 controller from a single signed bootstrap bundle
-  (`cloud-init`, Ubuntu `autoinstall`, shell script, or SSH push).
-- **Effortless X.509 and CA UX:** Offline dual-algorithm Org Root CA
-  (ECDSA P-384 + FIPS 204 ML-DSA-87), automatic short-lived client cert
-  renewal, namespace-scoped service certificates, and `cert-manager` wired to
-  Cluster 0's ACME issuer on Day 1.
-- **Full OS ownership:** A privileged host daemon (`clud`) manages the entire
-  host OS (`unattended-upgrades`, deny-by-default `nftables`, WireGuard,
-  disks, `k3s`), while an unprivileged controller (`ucloud-ctl`) owns PKI and
-  governance.
+- **Zero-secret cloud-init and local-Ansible bootstrap:** Provision Ubuntu
+  24.04 LTS hosts with a tiny (~600-byte) secret-free Stage 1 `cloud-init`,
+  then run embedded Stage 2 local-Ansible CSR ceremonies where private keys
+  never cross the wire.
+- **Effortless X.509 and CA UX:** Deterministic 24-word BIP-39 Org Root
+  (ECDSA P-384 + FIPS 204 ML-DSA-87), per-controller online CAs, automatic
+  short-lived client cert renewal, namespace-scoped service certificates, and
+  `cert-manager` wired to Cluster 0's ACME issuer on Day 1.
+- **Explicit single-node to HA progression:** Cluster 0 starts in single-node
+  mode even as workers join; an org-admin flips a permanent one-way switch
+  (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`
+  controllers.
+- **Full OS ownership:** A privileged host daemon (`clud`) manages the host OS
+  (`unattended-upgrades`, deny-by-default `nftables` with IMDS pod isolation,
+  WireGuard with ML-KEM-1024 preshared keys, `k3s`), while unprivileged
+  `ucloud-ctl` owns PKI and governance.
 - **Infrastructure independence:** No central SaaS provider, proprietary VPN
   coordinator, public DNS requirement, or blockchain dependency.
 
@@ -31,8 +36,8 @@ universal root of trust.
 
 - Supporting arbitrary unmanaged host layouts where the cluster does not own
   the underlying OS.
-- Exposing raw OpenSSL workflows or manual CA file juggling to admins or
-  users.
+- Exposing raw OpenSSL workflows, manual CA file juggling, or workstation
+  Ansible setups to admins or users.
 
 ## Quick start
 
@@ -51,7 +56,7 @@ Binaries land in `target/debug/`:
 - `ucloud-ctl` — unprivileged Cluster 0 controller, CA, and ACME issuer
 - `clud` — privileged host OS and node lifecycle daemon
 
-### Initialize an organization (admin)
+### Initialize an organization and bootstrap Cluster 0 (admin)
 
 Run the 6-prompt opinionated configuration interview (or bypass it with
 `--config ucloud.toml`):
@@ -62,21 +67,22 @@ clu init
 
 `clu init` generates:
 
+- `~/.config/ucloud/roots/<org>.root.json` — locally encrypted Org Root
+  (Argon2id + ChaCha20Poly1305 or Shamir M-of-N)
+- `paper-backup.txt` — 80-column printable 24-word BIP-39 recovery sheet
+  (deterministically recovers both ECDSA P-384 and ML-DSA-87 Org Root keys)
+- `recovery-kit.ucloud-recovery.json` — offline encrypted recovery kit
+- `cloud-init.yaml` and `autoinstall.yaml` — secret-free Stage 1 user-data
+  (~600 bytes, installs `ansible-core` and core packages; safe to paste into
+  OVH, AWS, Hetzner, or KVM for all servers at once)
 - `ucloud.toml` — reusable preseed configuration
-- `manifest.json` — dual-signed Global Manifest (the cluster root of trust)
-- `recovery-kit.ucloud-recovery.json` — offline Argon2id-encrypted Org Root
-  keypair (move offline immediately)
-- `bootstrap-bundle.json`, `cloud-init.yaml`, `autoinstall.yaml`, and
-  `bootstrap.sh` — canonical Node 0 bootstrap artifacts (never containing the
-  offline Root private key)
 
-Bootstrap Node 0 over SSH (or boot a fresh VM with `cloud-init.yaml`):
+Install Ubuntu 24.04 LTS on your servers using `cloud-init.yaml`, then
+bootstrap `node1` over SSH (zero private keys cross the wire; no Ansible
+needed on your laptop):
 
 ```bash
-clu bootstrap \
-  --bundle ucloud-init-acme/bootstrap-bundle.json \
-  --ssh ubuntu@192.168.77.10 \
-  --stage-bins target/debug
+clu bootstrap --org acme --ssh ubuntu@203.0.113.10 --stage-bins target/debug
 ```
 
 Check cluster health, add a developer, and add a worker node:
@@ -84,7 +90,16 @@ Check cluster health, add a developer, and add a worker node:
 ```bash
 clu status
 clu user add bob --role developer
-clu node add worker-1 --ssh ubuntu@192.168.77.11 --stage-bins target/debug
+clu node add worker-1 --ssh ubuntu@203.0.113.11 --stage-bins target/debug
+```
+
+When ready for multi-controller HA, flip the permanent one-way switch and add
+secondary controllers (`node2`, `node3`):
+
+```bash
+clu cluster enable-ha
+clu node add node2 --role controller --ssh ubuntu@203.0.113.12 \
+  --stage-bins target/debug
 ```
 
 ### Enroll and issue a service certificate (user)
@@ -102,11 +117,13 @@ over mTLS.
 
 ## Documentation
 
-- [DESIGN.md](DESIGN.md) — system architecture, PKI hierarchy, process
-  topology, and security invariants
-- [doc/admin-guide.md](doc/admin-guide.md) — initializing Cluster 0, managing
-  offline Root CA recovery, onboarding users and nodes
+- [DESIGN.md](DESIGN.md) — system architecture, PKI hierarchy, two-stage
+  bootstrap, HA Raft expansion, and security invariants
+- [doc/admin-guide.md](doc/admin-guide.md) — initializing the Org Root,
+  two-stage OVH/cloud/bare-metal provisioning, enabling HA, and managing users
+  and nodes
 - [doc/user-guide.md](doc/user-guide.md) — enrolling with `clu`, managing
   contexts, issuing service certificates, and using Kubernetes namespaces
-- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, linting, and testing
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, linting, and live
+  3-VM KVM E2E testing
 - [doc/roadmap.md](doc/roadmap.md) — upcoming phases and open milestones

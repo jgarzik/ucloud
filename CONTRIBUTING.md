@@ -1,15 +1,17 @@
 # Contributing to Ulti-cloud
 
 Welcome to Ulti-cloud. This monorepo contains the Rust CLI, controller, node
-daemon, cryptographic libraries, and end-to-end test harnesses.
+daemon, cryptographic libraries, Stage 2 Ansible playbooks, and end-to-end
+test harnesses.
 
 ## Prerequisites
 
 - Rust 1.88+ with `rustfmt` and `clippy`
 - `shellcheck` (validated automatically by `clu` integration tests)
+- `ansible-core` and `ansible-lint` (for validating `ansible/playbooks/*.yml`)
 - Python 3.12+
-- Optional for full KVM E2E tests: `/dev/kvm` access, `qemu-system-x86_64`,
-  `qemu-img`, and `xorriso`
+- Optional for full 3-VM KVM E2E tests: `/dev/kvm` access,
+  `qemu-system-x86_64`, `qemu-img`, and `xorriso`
 
 ## Build and verify
 
@@ -19,11 +21,16 @@ Always run local builds and test suites under `nice`:
 cargo fmt --all -- --check
 nice cargo clippy --workspace --all-targets -- -D warnings
 nice cargo test --workspace
+ansible-lint ansible/playbooks/*.yml
 ```
 
-Run the full rootless QEMU/KVM Ubuntu 24.04 LTS E2E suite (boots two real
-VMs, bootstraps Cluster 0, enrolls a user, and joins `worker-1` over native
-WireGuard):
+Run the full rootless 3-VM QEMU/KVM Ubuntu 24.04 LTS E2E suite (boots
+`node1`, `worker-1`, and `node2` simultaneously with the secret-free Stage 1
+`cloud-init.yaml`, runs Stage 2 local-Ansible CSR bootstrap, verifies live
+`cert-manager` certificate issuance, joins `worker-1` with ML-KEM-1024
+WireGuard PSK, flips `clu cluster enable-ha`, joins HA controller `node2`
+with `ucloud-etcd` Raft expansion, and verifies cross-controller multi-CA
+mTLS auth):
 
 ```bash
 nice python3 tests/e2e/run_kvm_e2e.py
@@ -36,15 +43,23 @@ up all temporary disks and QEMU processes on exit or `SIGINT`/`SIGTERM`.
 
 Key crates in `crates/`:
 
-- `ucloud-core` — domain types, TOML preseed config, RBAC and policy engine
-- `ucloud-pki` — ECDSA P-384 + ML-DSA-87 dual root, CMS multisig, Shamir
-  recovery kits, functional CAs, k3s CA chaining, ML-KEM-1024 WireGuard PSKs
-- `ucloud-manifest` — RFC 8785 Canonical JSON Global Manifest
-- `ucloud-bundle` — canonical bootstrap/join bundles and Ubuntu emitters
+- `ucloud-core` — domain types, TOML preseed config, `HaMode`, RBAC engine
+- `ucloud-pki` — deterministic BIP-39 ECDSA P-384 + ML-DSA-87 dual root, CMS
+  multisig, Shamir recovery kits, functional CAs, k3s CA chaining, ML-KEM-1024
+  WireGuard PSKs
+- `ucloud-manifest` — RFC 8785 Canonical JSON Global Manifest with multi-CA
+  and one-way `HaMode` verification
+- `ucloud-bundle` — Stage 1 secret-free `cloud-init`/`autoinstall`, CSR
+  ceremony payloads, and legacy one-shot bundle emitters
 - `ucloud-api` — HTTPS/JSON API contract and CA-pinned mTLS builders
-- `ucloud-ctl` — unprivileged Cluster 0 controller (`ucloud-etcd` + ACME)
-- `clud` — privileged host OS and node daemon (`OsDriver` / `UbuntuLtsDriver`)
-- `clu` — primary admin and user CLI
+- `ucloud-ctl` — unprivileged Cluster 0 controller (`ucloud-etcd` Raft,
+  multi-CA auth, ACME v2)
+- `clud` — privileged host OS and node daemon (`OsDriver`, Stage 2 CSR
+  ceremony, WireGuard/nftables/k3s/cert-manager)
+- `clu` — primary admin and user CLI with embedded Stage 2 Ansible playbooks
+
+Stage 2 Ansible playbooks live under `ansible/playbooks/` and are embedded
+directly into `clu` at compile time.
 
 ## Coding conventions
 

@@ -30,7 +30,9 @@ What happens under the hood:
    pinned exclusively to the organization's CA.
 4. `clu` saves your short-lived client certificate (default 7-day TTL),
    private key (`0600`), and verified `manifest.json` under
-   `~/.config/ucloud/contexts/<org>/`.
+   `~/.config/ucloud/contexts/<org>/`. In HA Cluster 0 deployments, your
+   certificate authenticates seamlessly against every controller in the
+   organization.
 
 If Cluster 0 is behind a local tunnel or non-default endpoint, pass
 `--endpoint`:
