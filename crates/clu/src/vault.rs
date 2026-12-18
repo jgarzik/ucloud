@@ -4,7 +4,9 @@ use anyhow::{bail, Context, Result};
 use dialoguer::{Input, Password};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use ucloud_core::{ClusterConfig, ClusterId, NetworkId, OrgId};
+use ucloud_core::{
+    validate_dns_label, ClusterConfig, ClusterId, NetworkId, OrgId,
+};
 use ucloud_pki::{DualRootKeypair, RecoveryKit};
 
 use crate::context::{config_root, write_mode};
@@ -25,13 +27,25 @@ pub struct LocalOrgRoot {
 }
 
 pub fn org_root_path(org_name: &str) -> Result<PathBuf> {
+    validate_dns_label(org_name, "org_name")?;
     Ok(config_root()?
         .join("roots")
         .join(format!("{org_name}.root.json")))
 }
 
-pub fn save_local_org_root(root: &LocalOrgRoot) -> Result<PathBuf> {
+pub fn save_local_org_root(
+    root: &LocalOrgRoot,
+    force: bool,
+) -> Result<PathBuf> {
     let path = org_root_path(&root.config.org_name)?;
+    if !force && path.exists() {
+        bail!(
+            "local Org Root record for `{}` already exists at {}; pass \
+             `--force` to overwrite",
+            root.config.org_name,
+            path.display()
+        );
+    }
     write_mode(&path, &serde_json::to_string_pretty(root)?, 0o600)?;
     Ok(path)
 }

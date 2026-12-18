@@ -12,7 +12,25 @@ use crate::dual::{DualRootKeypair, DualRootPublicKey};
 use crate::shamir::{combine_shares, split_secret};
 use crate::PkiError;
 
-/// Encrypted local Org Root Vault / offline recovery container.
+const DEFAULT_ARGON2_M_COST_KIB: u32 = 64 * 1024;
+const DEFAULT_ARGON2_T_COST: u32 = 3;
+const DEFAULT_ARGON2_P_COST: u32 = 1;
+const LEGACY_ARGON2_M_COST_KIB: u32 = 19 * 1024;
+const LEGACY_ARGON2_T_COST: u32 = 2;
+
+fn legacy_m_cost() -> u32 {
+    LEGACY_ARGON2_M_COST_KIB
+}
+
+fn legacy_t_cost() -> u32 {
+    LEGACY_ARGON2_T_COST
+}
+
+fn default_p_cost() -> u32 {
+    DEFAULT_ARGON2_P_COST
+}
+
+/// Encrypted local Org Root record / offline recovery container.
 ///
 /// Seals the 32-byte deterministic master seed (which recovers BOTH ECDSA
 /// P-384 and FIPS 204 ML-DSA-87 Org Root keys) alongside the public Root CA
@@ -25,6 +43,12 @@ pub struct RecoveryKit {
     pub root_public_key: DualRootPublicKey,
     pub root_ca_cert_pem: String,
     pub kdf: String,
+    #[serde(default = "legacy_m_cost")]
+    pub kdf_m_cost_kib: u32,
+    #[serde(default = "legacy_t_cost")]
+    pub kdf_t_cost: u32,
+    #[serde(default = "default_p_cost")]
+    pub kdf_p_cost: u32,
     pub salt_b64: String,
     pub nonce_b64: String,
     pub ciphertext_b64: String,
@@ -38,7 +62,7 @@ struct PlaintextRootSeed {
 }
 
 impl RecoveryKit {
-    /// Seals `root` into an Argon2id + ChaCha20Poly1305 vault / recovery kit.
+    /// Seals `root` into an Argon2id + ChaCha20Poly1305 recovery kit.
     pub fn seal_with_passphrase(
         org_id: &OrgId,
         org_name: &str,
@@ -46,13 +70,19 @@ impl RecoveryKit {
         root: &DualRootKeypair,
         passphrase: &str,
     ) -> Result<Self, PkiError> {
-        if passphrase.len() < 8 {
+        if passphrase.len() < 12 {
             return Err(PkiError::Recovery(
-                "recovery passphrase must be at least 8 characters".into(),
+                "recovery passphrase must be at least 12 characters".into(),
             ));
         }
         let salt: [u8; 16] = rand::rng().random();
-        let key = derive_key_argon2id(passphrase.as_bytes(), &salt)?;
+        let key = derive_key_argon2id(
+            passphrase.as_bytes(),
+            &salt,
+            DEFAULT_ARGON2_M_COST_KIB,
+            DEFAULT_ARGON2_T_COST,
+            DEFAULT_ARGON2_P_COST,
+        )?;
         seal_with_raw_key(
             org_id,
             org_name,
@@ -97,7 +127,13 @@ impl RecoveryKit {
         let salt = B64
             .decode(&self.salt_b64)
             .map_err(|e| PkiError::Encoding(e.to_string()))?;
-        let key = derive_key_argon2id(passphrase.as_bytes(), &salt)?;
+        let key = derive_key_argon2id(
+            passphrase.as_bytes(),
+            &salt,
+            self.kdf_m_cost_kib,
+            self.kdf_t_cost,
+            self.kdf_p_cost,
+        )?;
         self.unseal_with_raw_key(&key)
     }
 
@@ -185,6 +221,9 @@ fn seal_with_raw_key(
         } else {
             "argon2id-chacha20poly1305".to_string()
         },
+        kdf_m_cost_kib: DEFAULT_ARGON2_M_COST_KIB,
+        kdf_t_cost: DEFAULT_ARGON2_T_COST,
+        kdf_p_cost: DEFAULT_ARGON2_P_COST,
         salt_b64: B64.encode(salt),
         nonce_b64: B64.encode(nonce_bytes),
         ciphertext_b64: B64.encode(ciphertext),
@@ -196,8 +235,11 @@ fn seal_with_raw_key(
 fn derive_key_argon2id(
     passphrase: &[u8],
     salt: &[u8],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
 ) -> Result<Zeroizing<[u8; 32]>, PkiError> {
-    let params = Params::new(19 * 1024, 2, 1, Some(32))
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
         .map_err(|e| PkiError::Recovery(e.to_string()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = Zeroizing::new([0u8; 32]);

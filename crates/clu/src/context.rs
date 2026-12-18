@@ -1,10 +1,11 @@
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ucloud_core::Role;
+use ucloud_core::{validate_dns_label, Role};
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::IssuedCertBundle;
 
@@ -42,6 +43,7 @@ pub fn config_root() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config").join("ucloud"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn save_context(
     manifest: &GlobalManifest,
     cert: &IssuedCertBundle,
@@ -50,11 +52,20 @@ pub fn save_context(
     role: Role,
     k8s_namespace: &str,
     endpoint_override: Option<String>,
+    allow_overwrite: bool,
 ) -> Result<PathBuf> {
     manifest.verify()?;
     let root = config_root()?;
     let org_name = &manifest.authoritative.org_name;
+    validate_dns_label(org_name, "org_name")?;
     let ctx_dir = root.join("contexts").join(org_name);
+    if !allow_overwrite && ctx_dir.join("context.json").exists() {
+        bail!(
+            "context `{org_name}` already exists at {}; pass `--force` to \
+             overwrite existing credentials",
+            ctx_dir.display()
+        );
+    }
     std::fs::create_dir_all(&ctx_dir)?;
 
     write_mode(
@@ -87,14 +98,18 @@ pub fn load_active_context(
     org_override: Option<&str>,
 ) -> Result<LoadedContext> {
     let root = config_root()?;
-    let org_name = match org_override {
-        Some(name) => name.to_string(),
-        None => std::fs::read_to_string(root.join("active-context"))
+    let org_name = if let Some(name) = org_override {
+        validate_dns_label(name, "org_name")?;
+        name.to_string()
+    } else {
+        let name = std::fs::read_to_string(root.join("active-context"))
             .context(
                 "no active context; run `clu init` or `clu enroll` first",
             )?
             .trim()
-            .to_string(),
+            .to_string();
+        validate_dns_label(&name, "org_name")?;
+        name
     };
     let dir = root.join("contexts").join(&org_name);
     if !dir.exists() {
@@ -139,6 +154,7 @@ pub fn list_contexts() -> Result<(Option<String>, Vec<String>)> {
 }
 
 pub fn set_active_context(org_name: &str) -> Result<()> {
+    validate_dns_label(org_name, "org_name")?;
     let root = config_root()?;
     let dir = root.join("contexts").join(org_name);
     if !dir.exists() {
@@ -188,13 +204,37 @@ impl LoadedContext {
     }
 }
 
+/// Atomically writes `content` to `path` with exact Unix `mode` from creation
+/// (no world-readable window, crash-safe via fsync + rename).
 pub fn write_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("clu");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path =
+        parent.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp_path)
+        .with_context(|| {
+            format!("creating temp file {}", tmp_path.display())
+        })?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("writing {}", path.display()));
     }
-    std::fs::write(path, content)
-        .with_context(|| format!("writing {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {:o} {}", mode, path.display()))?;
+    drop(file);
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {:o} {}", mode, tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("renaming into {}", path.display()))?;
     Ok(())
 }

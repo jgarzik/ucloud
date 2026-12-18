@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use chrono::Utc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use ucloud_bundle::BootstrapBundle;
-use ucloud_core::ClusterConfig;
+use ucloud_bundle::{init_organization, BootstrapBundle};
+use ucloud_core::{ClusterConfig, Role};
 use ucloud_ctl::{serve_tls, AppState, MemoryStore};
 
 fn run_clu(cfg_dir: &Path, args: &[&str]) -> std::process::Output {
@@ -25,26 +26,76 @@ fn assert_ok(out: &std::process::Output, label: &str) {
     );
 }
 
-fn init_preseed_org_one_shot(work: &Path, admin_cfg_dir: &Path) -> PathBuf {
+fn seed_test_org_for_cli(work: &Path, admin_cfg_dir: &Path) -> PathBuf {
     let init_out = work.join("init-out");
-    let preseed_path = work.join("preseed.toml");
-    let preseed = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
-    std::fs::write(&preseed_path, preseed.to_toml().unwrap()).unwrap();
+    std::fs::create_dir_all(&init_out).unwrap();
+    let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+    let art = init_organization(&cfg, Some("correct-horse-battery")).unwrap();
 
-    let out = run_clu(
-        admin_cfg_dir,
-        &[
-            "init",
-            "--one-shot",
-            "--config",
-            preseed_path.to_str().unwrap(),
-            "--output-dir",
-            init_out.to_str().unwrap(),
-            "--passphrase",
-            "correct-horse-battery",
-        ],
-    );
-    assert_ok(&out, "clu init --one-shot");
+    std::fs::write(
+        init_out.join("manifest.json"),
+        art.manifest.to_pretty_json().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        init_out.join("recovery-kit.ucloud-recovery.json"),
+        serde_json::to_string_pretty(&art.recovery_kit).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        init_out.join("bootstrap-bundle.json"),
+        serde_json::to_string_pretty(&art.bootstrap_bundle).unwrap(),
+    )
+    .unwrap();
+
+    // Populate admin CLI context and local Org Root record directly.
+    let ctx_dir = admin_cfg_dir.join("contexts").join("acme");
+    std::fs::create_dir_all(&ctx_dir).unwrap();
+    std::fs::write(
+        ctx_dir.join("manifest.json"),
+        art.manifest.to_pretty_json().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(ctx_dir.join("client.crt"), &art.admin_cert.chain_pem)
+        .unwrap();
+    std::fs::write(
+        ctx_dir.join("client.key"),
+        art.admin_cert.key_pem.as_deref().unwrap(),
+    )
+    .unwrap();
+    let meta = serde_json::json!({
+        "org_name": "acme",
+        "username": "alice",
+        "role": Role::OrgAdmin,
+        "k8s_namespace": "u-alice",
+        "cert_issued_at": Utc::now(),
+        "cert_expires_at": art.admin_cert.expires_at,
+        "endpoint_override": null,
+    });
+    std::fs::write(
+        ctx_dir.join("context.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(admin_cfg_dir.join("active-context"), "acme").unwrap();
+
+    let roots_dir = admin_cfg_dir.join("roots");
+    std::fs::create_dir_all(&roots_dir).unwrap();
+    let local_root = serde_json::json!({
+        "version": 1,
+        "org_id": art.manifest.authoritative.org_id,
+        "network_id": art.manifest.authoritative.network_id,
+        "cluster0_id": art.manifest.authoritative.cluster0_id,
+        "config": cfg,
+        "root_ca_cert_pem": art.manifest.authoritative.root_ca_cert_pem,
+        "recovery_kit": art.recovery_kit,
+    });
+    std::fs::write(
+        roots_dir.join("acme.root.json"),
+        serde_json::to_string_pretty(&local_root).unwrap(),
+    )
+    .unwrap();
+
     init_out
 }
 
@@ -148,6 +199,28 @@ fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
     assert!(ci.contains("ansible-core"));
     assert!(!ci.contains("PRIVATE KEY"));
     assert!(!ci.contains("BEGIN CERTIFICATE"));
+    // Without --ssh-pubkey, autoinstall.yaml must NOT be emitted (avoids
+    // producing an un-loginable bare-metal host).
+    assert!(!init_out.join("autoinstall.yaml").exists());
+
+    // Running `clu init` a second time for the same org without `--force`
+    // must fail instead of destroying the existing Org Root record!
+    let dup = run_clu(
+        &cfg_dir,
+        &[
+            "init",
+            "--config",
+            preseed_path.to_str().unwrap(),
+            "--output-dir",
+            init_out.to_str().unwrap(),
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert!(
+        !dup.status.success(),
+        "second clu init without --force must fail"
+    );
 
     let verify_out = run_clu(
         &cfg_dir,
@@ -295,7 +368,7 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
     let work = TempDir::new().unwrap();
     let admin_cfg = work.path().join("admin-cfg");
     let bob_cfg = work.path().join("bob-cfg");
-    let init_out = init_preseed_org_one_shot(work.path(), &admin_cfg);
+    let init_out = seed_test_org_for_cli(work.path(), &admin_cfg);
     verify_offline_artifacts(&admin_cfg, &init_out);
 
     let (endpoint, server) =
@@ -380,10 +453,7 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
     assert!(node_out.join("join.sh").exists());
     verify_maintenance_cli(&admin_cfg, &endpoint);
 
-    verify_shellcheck(&[
-        init_out.join("bootstrap.sh"),
-        node_out.join("join.sh"),
-    ]);
+    verify_shellcheck(&[node_out.join("join.sh")]);
     server.abort();
 }
 

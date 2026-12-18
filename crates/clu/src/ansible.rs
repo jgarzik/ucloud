@@ -1,3 +1,4 @@
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,6 +9,8 @@ use ucloud_bundle::{
 };
 use ucloud_core::OrgId;
 use ucloud_pki::IssuedCertBundle;
+
+use crate::context::write_mode;
 
 const PLAYBOOK_CTRL_PREP: &str =
     include_str!("../../../ansible/playbooks/stage2-controller-prep.yml");
@@ -57,6 +60,20 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
+struct StageCleanup {
+    local_dir: PathBuf,
+    remote_ssh: Option<SshTarget>,
+}
+
+impl Drop for StageCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.local_dir);
+        if let Some(ssh) = &self.remote_ssh {
+            let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
+        }
+    }
+}
+
 /// Runs Stage 2a on a remote controller host using local Ansible
 /// (`ansible-playbook -c local`) and downloads ONLY public CSRs + pubkeys.
 pub fn run_stage2_controller_prep(
@@ -72,8 +89,12 @@ pub fn run_stage2_controller_prep(
     let ctl_sha = sha256_file_hex(&ctl_path)?;
 
     let local_tmp = temp_stage_dir("prep")?;
+    let _cleanup = StageCleanup {
+        local_dir: local_tmp.clone(),
+        remote_ssh: None,
+    };
     let pb_local = local_tmp.join("stage2-controller-prep.yml");
-    std::fs::write(&pb_local, PLAYBOOK_CTRL_PREP)?;
+    write_mode(&pb_local, PLAYBOOK_CTRL_PREP, 0o600)?;
 
     ssh_run(
         ssh,
@@ -109,7 +130,6 @@ pub fn run_stage2_controller_prep(
         &std::fs::read_to_string(&csr_local)
             .context("reading downloaded controller-csrs.json")?,
     )?;
-    let _ = std::fs::remove_dir_all(&local_tmp);
 
     if report.org_id != *org_id {
         bail!(
@@ -122,17 +142,25 @@ pub fn run_stage2_controller_prep(
 
 /// Runs Stage 2b on a remote controller host using local Ansible, optionally
 /// retrieving the founding admin's signed public certificate before shredding
-/// `/tmp/ucloud-stage`.
+/// `/tmp/ucloud-stage` (even on failure).
 pub fn run_stage2_controller_finish(
     ssh: &SshTarget,
     payload: &ControllerApplyPayload,
     fetch_admin_cert: bool,
 ) -> Result<Option<IssuedCertBundle>> {
     let local_tmp = temp_stage_dir("finish")?;
+    let _cleanup = StageCleanup {
+        local_dir: local_tmp.clone(),
+        remote_ssh: Some(ssh.clone()),
+    };
     let payload_local = local_tmp.join("controller-apply.json");
     let pb_local = local_tmp.join("stage2-controller-finish.yml");
-    std::fs::write(&payload_local, serde_json::to_string_pretty(payload)?)?;
-    std::fs::write(&pb_local, PLAYBOOK_CTRL_FINISH)?;
+    write_mode(
+        &payload_local,
+        &serde_json::to_string_pretty(payload)?,
+        0o600,
+    )?;
+    write_mode(&pb_local, PLAYBOOK_CTRL_FINISH, 0o600)?;
 
     scp_upload(
         ssh,
@@ -165,8 +193,6 @@ pub fn run_stage2_controller_finish(
         None
     };
 
-    let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
-    let _ = std::fs::remove_dir_all(&local_tmp);
     Ok(admin_cert)
 }
 
@@ -180,10 +206,18 @@ pub fn run_stage2_worker(
     let clud_sha = sha256_file_hex(&clud_path)?;
 
     let local_tmp = temp_stage_dir("worker")?;
+    let _cleanup = StageCleanup {
+        local_dir: local_tmp.clone(),
+        remote_ssh: Some(ssh.clone()),
+    };
     let bundle_local = local_tmp.join("join-bundle.json");
     let pb_local = local_tmp.join("stage2-worker.yml");
-    std::fs::write(&bundle_local, serde_json::to_string_pretty(join_bundle)?)?;
-    std::fs::write(&pb_local, PLAYBOOK_WORKER)?;
+    write_mode(
+        &bundle_local,
+        &serde_json::to_string_pretty(join_bundle)?,
+        0o600,
+    )?;
+    write_mode(&pb_local, PLAYBOOK_WORKER, 0o600)?;
 
     ssh_run(
         ssh,
@@ -209,8 +243,6 @@ pub fn run_stage2_worker(
          -e clud_sha256={clud_sha}"
     );
     ssh_run(ssh, &cmd)?;
-    let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
-    let _ = std::fs::remove_dir_all(&local_tmp);
     Ok(())
 }
 
@@ -220,7 +252,10 @@ fn temp_stage_dir(tag: &str) -> Result<PathBuf> {
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     ));
-    std::fs::create_dir_all(&dir)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
     Ok(dir)
 }
 
@@ -274,12 +309,21 @@ pub fn ssh_run(ssh: &SshTarget, remote_cmd: &str) -> Result<()> {
 }
 
 pub fn apply_ssh_host_opts(cmd: &mut Command) {
+    let insecure = std::env::var("UCLOUD_SSH_INSECURE_SKIP_VERIFY")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if let Ok(kh) = std::env::var("UCLOUD_SSH_KNOWN_HOSTS") {
+        if insecure {
+            cmd.args(["-o", "StrictHostKeyChecking=no"]);
+        } else {
+            cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+        }
+        cmd.args(["-o", &format!("UserKnownHostsFile={kh}")]);
+    } else if insecure {
         cmd.args([
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            &format!("UserKnownHostsFile={kh}"),
+            "UserKnownHostsFile=/dev/null",
         ]);
     } else {
         cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);

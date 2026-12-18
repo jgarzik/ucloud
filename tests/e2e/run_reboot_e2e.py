@@ -275,6 +275,7 @@ def run_clu(
         env={
             "UCLOUD_CONFIG_DIR": str(cfg_dir),
             "UCLOUD_SSH_KNOWN_HOSTS": "/dev/null",
+            "UCLOUD_SSH_INSECURE_SKIP_VERIFY": "1",
         },
         check=check,
     )

@@ -11,3 +11,7 @@ __pycache__/
 *.iso
 *.img
 *.ucloud-recovery.json
+ucloud-init-*/
+ucloud-node-*/
+paper-backup.txt
+shamir-share*.txt

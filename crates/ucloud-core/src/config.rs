@@ -298,6 +298,7 @@ impl ClusterConfig {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_dns_label(&self.org_name, "org_name")?;
+        validate_domain_name(&self.org_domain, "org_domain")?;
         validate_dns_label(&self.admin_username, "admin_username")?;
         validate_dns_label(&self.node0.hostname, "node0.hostname")?;
         validate_endpoint(&self.node0.endpoint)?;
@@ -315,6 +316,27 @@ impl ClusterConfig {
             )
         })
     }
+}
+
+pub fn validate_domain_name(
+    value: &str,
+    field: &str,
+) -> Result<(), CoreError> {
+    if value.is_empty() || value.len() > 253 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{field} must be 1..=253 characters"
+        )));
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    if labels.len() < 2 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{field} `{value}` must contain at least two dot-separated labels"
+        )));
+    }
+    for label in labels {
+        validate_dns_label(label, field)?;
+    }
+    Ok(())
 }
 
 pub fn validate_dns_label(value: &str, field: &str) -> Result<(), CoreError> {
@@ -505,5 +527,10 @@ mod tests {
             ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
         zero_conc.maintenance.max_concurrent_nodes = 0;
         assert!(zero_conc.validate().is_err());
+
+        let mut bad_domain =
+            ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
+        bad_domain.org_domain = "acme.ucloud;rm -rf /".to_string();
+        assert!(bad_domain.validate().is_err());
     }
 }

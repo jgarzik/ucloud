@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,10 +13,8 @@ use ucloud_api::{
     UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
-    emit_autoinstall_yaml, emit_bootstrap_script, emit_cloud_init_yaml,
     emit_node_join_cloud_init, emit_node_join_script, emit_stage1_autoinstall,
-    emit_stage1_cloud_init, init_org_root, init_organization, BinarySource,
-    BootstrapBundle, UserInviteBundle,
+    emit_stage1_cloud_init, init_org_root, BinarySource, UserInviteBundle,
 };
 use ucloud_core::{
     ClusterConfig, ClusterStatus, IssuedCertRecord, MaintenanceState,
@@ -31,22 +30,23 @@ use crate::ansible::{
 use crate::ceremony::{cmd_node_add_controller, ControllerAddOpts};
 use crate::client::CluClient;
 use crate::context::{
-    list_contexts, load_active_context, save_context, set_active_context,
-    write_mode,
+    config_root, list_contexts, load_active_context, save_context,
+    set_active_context, write_mode,
 };
 use crate::interview::run_interview;
-use crate::vault::{confirm_mnemonic_quiz, save_local_org_root, LocalOrgRoot};
+use crate::vault::{
+    confirm_mnemonic_quiz, org_root_path, save_local_org_root, LocalOrgRoot,
+};
 
 pub struct InitOpts {
     pub config: Option<PathBuf>,
     pub advanced: bool,
     pub output_dir: Option<PathBuf>,
-    pub binary_base_url: Option<String>,
     pub passphrase: Option<String>,
     pub ssh_pubkey: Option<String>,
     pub yes: bool,
     pub no_paper_file: bool,
-    pub one_shot: bool,
+    pub force: bool,
 }
 
 pub fn cmd_init(opts: InitOpts) -> Result<()> {
@@ -66,19 +66,30 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
         cfg.node0.ssh_pubkey = Some(resolve_ssh_pubkey(&key_arg)?);
     }
 
-    let out_dir = opts.output_dir.unwrap_or_else(|| {
-        PathBuf::from(format!("ucloud-init-{}", cfg.org_name))
-    });
-    std::fs::create_dir_all(&out_dir)?;
-
-    if opts.one_shot {
-        return run_init_one_shot(
-            &cfg,
-            passphrase.as_deref(),
-            &out_dir,
-            opts.binary_base_url,
+    if !opts.force && org_root_path(&cfg.org_name)?.exists() {
+        bail!(
+            "Org Root for `{}` already exists; pass `--force` to overwrite",
+            cfg.org_name
         );
     }
+
+    let out_dir = match opts.output_dir {
+        Some(dir) => dir,
+        None => config_root()?.join("init").join(&cfg.org_name),
+    };
+    if !opts.force
+        && out_dir.join("recovery-kit.ucloud-recovery.json").exists()
+    {
+        bail!(
+            "output directory {} already contains a recovery kit; pass \
+             `--force` to overwrite",
+            out_dir.display()
+        );
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&out_dir)?;
 
     run_init_stage1(
         &cfg,
@@ -86,6 +97,7 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
         &out_dir,
         interactive && !opts.yes,
         opts.no_paper_file,
+        opts.force,
     )
 }
 
@@ -95,22 +107,26 @@ fn run_init_stage1(
     out_dir: &Path,
     run_quiz: bool,
     no_paper_file: bool,
+    force: bool,
 ) -> Result<()> {
     let artifacts = init_org_root(cfg, passphrase)?;
-    write_mode(&out_dir.join("ucloud.toml"), &cfg.to_toml()?, 0o644)?;
+    write_mode(&out_dir.join("ucloud.toml"), &cfg.to_toml()?, 0o600)?;
     write_mode(
         &out_dir.join("recovery-kit.ucloud-recovery.json"),
         &serde_json::to_string_pretty(&artifacts.recovery_kit)?,
         0o600,
     )?;
-    if !artifacts.shamir_shares.is_empty() {
-        write_mode(
-            &out_dir.join("shamir-shares.txt"),
-            &format!("{}\n", artifacts.shamir_shares.join("\n")),
-            0o600,
-        )?;
-    }
-    if !no_paper_file {
+
+    let uses_shamir = !artifacts.shamir_shares.is_empty();
+    if uses_shamir {
+        for (idx, share) in artifacts.shamir_shares.iter().enumerate() {
+            write_mode(
+                &out_dir.join(format!("shamir-share-{}.txt", idx + 1)),
+                &format!("{share}\n"),
+                0o600,
+            )?;
+        }
+    } else if !no_paper_file {
         write_mode(
             &out_dir.join("paper-backup.txt"),
             &artifacts.paper_backup_sheet,
@@ -123,25 +139,30 @@ fn run_init_stage1(
         &emit_stage1_cloud_init(None, cfg.node0.ssh_pubkey.as_deref()),
         0o644,
     )?;
-    write_mode(
-        &out_dir.join("autoinstall.yaml"),
-        &emit_stage1_autoinstall(
-            &cfg.node0.hostname,
-            &cfg.node0.ssh_user,
-            cfg.node0.ssh_pubkey.as_deref(),
-        ),
-        0o644,
-    )?;
+    if cfg.node0.ssh_pubkey.is_some() {
+        write_mode(
+            &out_dir.join("autoinstall.yaml"),
+            &emit_stage1_autoinstall(
+                &cfg.node0.hostname,
+                &cfg.node0.ssh_user,
+                cfg.node0.ssh_pubkey.as_deref(),
+            ),
+            0o644,
+        )?;
+    }
 
-    let root_store_path = save_local_org_root(&LocalOrgRoot {
-        version: 1,
-        org_id: artifacts.org_id.clone(),
-        network_id: artifacts.network_id,
-        cluster0_id: artifacts.cluster0_id,
-        config: cfg.clone(),
-        root_ca_cert_pem: artifacts.root_ca_cert_pem,
-        recovery_kit: artifacts.recovery_kit.clone(),
-    })?;
+    let root_store_path = save_local_org_root(
+        &LocalOrgRoot {
+            version: 1,
+            org_id: artifacts.org_id.clone(),
+            network_id: artifacts.network_id,
+            cluster0_id: artifacts.cluster0_id,
+            config: cfg.clone(),
+            root_ca_cert_pem: artifacts.root_ca_cert_pem,
+            recovery_kit: artifacts.recovery_kit.clone(),
+        },
+        force,
+    )?;
 
     println!("Initialized Ulti-cloud Org Root `{}`", cfg.org_name);
     println!("  Org ID:        {}", artifacts.org_id);
@@ -151,10 +172,29 @@ fn run_init_stage1(
     );
     println!("  Local root:    {}", root_store_path.display());
     println!("  Output dir:    {}", out_dir.display());
-    println!("\n{}", *artifacts.paper_backup_sheet);
+    if cfg.node0.ssh_pubkey.is_none() {
+        println!(
+            "  Note:          autoinstall.yaml omitted (pass `--ssh-pubkey` \
+             for bare-metal ISO installs so the host is SSH-accessible)."
+        );
+    }
 
-    if run_quiz {
-        confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
+    if uses_shamir {
+        println!(
+            "\nShamir M-of-N recovery enabled: wrote {} separate share files \
+             (shamir-share-1.txt .. shamir-share-{}.txt, mode 0600).",
+            artifacts.shamir_shares.len(),
+            artifacts.shamir_shares.len()
+        );
+        println!(
+            "Distribute each share to a separate custodian and delete local \
+             copies."
+        );
+    } else {
+        println!("\n{}", *artifacts.paper_backup_sheet);
+        if run_quiz {
+            confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
+        }
     }
 
     println!(
@@ -172,97 +212,6 @@ fn run_init_stage1(
     Ok(())
 }
 
-fn run_init_one_shot(
-    cfg: &ClusterConfig,
-    passphrase: Option<&str>,
-    out_dir: &Path,
-    binary_base_url: Option<String>,
-) -> Result<()> {
-    let artifacts = init_organization(cfg, passphrase)?;
-    write_mode(&out_dir.join("ucloud.toml"), &cfg.to_toml()?, 0o644)?;
-    write_mode(
-        &out_dir.join("manifest.json"),
-        &artifacts.manifest.to_pretty_json()?,
-        0o644,
-    )?;
-    write_mode(
-        &out_dir.join("recovery-kit.ucloud-recovery.json"),
-        &serde_json::to_string_pretty(&artifacts.recovery_kit)?,
-        0o600,
-    )?;
-    if !artifacts.shamir_shares.is_empty() {
-        write_mode(
-            &out_dir.join("shamir-shares.txt"),
-            &format!("{}\n", artifacts.shamir_shares.join("\n")),
-            0o600,
-        )?;
-    }
-    write_mode(
-        &out_dir.join("bootstrap-bundle.json"),
-        &serde_json::to_string_pretty(&artifacts.bootstrap_bundle)?,
-        0o600,
-    )?;
-
-    let src = BinarySource {
-        base_url: binary_base_url,
-    };
-    write_mode(
-        &out_dir.join("cloud-init.yaml"),
-        &emit_cloud_init_yaml(&artifacts.bootstrap_bundle, &src)?,
-        0o644,
-    )?;
-    write_mode(
-        &out_dir.join("autoinstall.yaml"),
-        &emit_autoinstall_yaml(&artifacts.bootstrap_bundle, &src)?,
-        0o644,
-    )?;
-    write_mode(
-        &out_dir.join("bootstrap.sh"),
-        &emit_bootstrap_script(&artifacts.bootstrap_bundle, &src)?,
-        0o755,
-    )?;
-
-    let admin_key = artifacts
-        .admin_cert
-        .key_pem
-        .as_deref()
-        .context("missing admin key")?;
-    let ctx_dir = save_context(
-        &artifacts.manifest,
-        &artifacts.admin_cert,
-        admin_key,
-        &cfg.admin_username,
-        Role::OrgAdmin,
-        &format!("u-{}", cfg.admin_username),
-        None,
-    )?;
-    let _ = save_local_org_root(&LocalOrgRoot {
-        version: 1,
-        org_id: artifacts.manifest.authoritative.org_id.clone(),
-        network_id: artifacts.manifest.authoritative.network_id.clone(),
-        cluster0_id: artifacts.manifest.authoritative.cluster0_id.clone(),
-        config: cfg.clone(),
-        root_ca_cert_pem: artifacts
-            .manifest
-            .authoritative
-            .root_ca_cert_pem
-            .clone(),
-        recovery_kit: artifacts.recovery_kit.clone(),
-    })?;
-
-    println!(
-        "Initialized Ulti-cloud organization `{}` (one-shot mode)",
-        cfg.org_name
-    );
-    println!(
-        "  Org ID:        {}",
-        artifacts.manifest.authoritative.org_id
-    );
-    println!("  Output dir:    {}", out_dir.display());
-    println!("  Local context: {}", ctx_dir.display());
-    Ok(())
-}
-
 fn resolve_ssh_pubkey(arg: &str) -> Result<String> {
     let path = Path::new(arg);
     if path.exists() {
@@ -271,53 +220,10 @@ fn resolve_ssh_pubkey(arg: &str) -> Result<String> {
     Ok(arg.trim().to_string())
 }
 
-pub struct SshPushOpts {
-    pub bundle: PathBuf,
-    pub target: String,
-    pub port: u16,
-    pub ssh_key: Option<PathBuf>,
-    pub stage_bins_dir: Option<PathBuf>,
-    pub binary_base_url: Option<String>,
-}
-
-pub fn cmd_bootstrap_ssh(opts: SshPushOpts) -> Result<()> {
-    let raw = std::fs::read_to_string(&opts.bundle)
-        .with_context(|| format!("reading {}", opts.bundle.display()))?;
-    let bundle: BootstrapBundle = serde_json::from_str(&raw)?;
-    bundle.manifest.verify()?;
-
-    if let Some(bin_dir) = &opts.stage_bins_dir {
-        stage_binaries_over_ssh(
-            &opts.target,
-            opts.port,
-            opts.ssh_key.as_deref(),
-            bin_dir,
-            &["clud", "ucloud-ctl"],
-        )?;
-    }
-
-    let script = emit_bootstrap_script(
-        &bundle,
-        &BinarySource {
-            base_url: opts.binary_base_url,
-        },
-    )?;
-    run_remote_script(
-        &opts.target,
-        opts.port,
-        opts.ssh_key.as_deref(),
-        &script,
-    )?;
-    println!(
-        "Cluster 0 Node 0 `{}` bootstrapped successfully.",
-        bundle.config.node0.hostname
-    );
-    Ok(())
-}
-
 pub async fn cmd_enroll(
     invite_arg: &str,
     endpoint_override: Option<String>,
+    force: bool,
 ) -> Result<()> {
     let raw = if Path::new(invite_arg).exists() {
         std::fs::read_to_string(invite_arg)?
@@ -373,6 +279,7 @@ pub async fn cmd_enroll(
         invite.role,
         &resp.k8s_namespace,
         endpoint_override,
+        force,
     )?;
     println!(
         "Enrolled `{}` (role: {}, namespace: {}) in `{}`",
@@ -716,10 +623,10 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     write_mode(
         &out_dir.join("cloud-init.yaml"),
         &emit_node_join_cloud_init(&resp.join_bundle, &src)?,
-        0o644,
+        0o600,
     )?;
     let join_script = emit_node_join_script(&resp.join_bundle, &src)?;
-    write_mode(&out_dir.join("join.sh"), &join_script, 0o755)?;
+    write_mode(&out_dir.join("join.sh"), &join_script, 0o700)?;
 
     println!(
         "Created worker `{}` ({}, wg_ip={})",
@@ -789,7 +696,7 @@ pub async fn cmd_node_reboot(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    let node_id = if target.starts_with("nd_") {
+    let node_id = if target.starts_with("node_") {
         target.to_string()
     } else {
         let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
@@ -1047,42 +954,10 @@ fn resolve_preseed_passphrase(
         }
     }
     let pass = Password::new()
-        .with_prompt("Offline Root CA recovery passphrase (min 8 chars)")
+        .with_prompt("Offline Root CA recovery passphrase (min 12 chars)")
         .with_confirmation("Confirm passphrase", "Passphrases differ")
         .interact()?;
     Ok(Some(pass))
-}
-
-fn stage_binaries_over_ssh(
-    target: &str,
-    port: u16,
-    ssh_key: Option<&Path>,
-    bin_dir: &Path,
-    bins: &[&str],
-) -> Result<()> {
-    for bin in bins {
-        let local = bin_dir.join(bin);
-        if !local.exists() {
-            bail!("binary `{}` not found in {}", bin, bin_dir.display());
-        }
-        let mut scp = Command::new("scp");
-        scp.args(["-o", "BatchMode=yes", "-P", &port.to_string()]);
-        apply_ssh_host_opts(&mut scp);
-        if let Some(key) = ssh_key {
-            scp.arg("-i").arg(key);
-        }
-        scp.arg(&local).arg(format!("{target}:/tmp/{bin}"));
-        let status = scp.status().context("running scp")?;
-        if !status.success() {
-            bail!("scp failed for `{bin}`");
-        }
-    }
-    let install_cmd = bins
-        .iter()
-        .map(|b| format!("sudo install -m 0755 /tmp/{b} /usr/local/bin/{b} && rm -f /tmp/{b}"))
-        .collect::<Vec<_>>()
-        .join(" && ");
-    run_remote_command(target, port, ssh_key, &install_cmd)
 }
 
 fn run_remote_script(
@@ -1108,26 +983,6 @@ fn run_remote_script(
     let status = child.wait()?;
     if !status.success() {
         bail!("remote bootstrap script failed on {target}");
-    }
-    Ok(())
-}
-
-fn run_remote_command(
-    target: &str,
-    port: u16,
-    ssh_key: Option<&Path>,
-    cmd: &str,
-) -> Result<()> {
-    let mut ssh = Command::new("ssh");
-    ssh.args(["-o", "BatchMode=yes", "-p", &port.to_string()]);
-    apply_ssh_host_opts(&mut ssh);
-    if let Some(key) = ssh_key {
-        ssh.arg("-i").arg(key);
-    }
-    ssh.arg(target).arg(cmd);
-    let status = ssh.status().context("running ssh command")?;
-    if !status.success() {
-        bail!("remote command failed on {target}");
     }
     Ok(())
 }

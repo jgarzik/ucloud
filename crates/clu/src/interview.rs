@@ -79,7 +79,7 @@ pub fn run_interview(
         None
     } else {
         let pass = Password::new()
-            .with_prompt("   Recovery kit passphrase (min 8 chars)")
+            .with_prompt("   Recovery kit passphrase (min 12 chars)")
             .with_confirmation("   Confirm passphrase", "Passphrases differ")
             .interact()?;
         Some(pass)

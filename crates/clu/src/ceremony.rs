@@ -129,6 +129,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         Role::OrgAdmin,
         &format!("u-{}", cfg.admin_username),
         opts.endpoint_override,
+        true,
     )?;
 
     println!(
@@ -522,21 +523,40 @@ fn build_ha_controller_payload(
 
 /// Deterministically restores an Org Root recovery record from a 24-word
 /// BIP-39 recovery phrase.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_recovery_restore(
     org_name: &str,
     org_id: &OrgId,
-    mnemonic: &str,
+    mnemonic: Option<String>,
+    mnemonic_file: Option<&PathBuf>,
     config_path: Option<&PathBuf>,
     passphrase: Option<String>,
     out_kit: Option<&PathBuf>,
+    force: bool,
 ) -> Result<()> {
-    let cfg = match config_path {
-        Some(path) => {
-            ClusterConfig::from_toml(&std::fs::read_to_string(path)?)?
-        }
-        None => ClusterConfig::with_defaults(org_name, "admin", "127.0.0.1"),
+    let cfg = if let Some(path) = config_path {
+        ClusterConfig::from_toml(&std::fs::read_to_string(path)?)?
+    } else {
+        eprintln!(
+            "Warning: `--config ucloud.toml` omitted; restoring with \
+             default network CIDRs and domain ({org_name}.ucloud)."
+        );
+        ClusterConfig::with_defaults(org_name, "admin", "127.0.0.1")
     };
-    let root_kp = DualRootKeypair::from_mnemonic(mnemonic)?;
+    let phrase = match (mnemonic, mnemonic_file) {
+        (_, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .trim()
+            .to_string(),
+        (Some(m), None) => m,
+        (None, None) => match std::env::var("UCLOUD_RECOVERY_MNEMONIC") {
+            Ok(env_m) if !env_m.trim().is_empty() => env_m.trim().to_string(),
+            _ => dialoguer::Password::new()
+                .with_prompt("24-word BIP-39 Org Root recovery phrase")
+                .interact()?,
+        },
+    };
+    let root_kp = DualRootKeypair::from_mnemonic(&phrase)?;
     let root_ca_cert_pem = generate_self_signed_root_ca(
         &root_kp,
         org_id,
@@ -549,7 +569,7 @@ pub fn cmd_recovery_restore(
         None => match std::env::var("UCLOUD_RECOVERY_PASSPHRASE") {
             Ok(env_p) if !env_p.is_empty() => env_p,
             _ => dialoguer::Password::new()
-                .with_prompt("New local Org Root passphrase (min 8 chars)")
+                .with_prompt("New local Org Root passphrase (min 12 chars)")
                 .with_confirmation("Confirm passphrase", "Passphrases differ")
                 .interact()?,
         },
@@ -571,7 +591,7 @@ pub fn cmd_recovery_restore(
         root_ca_cert_pem,
         recovery_kit: kit.clone(),
     };
-    let saved_path = save_local_org_root(&local_root)?;
+    let saved_path = save_local_org_root(&local_root, force)?;
     if let Some(out) = out_kit {
         write_mode(out, &serde_json::to_string_pretty(&kit)?, 0o600)?;
     }
