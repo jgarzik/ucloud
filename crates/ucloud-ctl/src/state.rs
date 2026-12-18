@@ -1,0 +1,274 @@
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use ucloud_bundle::BootstrapBundle;
+use ucloud_core::{
+    ClusterConfig, ClusterId, NodeCapabilities, NodeRecord, NodeRole,
+    NodeState, OrgId, PolicyConstraints, PrincipalId, PrincipalKind,
+    PrincipalRecord, Role,
+};
+use ucloud_manifest::GlobalManifest;
+use ucloud_pki::{CaMaterial, IssuedCertBundle};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::store::{get_json, list_json, put_json, StateStore};
+use crate::CtlError;
+
+/// Runtime CA and controller key material loaded from disk by `ucloud-ctl`.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ControllerKeys {
+    pub identity_ca: CaMaterial,
+    pub infra_ca: CaMaterial,
+    pub controller_cert: IssuedCertBundle,
+    pub root_ca_cert_pem: String,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<AppStateInner>,
+}
+
+struct AppStateInner {
+    store: Arc<dyn StateStore>,
+    keys: ControllerKeys,
+    config: ClusterConfig,
+    org_id: OrgId,
+    cluster0_id: ClusterId,
+    node0_wg_ip: Ipv4Addr,
+    kubeconfig: Option<PathBuf>,
+}
+
+impl AppState {
+    pub async fn seed_from_bundle(
+        store: Arc<dyn StateStore>,
+        bundle: &BootstrapBundle,
+        kubeconfig: Option<PathBuf>,
+    ) -> Result<Self, CtlError> {
+        let org_id = bundle.manifest.authoritative.org_id.clone();
+        let cluster0_id = bundle.manifest.authoritative.cluster0_id.clone();
+
+        if get_json::<GlobalManifest>(store.as_ref(), "/ucloud/manifest")
+            .await?
+            .is_none()
+        {
+            put_json(store.as_ref(), "/ucloud/config", &bundle.config).await?;
+            put_json(store.as_ref(), "/ucloud/manifest", &bundle.manifest)
+                .await?;
+            put_json(store.as_ref(), "/ucloud/k3s_token", &bundle.k3s_token)
+                .await?;
+
+            let admin = PrincipalRecord {
+                principal_id: PrincipalId::new(),
+                username: bundle.config.admin_username.clone(),
+                email: bundle.config.admin_email.clone(),
+                kind: PrincipalKind::Human,
+                role: Role::OrgAdmin,
+                k8s_namespace: format!("u-{}", bundle.config.admin_username),
+                constraints: PolicyConstraints::default(),
+                revoked: false,
+                created_at: Utc::now(),
+                revoked_at: None,
+            };
+            put_json(
+                store.as_ref(),
+                &format!("/ucloud/principals/{}", admin.username),
+                &admin,
+            )
+            .await?;
+
+            let node0 = NodeRecord {
+                node_id: bundle.node0_id.clone(),
+                cluster_id: cluster0_id.clone(),
+                hostname: bundle.config.node0.hostname.clone(),
+                role: NodeRole::Controller,
+                state: NodeState::Ready,
+                wireguard_ip: bundle.node0_wg_ip,
+                wireguard_pubkey: bundle.node0_wg_public_key.clone(),
+                endpoint: Some(format!(
+                    "{}:{}",
+                    bundle.config.node0.endpoint,
+                    bundle.config.network.wireguard_port
+                )),
+                capabilities: NodeCapabilities::default(),
+                enrolled_at: Utc::now(),
+                last_seen: Utc::now(),
+            };
+            put_json(
+                store.as_ref(),
+                &format!("/ucloud/nodes/{}", node0.node_id),
+                &node0,
+            )
+            .await?;
+        }
+
+        let keys = ControllerKeys {
+            identity_ca: bundle.identity_ca.clone(),
+            infra_ca: bundle.infra_ca.clone(),
+            controller_cert: bundle.controller_cert.clone(),
+            root_ca_cert_pem: bundle
+                .manifest
+                .authoritative
+                .root_ca_cert_pem
+                .clone(),
+        };
+
+        Ok(Self {
+            inner: Arc::new(AppStateInner {
+                store,
+                keys,
+                config: bundle.config.clone(),
+                org_id,
+                cluster0_id,
+                node0_wg_ip: bundle.node0_wg_ip,
+                kubeconfig,
+            }),
+        })
+    }
+
+    pub async fn load_existing(
+        store: Arc<dyn StateStore>,
+        keys: ControllerKeys,
+        kubeconfig: Option<PathBuf>,
+    ) -> Result<Self, CtlError> {
+        let config: ClusterConfig = get_json(store.as_ref(), "/ucloud/config")
+            .await?
+            .ok_or_else(|| {
+                CtlError::Storage(
+                    "missing /ucloud/config in ucloud-etcd".into(),
+                )
+            })?;
+        let manifest: GlobalManifest =
+            get_json(store.as_ref(), "/ucloud/manifest")
+                .await?
+                .ok_or_else(|| {
+                    CtlError::Storage(
+                        "missing /ucloud/manifest in ucloud-etcd".into(),
+                    )
+                })?;
+        let node0_wg_ip = config.node0_wireguard_ip()?;
+
+        Ok(Self {
+            inner: Arc::new(AppStateInner {
+                store,
+                keys,
+                config,
+                org_id: manifest.authoritative.org_id,
+                cluster0_id: manifest.authoritative.cluster0_id,
+                node0_wg_ip,
+                kubeconfig,
+            }),
+        })
+    }
+
+    pub fn store(&self) -> &dyn StateStore {
+        self.inner.store.as_ref()
+    }
+
+    pub fn config(&self) -> &ClusterConfig {
+        &self.inner.config
+    }
+
+    pub fn org_id(&self) -> &OrgId {
+        &self.inner.org_id
+    }
+
+    pub fn cluster0_id(&self) -> &ClusterId {
+        &self.inner.cluster0_id
+    }
+
+    pub fn node0_wg_ip(&self) -> Ipv4Addr {
+        self.inner.node0_wg_ip
+    }
+
+    pub fn identity_ca(&self) -> &CaMaterial {
+        &self.inner.keys.identity_ca
+    }
+
+    pub fn infra_ca(&self) -> &CaMaterial {
+        &self.inner.keys.infra_ca
+    }
+
+    pub fn controller_cert(&self) -> &IssuedCertBundle {
+        &self.inner.keys.controller_cert
+    }
+
+    pub fn root_ca_cert_pem(&self) -> &str {
+        &self.inner.keys.root_ca_cert_pem
+    }
+
+    pub fn kubeconfig(&self) -> Option<&std::path::Path> {
+        self.inner.kubeconfig.as_deref()
+    }
+
+    pub async fn current_manifest(&self) -> Result<GlobalManifest, CtlError> {
+        get_json(self.store(), "/ucloud/manifest")
+            .await?
+            .ok_or_else(|| {
+                CtlError::Storage("Global Manifest missing from store".into())
+            })
+    }
+
+    /// Allocates the next unused WireGuard IP inside `wireguard_cidr`.
+    pub async fn allocate_wireguard_ip(&self) -> Result<Ipv4Addr, CtlError> {
+        let nodes: Vec<NodeRecord> =
+            list_json(self.store(), "/ucloud/nodes/").await?;
+        let mut used: Vec<Ipv4Addr> =
+            nodes.into_iter().map(|n| n.wireguard_ip).collect();
+        used.push(self.node0_wg_ip());
+
+        for ip in self.config().network.wireguard_cidr.hosts() {
+            if !used.contains(&ip) {
+                return Ok(ip);
+            }
+        }
+        Err(CtlError::Conflict(
+            "wireguard_cidr address pool exhausted".into(),
+        ))
+    }
+
+    /// Refreshes and re-signs the Global Manifest Bootstrap Cache with the
+    /// latest active WireGuard peers from `ucloud-etcd`.
+    pub async fn refresh_manifest_cache(
+        &self,
+    ) -> Result<GlobalManifest, CtlError> {
+        let current = self.current_manifest().await?;
+        let nodes: Vec<NodeRecord> =
+            list_json(self.store(), "/ucloud/nodes/").await?;
+
+        let peers = nodes
+            .into_iter()
+            .filter(|n| {
+                n.state != NodeState::Revoked && !n.wireguard_pubkey.is_empty()
+            })
+            .map(|n| ucloud_core::WireGuardPeer {
+                node_id: n.node_id,
+                hostname: n.hostname,
+                public_key: n.wireguard_pubkey,
+                preshared_key_id: None,
+                wireguard_ip: n.wireguard_ip,
+                endpoint: n.endpoint,
+                is_relay: n.role == NodeRole::Controller,
+            })
+            .collect();
+
+        let mut next_cache = current.bootstrap_cache.clone();
+        next_cache.revision += 1;
+        next_cache.updated_at = Utc::now();
+        next_cache.wireguard_peers = peers;
+
+        let ctl_key =
+            self.controller_cert().key_pem.as_deref().ok_or_else(|| {
+                CtlError::Internal("missing controller key".into())
+            })?;
+        let updated = current.refresh_bootstrap_cache(
+            next_cache,
+            ctl_key,
+            &self.controller_cert().cert_pem,
+        )?;
+        put_json(self.store(), "/ucloud/manifest", &updated).await?;
+        Ok(updated)
+    }
+}

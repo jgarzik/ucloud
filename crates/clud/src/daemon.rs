@@ -1,0 +1,106 @@
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use ucloud_api::{
+    build_mtls_client, NodeHeartbeatRequest, NodeHeartbeatResponse,
+};
+use ucloud_core::{NodeId, NodeRole};
+use ucloud_manifest::GlobalManifest;
+
+use crate::os::{write_file_mode, OsDriver, UbuntuLtsDriver};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStateFile {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub role: NodeRole,
+    pub wireguard_ip: Ipv4Addr,
+    pub wireguard_prefix_len: u8,
+    pub wireguard_port: u16,
+    pub wireguard_private_key: String,
+}
+
+/// Runs the continuous node reconciliation and heartbeat loop.
+pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
+    let driver = UbuntuLtsDriver;
+    let state_raw = std::fs::read_to_string(state_dir.join("state.json"))
+        .context("reading node state.json")?;
+    let state: NodeStateFile = serde_json::from_str(&state_raw)?;
+
+    info!(
+        node_id = %state.node_id,
+        hostname = %state.hostname,
+        "clud node daemon active"
+    );
+
+    loop {
+        if let Err(err) = heartbeat_once(&driver, state_dir, &state).await {
+            warn!(error = %err, "heartbeat reconciliation failed; will retry");
+        }
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    }
+}
+
+async fn heartbeat_once(
+    driver: &dyn OsDriver,
+    state_dir: &Path,
+    state: &NodeStateFile,
+) -> Result<()> {
+    let manifest_path = state_dir.join("manifest.json");
+    let current_manifest =
+        GlobalManifest::from_json(&std::fs::read_to_string(&manifest_path)?)?;
+    let cert_pem = std::fs::read_to_string(state_dir.join("node.crt"))?;
+    let key_pem = std::fs::read_to_string(state_dir.join("node.key"))?;
+
+    let client = build_mtls_client(
+        &current_manifest.ca_bundle_pem(),
+        &cert_pem,
+        &key_pem,
+    )?;
+
+    let capabilities = driver.collect_capabilities();
+    let k3s_ready = capabilities.k3s_version.is_some();
+    let req = NodeHeartbeatRequest {
+        capabilities,
+        k3s_ready,
+    };
+
+    for ep in &current_manifest.bootstrap_cache.cluster0_endpoints {
+        let url = format!(
+            "{}/v1/nodes/{}/heartbeat",
+            ep.trim_end_matches('/'),
+            state.node_id
+        );
+        let Ok(resp) = client.post(&url).json(&req).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let body: NodeHeartbeatResponse = resp.json().await?;
+        current_manifest.verify_update(&body.manifest)?;
+
+        if body.manifest.bootstrap_cache.revision
+            > current_manifest.bootstrap_cache.revision
+        {
+            write_file_mode(
+                &manifest_path,
+                &body.manifest.to_pretty_json()?,
+                0o644,
+            )?;
+            driver.configure_wireguard(
+                state.wireguard_ip,
+                state.wireguard_prefix_len,
+                state.wireguard_port,
+                &state.wireguard_private_key,
+                &body.wireguard_peers,
+            )?;
+        }
+        return Ok(());
+    }
+    Ok(())
+}

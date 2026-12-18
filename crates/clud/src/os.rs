@@ -1,0 +1,407 @@
+use std::fmt::Write as _;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use tracing::{info, warn};
+use ucloud_core::{
+    DiskDevice, MaintenancePolicy, NodeCapabilities, WireGuardPeer,
+};
+
+/// Firewall parameters for rendering the host's deny-by-default nftables rules.
+#[derive(Debug, Clone)]
+pub struct FirewallSpec {
+    pub wireguard_port: u16,
+    pub expose_api_port: Option<u16>,
+    pub allow_breakglass_ssh: bool,
+}
+
+/// Pluggable host OS driver trait.
+///
+/// Ulti-cloud owns the entire underlying host OS. Adding new Linux
+/// distributions means implementing this trait.
+pub trait OsDriver: Send + Sync {
+    fn configure_hostname(&self, hostname: &str) -> Result<()>;
+    fn configure_unattended_upgrades(
+        &self,
+        policy: &MaintenancePolicy,
+    ) -> Result<()>;
+    fn apply_firewall(&self, spec: &FirewallSpec) -> Result<()>;
+    fn configure_wireguard(
+        &self,
+        local_ip: Ipv4Addr,
+        prefix_len: u8,
+        listen_port: u16,
+        private_key_b64: &str,
+        peers: &[WireGuardPeer],
+    ) -> Result<()>;
+    fn install_systemd_unit(&self, name: &str, content: &str) -> Result<()>;
+    fn collect_capabilities(&self) -> NodeCapabilities;
+}
+
+/// Opinionated OS driver for Ubuntu 24.04 LTS.
+pub struct UbuntuLtsDriver;
+
+impl OsDriver for UbuntuLtsDriver {
+    fn configure_hostname(&self, hostname: &str) -> Result<()> {
+        if run_cmd("hostnamectl", &["set-hostname", hostname]).is_err() {
+            std::fs::write("/etc/hostname", format!("{hostname}\n"))?;
+        }
+        Ok(())
+    }
+
+    fn configure_unattended_upgrades(
+        &self,
+        policy: &MaintenancePolicy,
+    ) -> Result<()> {
+        let reboot_time =
+            policy.window_utc.split('-').next().unwrap_or("03:00");
+        let cfg = render_unattended_upgrades_cfg(policy, reboot_time);
+        write_file_mode(
+            Path::new("/etc/apt/apt.conf.d/50ucloud-unattended-upgrades"),
+            &cfg,
+            0o644,
+        )?;
+        let auto_cfg = if policy.unattended_upgrades {
+            "APT::Periodic::Update-Package-Lists \"1\";\n\
+             APT::Periodic::Unattended-Upgrade \"1\";\n"
+        } else {
+            "APT::Periodic::Update-Package-Lists \"0\";\n\
+             APT::Periodic::Unattended-Upgrade \"0\";\n"
+        };
+        write_file_mode(
+            Path::new("/etc/apt/apt.conf.d/20auto-upgrades"),
+            auto_cfg,
+            0o644,
+        )?;
+        Ok(())
+    }
+
+    fn apply_firewall(&self, spec: &FirewallSpec) -> Result<()> {
+        let rules = render_nftables_rules(spec);
+        std::fs::create_dir_all("/etc/nftables.d")?;
+        write_file_mode(
+            Path::new("/etc/nftables.d/ucloud.nft"),
+            &rules,
+            0o644,
+        )?;
+        run_cmd("nft", &["-f", "/etc/nftables.d/ucloud.nft"])?;
+        let _ = run_cmd("systemctl", &["enable", "nftables"]);
+        Ok(())
+    }
+
+    fn configure_wireguard(
+        &self,
+        local_ip: Ipv4Addr,
+        prefix_len: u8,
+        listen_port: u16,
+        private_key_b64: &str,
+        peers: &[WireGuardPeer],
+    ) -> Result<()> {
+        std::fs::create_dir_all("/etc/wireguard")?;
+        let conf = render_wg_quick_conf(
+            local_ip,
+            prefix_len,
+            listen_port,
+            private_key_b64,
+            peers,
+        );
+        write_file_mode(Path::new("/etc/wireguard/wg0.conf"), &conf, 0o600)?;
+
+        // Reconcile wg0 idempotently without dropping active tunnels when
+        // possible.
+        let link_up = Command::new("ip")
+            .args(["link", "show", "wg0"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if link_up {
+            let stripped =
+                render_wg_syncconf(listen_port, private_key_b64, peers);
+            let tmp = Path::new("/run/ucloud-wg0.syncconf");
+            write_file_mode(tmp, &stripped, 0o600)?;
+            let res = run_cmd(
+                "wg",
+                &["syncconf", "wg0", "/run/ucloud-wg0.syncconf"],
+            );
+            let _ = std::fs::remove_file(tmp);
+            res?;
+        } else {
+            run_cmd("wg-quick", &["up", "wg0"])?;
+            let _ = run_cmd("systemctl", &["enable", "wg-quick@wg0"]);
+        }
+        info!(ip = %local_ip, peers = peers.len(), "reconciled wg0 mesh");
+        Ok(())
+    }
+
+    fn install_systemd_unit(&self, name: &str, content: &str) -> Result<()> {
+        let path = format!("/etc/systemd/system/{name}");
+        write_file_mode(Path::new(&path), content, 0o644)?;
+        run_cmd("systemctl", &["daemon-reload"])?;
+        run_cmd("systemctl", &["enable", "--now", name])?;
+        Ok(())
+    }
+
+    fn collect_capabilities(&self) -> NodeCapabilities {
+        let cpu_cores = std::thread::available_parallelism()
+            .map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
+        let memory_bytes = read_mem_total_bytes().unwrap_or(0);
+        let os_pretty_name = read_os_pretty_name()
+            .unwrap_or_else(|| "Linux (unknown)".to_string());
+        let kernel_version =
+            read_kernel_version().unwrap_or_else(|| "unknown".to_string());
+        let k3s_version = read_k3s_version();
+        let disks = discover_disks();
+
+        NodeCapabilities {
+            cpu_cores,
+            memory_bytes,
+            gpu_count: 0,
+            os_pretty_name,
+            kernel_version,
+            k3s_version,
+            disks,
+        }
+    }
+}
+
+pub fn render_unattended_upgrades_cfg(
+    policy: &MaintenancePolicy,
+    reboot_time: &str,
+) -> String {
+    let reboot = if policy.auto_reboot { "true" } else { "false" };
+    format!(
+        "Unattended-Upgrade::Allowed-Origins {{\n\
+         \x20   \"${{distro_id}}:${{distro_codename}}-security\";\n\
+         }};\n\
+         Unattended-Upgrade::Automatic-Reboot \"{reboot}\";\n\
+         Unattended-Upgrade::Automatic-Reboot-Time \"{reboot_time}\";\n\
+         Unattended-Upgrade::Remove-Unused-Dependencies \"true\";\n"
+    )
+}
+
+/// Renders a deny-by-default nftables ruleset confining k3s/etcd/kubelet
+/// strictly to `wg0`.
+pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
+    let ssh_rule = if spec.allow_breakglass_ssh {
+        "        tcp dport 22 ct state new limit rate 10/minute accept\n"
+            .to_string()
+    } else {
+        String::new()
+    };
+    let api_rule = match spec.expose_api_port {
+        Some(port) => format!("        tcp dport {port} accept\n"),
+        None => String::new(),
+    };
+
+    format!(
+        "table inet ucloud\n\
+         delete table inet ucloud\n\
+         table inet ucloud {{\n\
+             chain input {{\n\
+                 type filter hook input priority 0; policy drop;\n\
+                 iifname \"lo\" accept\n\
+                 ct state established,related accept\n\
+                 icmp type echo-request limit rate 5/second accept\n\
+                 icmpv6 type {{ echo-request, nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert }} accept\n\
+                 udp dport {wg_port} accept\n\
+                 iifname \"wg0\" accept\n\
+                 iifname \"cni0\" accept\n\
+                 iifname \"flannel.1\" accept\n\
+         {api_rule}\
+         {ssh_rule}\
+             }}\n\
+             chain forward {{\n\
+                 type filter hook forward priority 0; policy accept;\n\
+             }}\n\
+             chain output {{\n\
+                 type filter hook output priority 0; policy accept;\n\
+             }}\n\
+         }}\n",
+        wg_port = spec.wireguard_port,
+    )
+}
+
+pub fn render_wg_quick_conf(
+    local_ip: Ipv4Addr,
+    prefix_len: u8,
+    listen_port: u16,
+    private_key_b64: &str,
+    peers: &[WireGuardPeer],
+) -> String {
+    let mut out = format!(
+        "[Interface]\n\
+         Address = {local_ip}/{prefix_len}\n\
+         ListenPort = {listen_port}\n\
+         PrivateKey = {private_key_b64}\n\n"
+    );
+    append_peers(&mut out, local_ip, peers);
+    out
+}
+
+pub fn render_wg_syncconf(
+    listen_port: u16,
+    private_key_b64: &str,
+    peers: &[WireGuardPeer],
+) -> String {
+    let mut out = format!(
+        "[Interface]\n\
+         ListenPort = {listen_port}\n\
+         PrivateKey = {private_key_b64}\n\n"
+    );
+    // Use an unspecified local_ip sentinel only if needed; syncconf callers
+    // filter out self by matching public key or IP beforehand.
+    append_peers(&mut out, Ipv4Addr::UNSPECIFIED, peers);
+    out
+}
+
+fn append_peers(
+    out: &mut String,
+    local_ip: Ipv4Addr,
+    peers: &[WireGuardPeer],
+) {
+    for peer in peers {
+        if peer.wireguard_ip == local_ip || peer.public_key.is_empty() {
+            continue;
+        }
+        out.push_str("[Peer]\n");
+        let _ = writeln!(out, "PublicKey = {}", peer.public_key);
+        let _ = writeln!(out, "AllowedIPs = {}/32", peer.wireguard_ip);
+        if let Some(ep) = &peer.endpoint {
+            let _ = writeln!(out, "Endpoint = {ep}");
+        }
+        out.push_str("PersistentKeepalive = 25\n\n");
+    }
+}
+
+pub fn write_file_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {:o} {}", mode, path.display()))?;
+    Ok(())
+}
+
+pub fn run_cmd(bin: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .with_context(|| format!("spawning `{bin} {}`", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("`{bin} {}` failed: {stderr}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn read_mem_total_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+fn read_os_pretty_name() -> Option<String> {
+    let content = std::fs::read_to_string("/etc/os-release").ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn read_kernel_version() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn read_k3s_version() -> Option<String> {
+    let out = Command::new("k3s").arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+}
+
+fn discover_disks() -> Vec<DiskDevice> {
+    let Ok(output) = Command::new("lsblk")
+        .args(["-b", "-d", "-n", "-o", "NAME,SIZE,ROTA,MOUNTPOINT"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        warn!("lsblk returned non-zero while discovering disks");
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let name = parts.next()?;
+            if name.starts_with("loop") || name.starts_with("sr") {
+                return None;
+            }
+            let size_bytes = parts.next()?.parse::<u64>().ok()?;
+            let rotational = parts.next()? == "1";
+            let mounted = parts.next().is_some();
+            Some(DiskDevice {
+                path: format!("/dev/{name}"),
+                size_bytes,
+                rotational,
+                mounted,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ucloud_core::NodeId;
+
+    use super::*;
+
+    #[test]
+    fn renders_deny_by_default_nftables_and_wg_conf() {
+        let rules = render_nftables_rules(&FirewallSpec {
+            wireguard_port: 51820,
+            expose_api_port: Some(8443),
+            allow_breakglass_ssh: false,
+        });
+        assert!(rules.contains("policy drop;"));
+        assert!(rules.contains("udp dport 51820 accept"));
+        assert!(rules.contains("tcp dport 8443 accept"));
+        assert!(!rules.contains("tcp dport 22"));
+
+        let wg = render_wg_quick_conf(
+            Ipv4Addr::new(10, 90, 0, 1),
+            16,
+            51820,
+            "PRIVKEY",
+            &[WireGuardPeer {
+                node_id: NodeId::new(),
+                hostname: "worker-1".to_string(),
+                public_key: "PUBKEY".to_string(),
+                preshared_key_id: None,
+                wireguard_ip: Ipv4Addr::new(10, 90, 0, 2),
+                endpoint: Some("192.168.77.11:51820".to_string()),
+                is_relay: false,
+            }],
+        );
+        assert!(wg.contains("Address = 10.90.0.1/16"));
+        assert!(wg.contains("AllowedIPs = 10.90.0.2/32"));
+    }
+}

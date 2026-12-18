@@ -1,0 +1,39 @@
+[package]
+name = "ucloud-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+pem.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ucloud-api.workspace = true
+ucloud-bundle.workspace = true
+ucloud-core.workspace = true
+ucloud-manifest.workspace = true
+ucloud-pki.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
