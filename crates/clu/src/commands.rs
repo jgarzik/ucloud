@@ -691,12 +691,8 @@ fn stage_binaries_over_ssh(
             bail!("binary `{}` not found in {}", bin, bin_dir.display());
         }
         let mut scp = Command::new("scp");
-        scp.args([
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-P",
-            &port.to_string(),
-        ]);
+        scp.args(["-o", "BatchMode=yes", "-P", &port.to_string()]);
+        apply_ssh_host_opts(&mut scp);
         if let Some(key) = ssh_key {
             scp.arg("-i").arg(key);
         }
@@ -724,12 +720,8 @@ fn run_remote_script(
     use std::process::Stdio;
 
     let mut ssh = Command::new("ssh");
-    ssh.args([
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-p",
-        &port.to_string(),
-    ]);
+    ssh.args(["-o", "BatchMode=yes", "-p", &port.to_string()]);
+    apply_ssh_host_opts(&mut ssh);
     if let Some(key) = ssh_key {
         ssh.arg("-i").arg(key);
     }
@@ -752,12 +744,8 @@ fn run_remote_command(
     cmd: &str,
 ) -> Result<()> {
     let mut ssh = Command::new("ssh");
-    ssh.args([
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-p",
-        &port.to_string(),
-    ]);
+    ssh.args(["-o", "BatchMode=yes", "-p", &port.to_string()]);
+    apply_ssh_host_opts(&mut ssh);
     if let Some(key) = ssh_key {
         ssh.arg("-i").arg(key);
     }
@@ -767,4 +755,17 @@ fn run_remote_command(
         bail!("remote command failed on {target}");
     }
     Ok(())
+}
+
+fn apply_ssh_host_opts(cmd: &mut Command) {
+    if let Ok(kh) = std::env::var("UCLOUD_SSH_KNOWN_HOSTS") {
+        cmd.args([
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            &format!("UserKnownHostsFile={kh}"),
+        ]);
+    } else {
+        cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    }
 }

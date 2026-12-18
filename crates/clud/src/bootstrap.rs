@@ -39,6 +39,8 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
 
     ensure_system_user("ucloud")?;
     ensure_system_user("ucloud-etcd")?;
+    std::fs::create_dir_all("/var/lib/ucloud")?;
+    run_cmd("chmod", &["0755", "/var/lib/ucloud"])?;
 
     let prefix = bundle.config.network.wireguard_cidr.prefix_len();
     driver.configure_wireguard(
@@ -105,7 +107,9 @@ fn setup_ucloud_etcd(
 ) -> Result<()> {
     ensure_etcd_binary()?;
     let etcd_dir = Path::new("/var/lib/ucloud/etcd");
+    let data_dir = etcd_dir.join("data");
     let cert_dir = etcd_dir.join("tls");
+    std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&cert_dir)?;
 
     let ca_bundle = bundle.manifest.ca_bundle_pem();
@@ -142,6 +146,10 @@ fn setup_ucloud_etcd(
         "chown",
         &["-R", "ucloud-etcd:ucloud-etcd", "/var/lib/ucloud/etcd"],
     )?;
+    run_cmd(
+        "chmod",
+        &["0700", "/var/lib/ucloud/etcd", "/var/lib/ucloud/etcd/data"],
+    )?;
 
     let wg_ip = bundle.node0_wg_ip;
     let unit = format!(
@@ -156,11 +164,11 @@ fn setup_ucloud_etcd(
          ExecStart=/usr/local/bin/etcd \\\n\
            --name={hostname} \\\n\
            --data-dir=/var/lib/ucloud/etcd/data \\\n\
-           --listen-client-urls=https://127.0.0.1:2379,https://{wg_ip}:2379 \\\n\
-           --advertise-client-urls=https://{wg_ip}:2379 \\\n\
-           --listen-peer-urls=https://{wg_ip}:2380 \\\n\
-           --initial-advertise-peer-urls=https://{wg_ip}:2380 \\\n\
-           --initial-cluster={hostname}=https://{wg_ip}:2380 \\\n\
+           --listen-client-urls=https://127.0.0.1:2399,https://{wg_ip}:2399 \\\n\
+           --advertise-client-urls=https://{wg_ip}:2399 \\\n\
+           --listen-peer-urls=https://{wg_ip}:2400 \\\n\
+           --initial-advertise-peer-urls=https://{wg_ip}:2400 \\\n\
+           --initial-cluster={hostname}=https://{wg_ip}:2400 \\\n\
            --initial-cluster-state=new \\\n\
            --client-cert-auth=true \\\n\
            --trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
@@ -257,6 +265,7 @@ fn setup_ucloud_ctl(
         0o600,
     )?;
     run_cmd("chown", &["-R", "ucloud:ucloud", "/var/lib/ucloud/ctl"])?;
+    run_cmd("chmod", &["0700", "/var/lib/ucloud/ctl"])?;
 
     let api_port = bundle.config.network.api_port;
     let bind_addr = if bundle.config.network.expose_external_api {
@@ -272,10 +281,11 @@ fn setup_ucloud_ctl(
          [Service]\n\
          User=ucloud\n\
          Group=ucloud\n\
+         Environment=HOME=/var/lib/ucloud/ctl\n\
          ExecStart=/usr/local/bin/ucloud-ctl serve \\\n\
            --state-dir /var/lib/ucloud/ctl \\\n\
            --listen {bind_addr} \\\n\
-           --etcd-endpoint https://127.0.0.1:2379\n\
+           --etcd-endpoint https://127.0.0.1:2399\n\
          Restart=always\n\
          RestartSec=3\n\
          NoNewPrivileges=yes\n\
@@ -294,20 +304,45 @@ async fn wait_for_ctl_health(bundle: &BootstrapBundle) -> Result<()> {
         "https://127.0.0.1:{}/v1/health",
         bundle.config.network.api_port
     );
+    let mut last_err = String::new();
     for _ in 0..40 {
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
                 info!("ucloud-ctl is healthy over CA-pinned TLS");
                 return Ok(());
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status());
+            }
+            Err(err) => {
+                last_err = err.to_string();
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    bail!("timed out waiting for ucloud-ctl health at {url}");
+    let logs = run_cmd(
+        "journalctl",
+        &[
+            "-u",
+            "ucloud-etcd",
+            "-u",
+            "ucloud-ctl",
+            "--no-pager",
+            "-n",
+            "40",
+        ],
+    )
+    .unwrap_or_default();
+    bail!("timed out waiting for ucloud-ctl health at {url} ({last_err})\n{logs}");
 }
 
 fn setup_k3s_server(bundle: &BootstrapBundle) -> Result<()> {
-    write_k3s_custom_cas(&bundle.k3s_cas, &bundle.manifest.ca_bundle_pem())?;
+    let k3s_parent_chain = format!(
+        "{}{}",
+        bundle.infra_ca.cert_pem,
+        bundle.manifest.authoritative.root_ca_cert_pem
+    );
+    write_k3s_custom_cas(&bundle.k3s_cas, &k3s_parent_chain)?;
     let wg_ip = bundle.node0_wg_ip;
     let pod_cidr = bundle.config.network.pod_cidr;
     let svc_cidr = bundle.config.network.service_cidr;
@@ -326,9 +361,17 @@ fn setup_k3s_server(bundle: &BootstrapBundle) -> Result<()> {
              K3S_TOKEN='{token}' sh -s -",
             domain = bundle.config.org_domain,
         );
-        run_cmd("bash", &["-euo", "pipefail", "-c", &cmd])?;
+        if let Err(err) = run_cmd("bash", &["-euo", "pipefail", "-c", &cmd]) {
+            let logs = run_cmd(
+                "journalctl",
+                &["-u", "k3s", "--no-pager", "-n", "40"],
+            )
+            .unwrap_or_default();
+            bail!("{err}\n{logs}");
+        }
     }
     // Allow unprivileged `ucloud-ctl` to reconcile user namespaces.
+    let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
     let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
     Ok(())
 }

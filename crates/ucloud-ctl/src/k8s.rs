@@ -36,6 +36,14 @@ pub async fn reconcile_user_namespace(
     }
 }
 
+fn kubectl_bin() -> &'static str {
+    if Path::new("/usr/local/bin/kubectl").exists() {
+        "/usr/local/bin/kubectl"
+    } else {
+        "kubectl"
+    }
+}
+
 /// Checks whether the local k3s API server is responding and whether
 /// `cert-manager` has a ready deployment.
 pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
@@ -46,7 +54,8 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
         return (false, false);
     }
 
-    let k3s_ok = Command::new("kubectl")
+    let bin = kubectl_bin();
+    let k3s_ok = Command::new(bin)
         .env("KUBECONFIG", kc_path)
         .args(["get", "nodes", "--request-timeout=3s"])
         .stdout(Stdio::null())
@@ -59,7 +68,7 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
         return (false, false);
     }
 
-    let cm_ok = Command::new("kubectl")
+    let cm_ok = Command::new(bin)
         .env("KUBECONFIG", kc_path)
         .args([
             "-n",
@@ -142,7 +151,7 @@ pub fn render_user_k8s_yaml(
 }
 
 async fn apply_yaml(kubeconfig: &Path, yaml: &str) -> Result<(), String> {
-    let mut child = Command::new("kubectl")
+    let mut child = Command::new(kubectl_bin())
         .env("KUBECONFIG", kubeconfig)
         .args(["apply", "-f", "-"])
         .stdin(Stdio::piped())

@@ -36,7 +36,7 @@ enum Commands {
     Run {
         #[arg(long, default_value = "/var/lib/ucloud/node")]
         state_dir: PathBuf,
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 5)]
         interval_secs: u64,
     },
     /// Print locally discovered host hardware and disk capabilities as JSON.

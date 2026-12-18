@@ -1,9 +1,9 @@
 use std::net::IpAddr;
 
 use chrono::{DateTime, Duration, Utc};
-use der::{Decode, Encode};
+use der::{pem::LineEnding, Decode, Encode};
 use p384::ecdsa::{DerSignature, VerifyingKey as P384VerifyingKey};
-use p384::pkcs8::DecodePublicKey;
+use p384::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams,
     DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
@@ -446,6 +446,14 @@ fn generate_k3s_cas(
     )?;
     let sa_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
         .map_err(|e| PkiError::Key(e.to_string()))?;
+    // Kubernetes `keyutil.ParsePublicKeysPEM` requires SEC1 `EC PRIVATE KEY`
+    // rather than PKCS#8 `PRIVATE KEY` when reading `service.key`.
+    let sa_secret = p384::SecretKey::from_pkcs8_pem(&sa_key.serialize_pem())
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let service_account_key_pem = sa_secret
+        .to_sec1_pem(LineEnding::LF)
+        .map_err(|e| PkiError::Key(e.to_string()))?
+        .to_string();
 
     Ok(K3sCaBundle {
         server_ca,
@@ -453,7 +461,7 @@ fn generate_k3s_cas(
         request_header_ca,
         etcd_server_ca,
         etcd_peer_ca,
-        service_account_key_pem: sa_key.serialize_pem(),
+        service_account_key_pem,
     })
 }
 
@@ -601,6 +609,10 @@ mod tests {
             &pki.infra_ca.cert_pem,
         )
         .unwrap();
+        assert!(pki
+            .k3s_cas
+            .service_account_key_pem
+            .contains("BEGIN EC PRIVATE KEY"));
 
         let user_cert = issue_user_cert(
             &pki.identity_ca,

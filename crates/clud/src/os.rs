@@ -117,8 +117,12 @@ impl OsDriver for UbuntuLtsDriver {
             .status()
             .is_ok_and(|s| s.success());
         if link_up {
-            let stripped =
-                render_wg_syncconf(listen_port, private_key_b64, peers);
+            let stripped = render_wg_syncconf(
+                local_ip,
+                listen_port,
+                private_key_b64,
+                peers,
+            );
             let tmp = Path::new("/run/ucloud-wg0.syncconf");
             write_file_mode(tmp, &stripped, 0o600)?;
             let res = run_cmd(
@@ -241,6 +245,7 @@ pub fn render_wg_quick_conf(
 }
 
 pub fn render_wg_syncconf(
+    local_ip: Ipv4Addr,
     listen_port: u16,
     private_key_b64: &str,
     peers: &[WireGuardPeer],
@@ -250,9 +255,7 @@ pub fn render_wg_syncconf(
          ListenPort = {listen_port}\n\
          PrivateKey = {private_key_b64}\n\n"
     );
-    // Use an unspecified local_ip sentinel only if needed; syncconf callers
-    // filter out self by matching public key or IP beforehand.
-    append_peers(&mut out, Ipv4Addr::UNSPECIFIED, peers);
+    append_peers(&mut out, local_ip, peers);
     out
 }
 

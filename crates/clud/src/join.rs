@@ -109,6 +109,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         0o600,
     )?;
 
+    wait_for_wg_k3s(&joined.k3s_server_url).await;
     install_k3s_worker(
         bundle.role,
         bundle.assigned_wg_ip,
@@ -147,6 +148,20 @@ async fn submit_join(
         }
     }
     bail!("failed to join any Cluster 0 endpoint: {last_err}");
+}
+
+async fn wait_for_wg_k3s(server_url: &str) {
+    let addr = server_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    for _ in 0..30 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    warn!(addr, "k3s server over wg0 not yet reachable; continuing");
 }
 
 fn install_k3s_worker(
