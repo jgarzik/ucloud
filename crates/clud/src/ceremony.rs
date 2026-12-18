@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,10 +9,11 @@ use tracing::{info, warn};
 use ucloud_bundle::{
     BootstrapBundle, ControllerApplyPayload, ControllerCsrReport,
 };
-use ucloud_core::{NodeRole, OrgId};
+use ucloud_core::{NodeRole, OrgId, PrincipalKind, Role};
 use ucloud_pki::{
     generate_k3s_cas_from_infra, generate_sub_ca_csr, issue_infra_cert,
-    CaMaterial, InfraCertRequest, PqPskKeypair, WireGuardKeypair,
+    sign_user_csr, CaMaterial, InfraCertRequest, PqPskKeypair,
+    UserCertRequest, WireGuardKeypair,
 };
 
 use crate::bootstrap::{
@@ -145,6 +147,11 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
         allow_breakglass_ssh: payload.config.node0.keep_breakglass_ssh,
     })?;
 
+    if let Some(ha) = &payload.ha_join {
+        wait_for_ha_raft_peer(&ha.etcd_initial_cluster, payload.wireguard_ip)
+            .await;
+    }
+
     let certs = issue_local_controller_certs(&payload, &infra_ca)?;
     start_controller_etcd_and_ctl(
         &driver,
@@ -157,6 +164,29 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
     .await?;
     start_controller_k3s(&payload, &infra_ca)?;
 
+    if let Some(admin_csr_pem) = &payload.admin_csr_pem {
+        let admin_cert = sign_user_csr(
+            &identity_ca,
+            &payload.manifest.authoritative.root_ca_cert_pem,
+            admin_csr_pem,
+            &UserCertRequest {
+                org_id: &payload.manifest.authoritative.org_id,
+                username: &payload.config.admin_username,
+                kind: PrincipalKind::Human,
+                role: Role::OrgAdmin,
+                ttl_days: payload.config.pki.user_cert_ttl_days,
+            },
+        )?;
+        let out_dir = payload_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp/ucloud-stage"));
+        write_file_mode(
+            &out_dir.join("admin-cert.json"),
+            &serde_json::to_string_pretty(&admin_cert)?,
+            0o644,
+        )?;
+    }
+
     persist_controller_node_state(&payload, &certs.node, &pending, peer_psks)?;
     install_clud_service(&driver)?;
 
@@ -164,6 +194,29 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(payload_path);
     info!(hostname = %payload.hostname, "controller Stage 2 complete");
     Ok(())
+}
+
+async fn wait_for_ha_raft_peer(initial_cluster: &str, self_wg_ip: Ipv4Addr) {
+    let self_marker = format!("{self_wg_ip}:2400");
+    let peer_addr = initial_cluster.split(',').find_map(|entry| {
+        let url = entry.split('=').nth(1)?;
+        let host_port = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        (host_port != self_marker).then(|| host_port.to_string())
+    });
+    let Some(addr) = peer_addr else {
+        return;
+    };
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            info!(peer = %addr, "existing ucloud-etcd Raft peer reachable over wg0");
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    warn!(peer = %addr, "timed out waiting for existing etcd Raft peer over wg0");
 }
 
 async fn start_controller_etcd_and_ctl(
@@ -215,8 +268,12 @@ async fn start_controller_etcd_and_ctl(
         payload.config.network.api_port,
         payload.config.network.expose_external_api,
     )?;
-    wait_for_ctl_health(&payload.manifest, payload.config.network.api_port)
-        .await
+    wait_for_ctl_health(
+        &payload.manifest,
+        payload.wireguard_ip,
+        payload.config.network.api_port,
+    )
+    .await
 }
 
 fn start_controller_k3s(

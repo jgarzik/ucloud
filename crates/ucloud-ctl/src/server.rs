@@ -1,21 +1,27 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use axum::extract::{Extension, Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use chrono::{Duration, Utc};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use rand::RngExt;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 use tracing::{info, warn};
 use ucloud_api::{
     build_server_tls_config, CertRenewRequest, CreateNodeRequest,
-    CreateNodeResponse, CreateUserRequest, CreateUserResponse, HealthResponse,
-    IssueServiceCertRequest, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    NodeJoinRequest, NodeJoinResponse, RevokeResponse, UserEnrollRequest,
+    CreateNodeResponse, CreateUserRequest, CreateUserResponse,
+    EnableHaResponse, HealthResponse, IssueServiceCertRequest,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeJoinRequest,
+    NodeJoinResponse, RegisterControllerRequest, RegisterControllerResponse,
+    RevokeResponse, UpdateManifestRequest, UserEnrollRequest,
     UserEnrollResponse,
 };
 use ucloud_bundle::{
@@ -23,9 +29,9 @@ use ucloud_bundle::{
 };
 use ucloud_core::{
     authorize, validate_dns_label, Action, CallerIdentity, ClusterStatus,
-    EnrollmentTokenRecord, IssuedCertRecord, NodeCapabilities, NodeId,
-    NodeRecord, NodeState, PolicyConstraints, PrincipalId, PrincipalKind,
-    PrincipalRecord, Role, TokenPurpose,
+    EnrollmentTokenRecord, HaMode, IssuedCertRecord, NodeCapabilities, NodeId,
+    NodeRecord, NodeRole, NodeState, PolicyConstraints, PrincipalId,
+    PrincipalKind, PrincipalRecord, Role, TokenPurpose,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -55,6 +61,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/manifest", get(get_manifest))
         .route("/v1/status", get(get_status))
+        .route("/v1/cluster/enable-ha", post(enable_ha))
+        .route("/v1/controllers/register", post(register_controller))
         .route("/v1/enroll/user", post(enroll_user))
         .route("/v1/certs/renew", post(renew_self_cert))
         .route("/v1/users", get(list_users).post(create_user))
@@ -180,52 +188,32 @@ async fn authenticate_caller(
         }
     }
 
-    // Node daemon certificates MUST chain to Infrastructure CA and carry
-    // `spiffe://<org_id>/node/<node_id>`.
+    let manifest = state.current_manifest().await?;
+
     if let Some(spiffe) = &info.spiffe_uri {
         if let Some(node_id) =
             spiffe.strip_prefix(&format!("spiffe://{}/node/", state.org_id()))
         {
-            verify_cert_signed_by(cert_pem, &state.infra_ca().cert_pem)
-                .map_err(|_| {
-                    CtlError::Unauthenticated(
-                        "node certificate must be issued by Infrastructure CA"
-                            .into(),
-                    )
-                })?;
-            let node: NodeRecord =
-                get_json(state.store(), &format!("/ucloud/nodes/{node_id}"))
-                    .await?
-                    .ok_or_else(|| {
-                        CtlError::Unauthenticated(format!(
-                            "unknown node `{node_id}`"
-                        ))
-                    })?;
-            if node.state == NodeState::Revoked {
-                return Err(CtlError::Unauthenticated(
-                    "node has been revoked".into(),
-                ));
-            }
-            return Ok(CallerIdentity {
-                username: node.node_id.to_string(),
-                kind: PrincipalKind::Service,
-                role: Role::Operator,
-                org_domain: state.config().org_domain.clone(),
-                constraints: PolicyConstraints::default(),
-            });
+            return authenticate_node_caller(
+                state, &manifest, cert_pem, node_id,
+            )
+            .await;
         }
     }
 
-    // Human and AI agent principals MUST chain strictly to User/Identity CA
-    // (never Infrastructure CA / service certs) and carry a matching SPIFFE
-    // principal URI.
-    verify_cert_signed_by(cert_pem, &state.identity_ca().cert_pem).map_err(
-        |_| {
-            CtlError::Unauthenticated(
-                "client certificate must be issued by User/Identity CA".into(),
-            )
-        },
-    )?;
+    // Human and AI agent principals MUST chain strictly to an active
+    // User/Identity CA (never Infrastructure CA / service certs) and carry a
+    // matching SPIFFE principal URI.
+    let identity_cas = manifest.authoritative.active_identity_ca_pems();
+    let valid_identity = identity_cas
+        .iter()
+        .any(|ca| verify_cert_signed_by(cert_pem, ca).is_ok());
+    if !valid_identity {
+        return Err(CtlError::Unauthenticated(
+            "client certificate must be issued by an active User/Identity CA"
+                .into(),
+        ));
+    }
 
     let principal: PrincipalRecord = get_json(
         state.store(),
@@ -264,6 +252,40 @@ async fn authenticate_caller(
         role: principal.role,
         org_domain: state.config().org_domain.clone(),
         constraints: principal.constraints,
+    })
+}
+
+async fn authenticate_node_caller(
+    state: &AppState,
+    manifest: &GlobalManifest,
+    cert_pem: &str,
+    node_id: &str,
+) -> Result<CallerIdentity, CtlError> {
+    let infra_cas = manifest.authoritative.active_infra_ca_pems();
+    let valid_infra = infra_cas
+        .iter()
+        .any(|ca| verify_cert_signed_by(cert_pem, ca).is_ok());
+    if !valid_infra {
+        return Err(CtlError::Unauthenticated(
+            "node certificate must be issued by an active Infrastructure CA"
+                .into(),
+        ));
+    }
+    let node: NodeRecord =
+        get_json(state.store(), &format!("/ucloud/nodes/{node_id}"))
+            .await?
+            .ok_or_else(|| {
+                CtlError::Unauthenticated(format!("unknown node `{node_id}`"))
+            })?;
+    if node.state == NodeState::Revoked {
+        return Err(CtlError::Unauthenticated("node has been revoked".into()));
+    }
+    Ok(CallerIdentity {
+        username: node.node_id.to_string(),
+        kind: PrincipalKind::Service,
+        role: Role::Operator,
+        org_domain: state.config().org_domain.clone(),
+        constraints: PolicyConstraints::default(),
     })
 }
 
@@ -333,6 +355,178 @@ async fn get_status(
         k3s_healthy,
         cert_manager_ready,
     }))
+}
+
+async fn enable_ha(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<UpdateManifestRequest>,
+) -> Result<Json<EnableHaResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::EnableHa)?;
+
+    let current = state.current_manifest().await?;
+    current
+        .verify_update(&req.manifest)
+        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    if req.manifest.authoritative.governance.ha_mode != HaMode::Ha {
+        return Err(CtlError::BadRequest(
+            "updated Global Manifest must set governance.ha_mode = ha".into(),
+        ));
+    }
+
+    put_json(state.store(), "/ucloud/manifest", &req.manifest).await?;
+    info!(
+        rev = req.manifest.authoritative.revision,
+        by = %caller.username,
+        "Cluster 0 permanently switched to HA mode"
+    );
+    Ok(Json(EnableHaResponse {
+        ha_mode: HaMode::Ha,
+        authoritative_revision: req.manifest.authoritative.revision,
+    }))
+}
+
+async fn register_controller(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<RegisterControllerRequest>,
+) -> Result<Json<RegisterControllerResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::EnableHa)?;
+    validate_dns_label(&req.hostname, "hostname")?;
+
+    let existing_nodes =
+        validate_controller_registration(&state, &req).await?;
+    put_json(state.store(), "/ucloud/manifest", &req.updated_manifest).await?;
+
+    let new_ctrl = NodeRecord {
+        node_id: req.node_id.clone(),
+        cluster_id: state.cluster0_id().clone(),
+        hostname: req.hostname.clone(),
+        role: NodeRole::Controller,
+        state: NodeState::Ready,
+        wireguard_ip: req.wireguard_ip,
+        wireguard_pubkey: req.wireguard_pubkey,
+        endpoint: req.endpoint,
+        capabilities: NodeCapabilities::default(),
+        enrolled_at: Utc::now(),
+        last_seen: Utc::now(),
+    };
+    put_json(
+        state.store(),
+        &format!("/ucloud/nodes/{}", new_ctrl.node_id),
+        &new_ctrl,
+    )
+    .await?;
+
+    let peer_psks =
+        assign_controller_psks(&state, &existing_nodes, &new_ctrl.node_id)
+            .await?;
+    let peer_url = format!("https://{}:2400", new_ctrl.wireguard_ip);
+    state.store().etcd_add_member(&peer_url).await?;
+
+    let all_nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    let etcd_initial_cluster = all_nodes
+        .iter()
+        .filter(|n| {
+            n.role == NodeRole::Controller && n.state != NodeState::Revoked
+        })
+        .map(|n| format!("{}=https://{}:2400", n.hostname, n.wireguard_ip))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let manifest = state.refresh_manifest_cache().await?;
+    let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
+        .await?
+        .unwrap_or_default();
+    let k3s_server_url = format!("https://{}:6443", state.node0_wg_ip());
+
+    info!(
+        hostname = %new_ctrl.hostname,
+        wg_ip = %new_ctrl.wireguard_ip,
+        "registered HA Cluster 0 controller and expanded ucloud-etcd Raft"
+    );
+    Ok(Json(RegisterControllerResponse {
+        etcd_initial_cluster,
+        k3s_server_url,
+        k3s_token,
+        manifest,
+        peer_psks,
+    }))
+}
+
+async fn validate_controller_registration(
+    state: &AppState,
+    req: &RegisterControllerRequest,
+) -> Result<Vec<NodeRecord>, CtlError> {
+    let current = state.current_manifest().await?;
+    if current.authoritative.governance.ha_mode != HaMode::Ha {
+        return Err(CtlError::BadRequest(
+            "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
+             before adding HA controller nodes"
+                .into(),
+        ));
+    }
+    current
+        .verify_update(&req.updated_manifest)
+        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+
+    let has_id_ca = req
+        .updated_manifest
+        .authoritative
+        .extra_identity_cas
+        .iter()
+        .any(|c| c.controller_node_id == req.node_id && !c.revoked);
+    let has_infra_ca = req
+        .updated_manifest
+        .authoritative
+        .extra_infra_cas
+        .iter()
+        .any(|c| c.controller_node_id == req.node_id && !c.revoked);
+    if !has_id_ca || !has_infra_ca {
+        return Err(CtlError::BadRequest(
+            "updated Global Manifest must include signed Identity CA and \
+             Infrastructure CA entries for the new controller"
+                .into(),
+        ));
+    }
+
+    let existing_nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    if existing_nodes.iter().any(|n| {
+        n.state != NodeState::Revoked
+            && (n.hostname == req.hostname
+                || n.wireguard_ip == req.wireguard_ip)
+    }) {
+        return Err(CtlError::Conflict(format!(
+            "active node already uses hostname `{}` or WireGuard IP `{}`",
+            req.hostname, req.wireguard_ip
+        )));
+    }
+    Ok(existing_nodes)
+}
+
+async fn assign_controller_psks(
+    state: &AppState,
+    existing_nodes: &[NodeRecord],
+    new_node_id: &NodeId,
+) -> Result<BTreeMap<NodeId, String>, CtlError> {
+    let mut peer_psks = BTreeMap::new();
+    for peer in existing_nodes {
+        if peer.role == NodeRole::Controller
+            && peer.state != NodeState::Revoked
+        {
+            let raw: [u8; 32] = rand::rng().random();
+            let psk = B64.encode(raw);
+            state
+                .store_peer_psk(&peer.node_id, new_node_id, &psk)
+                .await?;
+            peer_psks.insert(peer.node_id.clone(), psk);
+        }
+    }
+    Ok(peer_psks)
 }
 
 async fn list_users(
@@ -566,6 +760,17 @@ async fn create_node(
     authorize(&caller, &Action::ManageNodes)?;
     validate_dns_label(&req.hostname, "hostname")?;
 
+    if req.role == NodeRole::Controller {
+        let manifest = state.current_manifest().await?;
+        if manifest.authoritative.governance.ha_mode == HaMode::SingleNode {
+            return Err(CtlError::BadRequest(
+                "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
+                 before adding controller nodes"
+                    .into(),
+            ));
+        }
+    }
+
     let existing_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
     if existing_nodes
@@ -715,7 +920,18 @@ async fn join_node(
 
     let pq_psk_ciphertext_b64 = match &req.pq_encapsulation_key_b64 {
         Some(ek_b64) => {
-            let (ct, _psk) = encapsulate_wg_psk(ek_b64)?;
+            let (ct, psk) = encapsulate_wg_psk(ek_b64)?;
+            let all_nodes: Vec<NodeRecord> =
+                list_json(state.store(), "/ucloud/nodes/").await?;
+            for ctrl in all_nodes.iter().filter(|n| {
+                n.role == NodeRole::Controller
+                    && n.state != NodeState::Revoked
+                    && n.node_id != node.node_id
+            }) {
+                state
+                    .store_peer_psk(&ctrl.node_id, &node.node_id, &psk)
+                    .await?;
+            }
             Some(ct)
         }
         None => None,
@@ -770,10 +986,11 @@ async fn node_heartbeat(
 
     let manifest = state.current_manifest().await?;
     let wireguard_peers = manifest.bootstrap_cache.wireguard_peers.clone();
+    let peer_psks = state.load_peer_psks(&node_id).await?;
     Ok(Json(NodeHeartbeatResponse {
         manifest,
         wireguard_peers,
-        peer_psks: std::collections::BTreeMap::new(),
+        peer_psks,
     }))
 }
 
@@ -1126,6 +1343,29 @@ mod tests {
             )
             .unwrap();
         assert!(!psk.is_empty());
+
+        // Controller heartbeat must receive the matching WireGuard PSK for
+        // the newly joined worker.
+        let hb: NodeHeartbeatResponse = srv
+            .admin
+            .post(format!(
+                "{}/v1/nodes/{}/heartbeat",
+                srv.base, srv.init.bootstrap_bundle.node0_id
+            ))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            hb.peer_psks.get(&joined.node.node_id).map(String::as_str),
+            Some(psk.as_str())
+        );
     }
 
     #[tokio::test]
@@ -1331,5 +1571,246 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    async fn enable_ha_on_test_server(
+        srv: &TestServer,
+    ) -> (ucloud_pki::DualRootKeypair, GlobalManifest) {
+        let root_kp = srv
+            .init
+            .recovery_kit
+            .unseal_with_passphrase("very-secure-passphrase")
+            .unwrap();
+        let current: GlobalManifest = srv
+            .pinned
+            .get(format!("{}/v1/manifest", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let root_pem = current.authoritative.root_ca_cert_pem.clone();
+        let root_signer = [(&root_kp, root_pem.as_str())];
+        let mut next_auth = current.authoritative.clone();
+        next_auth.revision += 1;
+        next_auth.governance.ha_mode = HaMode::Ha;
+        let ha_manifest = current
+            .update_authoritative(next_auth, &root_signer)
+            .unwrap();
+
+        let enabled: EnableHaResponse = srv
+            .admin
+            .post(format!("{}/v1/cluster/enable-ha", srv.base))
+            .json(&UpdateManifestRequest {
+                manifest: ha_manifest.clone(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(enabled.ha_mode, HaMode::Ha);
+        assert_eq!(enabled.authoritative_revision, 2);
+        (root_kp, ha_manifest)
+    }
+
+    #[tokio::test]
+    async fn ha_mode_gate_and_one_way_enable_ha() {
+        let srv = spawn_test_server().await;
+
+        // Adding a controller node MUST fail while Cluster 0 is in single-node
+        // mode.
+        let blocked = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "node2".to_string(),
+                role: NodeRole::Controller,
+                endpoint: Some("192.168.77.12:51820".to_string()),
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let (root_kp, ha_manifest) = enable_ha_on_test_server(&srv).await;
+
+        // Downgrading back to SingleNode must be rejected both client-side
+        // (`update_authoritative`) and server-side (`POST /v1/cluster/enable-ha`).
+        let root_pem = ha_manifest.authoritative.root_ca_cert_pem.clone();
+        let root_signer = [(&root_kp, root_pem.as_str())];
+        let mut bad_auth = ha_manifest.authoritative.clone();
+        bad_auth.revision += 1;
+        bad_auth.governance.ha_mode = HaMode::SingleNode;
+        assert!(ha_manifest
+            .update_authoritative(bad_auth.clone(), &root_signer)
+            .is_err());
+
+        let ctl_key = srv
+            .init
+            .bootstrap_bundle
+            .controller_cert
+            .key_pem
+            .as_deref()
+            .unwrap();
+        let forged_downgrade = GlobalManifest::build_and_sign(
+            bad_auth,
+            &root_signer,
+            ha_manifest.bootstrap_cache.clone(),
+            ctl_key,
+            &srv.init.bootstrap_bundle.controller_cert.cert_pem,
+        )
+        .unwrap();
+        let rej = srv
+            .admin
+            .post(format!("{}/v1/cluster/enable-ha", srv.base))
+            .json(&UpdateManifestRequest {
+                manifest: forged_downgrade,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rej.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    fn sign_controller_cas(
+        root_kp: &ucloud_pki::DualRootKeypair,
+        manifest: &GlobalManifest,
+        hostname: &str,
+        node_id: &NodeId,
+    ) -> (ucloud_pki::CaMaterial, GlobalManifest) {
+        let org_id = &manifest.authoritative.org_id;
+        let root_pem = &manifest.authoritative.root_ca_cert_pem;
+        let (id_csr, id_key) = ucloud_pki::generate_sub_ca_csr(
+            &format!("{hostname} Identity CA"),
+            org_id,
+        )
+        .unwrap();
+        let (inf_csr, _) = ucloud_pki::generate_sub_ca_csr(
+            &format!("{hostname} Infra CA"),
+            org_id,
+        )
+        .unwrap();
+        let id_cert = ucloud_pki::sign_sub_ca_csr(
+            root_kp,
+            root_pem,
+            &id_csr,
+            org_id,
+            &format!("{hostname} Identity CA"),
+            ucloud_pki::SubCaBranch::Identity,
+            365,
+        )
+        .unwrap();
+        let inf_cert = ucloud_pki::sign_sub_ca_csr(
+            root_kp,
+            root_pem,
+            &inf_csr,
+            org_id,
+            &format!("{hostname} Infra CA"),
+            ucloud_pki::SubCaBranch::Infrastructure,
+            365,
+        )
+        .unwrap();
+
+        let mut next = manifest.authoritative.clone();
+        next.revision += 1;
+        next.extra_identity_cas
+            .push(ucloud_manifest::ControllerCaEntry {
+                controller_node_id: node_id.clone(),
+                hostname: hostname.to_string(),
+                cert_pem: id_cert.clone(),
+                revoked: false,
+            });
+        next.extra_infra_cas
+            .push(ucloud_manifest::ControllerCaEntry {
+                controller_node_id: node_id.clone(),
+                hostname: hostname.to_string(),
+                cert_pem: inf_cert,
+                revoked: false,
+            });
+        let updated = manifest
+            .update_authoritative(next, &[(root_kp, root_pem.as_str())])
+            .unwrap();
+        (
+            ucloud_pki::CaMaterial {
+                cert_pem: id_cert,
+                key_pem: id_key,
+            },
+            updated,
+        )
+    }
+
+    #[tokio::test]
+    async fn register_ha_controller_and_multi_ca_auth() {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+        let (root_kp, ha_manifest) = enable_ha_on_test_server(&srv).await;
+
+        let node2_id = NodeId::new();
+        let (n2_id_ca, ctrl_manifest) =
+            sign_controller_cas(&root_kp, &ha_manifest, "node2", &node2_id);
+        let n2_wg = WireGuardKeypair::generate();
+
+        let reg: RegisterControllerResponse = srv
+            .admin
+            .post(format!("{}/v1/controllers/register", srv.base))
+            .json(&RegisterControllerRequest {
+                node_id: node2_id,
+                hostname: "node2".to_string(),
+                wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
+                wireguard_pubkey: n2_wg.public_key_b64.clone(),
+                endpoint: Some("192.168.77.12:51820".to_string()),
+                updated_manifest: ctrl_manifest,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(reg
+            .etcd_initial_cluster
+            .contains("node2=https://10.90.0.2:2400"));
+        assert_eq!(reg.peer_psks.len(), 1);
+        assert!(reg
+            .manifest
+            .bootstrap_cache
+            .cluster0_endpoints
+            .iter()
+            .any(|e| e.contains("10.90.0.2")));
+
+        // A user cert signed by node2's local Identity CA must authenticate
+        // cleanly against node1.
+        let alice_from_n2 = ucloud_pki::issue_user_cert(
+            &n2_id_ca,
+            &ha_manifest.authoritative.root_ca_cert_pem,
+            &UserCertRequest {
+                org_id: &ha_manifest.authoritative.org_id,
+                username: "alice",
+                kind: PrincipalKind::Human,
+                role: Role::OrgAdmin,
+                ttl_days: 7,
+            },
+        )
+        .unwrap();
+        let alice_n2_client = build_mtls_client(
+            &ca,
+            &alice_from_n2.chain_pem,
+            alice_from_n2.key_pem.as_deref().unwrap(),
+        )
+        .unwrap();
+        let status: ClusterStatus = alice_n2_client
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status.ha_mode, HaMode::Ha);
+        assert_eq!(status.controller_nodes, 2);
     }
 }

@@ -54,34 +54,7 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
         "starting Cluster 0 Node 0 bootstrap"
     );
 
-    driver.configure_hostname(&bundle.config.node0.hostname)?;
-    driver.configure_unattended_upgrades(&bundle.config.maintenance)?;
-
-    ensure_system_user("ucloud")?;
-    ensure_system_user("ucloud-etcd")?;
-    std::fs::create_dir_all("/var/lib/ucloud")?;
-    run_cmd("chmod", &["0755", "/var/lib/ucloud"])?;
-
-    let prefix = bundle.config.network.wireguard_cidr.prefix_len();
-    let empty_psks = BTreeMap::new();
-    driver.configure_wireguard(
-        bundle.node0_wg_ip,
-        prefix,
-        bundle.config.network.wireguard_port,
-        &bundle.node0_wg_private_key,
-        &bundle.manifest.bootstrap_cache.wireguard_peers,
-        &empty_psks,
-    )?;
-
-    driver.apply_firewall(&FirewallSpec {
-        wireguard_port: bundle.config.network.wireguard_port,
-        expose_api_port: bundle
-            .config
-            .network
-            .expose_external_api
-            .then_some(bundle.config.network.api_port),
-        allow_breakglass_ssh: bundle.config.node0.keep_breakglass_ssh,
-    })?;
+    configure_node0_host(&driver, &bundle)?;
 
     let initial_cluster = format!(
         "{}=https://{}:2400",
@@ -111,8 +84,12 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     )?;
 
     setup_ucloud_ctl(&driver, &bundle)?;
-    wait_for_ctl_health(&bundle.manifest, bundle.config.network.api_port)
-        .await?;
+    wait_for_ctl_health(
+        &bundle.manifest,
+        bundle.node0_wg_ip,
+        bundle.config.network.api_port,
+    )
+    .await?;
 
     let k3s_parent_chain = format!(
         "{}{}",
@@ -144,6 +121,40 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(bundle_path);
     info!("Cluster 0 Node 0 bootstrap complete");
     Ok(())
+}
+
+fn configure_node0_host(
+    driver: &dyn OsDriver,
+    bundle: &BootstrapBundle,
+) -> Result<()> {
+    driver.configure_hostname(&bundle.config.node0.hostname)?;
+    driver.configure_unattended_upgrades(&bundle.config.maintenance)?;
+
+    ensure_system_user("ucloud")?;
+    ensure_system_user("ucloud-etcd")?;
+    std::fs::create_dir_all("/var/lib/ucloud")?;
+    run_cmd("chmod", &["0755", "/var/lib/ucloud"])?;
+
+    let prefix = bundle.config.network.wireguard_cidr.prefix_len();
+    let empty_psks = BTreeMap::new();
+    driver.configure_wireguard(
+        bundle.node0_wg_ip,
+        prefix,
+        bundle.config.network.wireguard_port,
+        &bundle.node0_wg_private_key,
+        &bundle.manifest.bootstrap_cache.wireguard_peers,
+        &empty_psks,
+    )?;
+
+    driver.apply_firewall(&FirewallSpec {
+        wireguard_port: bundle.config.network.wireguard_port,
+        expose_api_port: bundle
+            .config
+            .network
+            .expose_external_api
+            .then_some(bundle.config.network.api_port),
+        allow_breakglass_ssh: bundle.config.node0.keep_breakglass_ssh,
+    })
 }
 
 pub fn ensure_system_user(name: &str) -> Result<()> {
@@ -357,10 +368,11 @@ pub fn install_ucloud_ctl_unit(
 
 pub async fn wait_for_ctl_health(
     manifest: &GlobalManifest,
+    wg_ip: Ipv4Addr,
     api_port: u16,
 ) -> Result<()> {
     let client = build_pinned_client(&manifest.ca_bundle_pem())?;
-    let url = format!("https://127.0.0.1:{api_port}/v1/health");
+    let url = format!("https://{wg_ip}:{api_port}/v1/health");
     let mut last_err = String::new();
     for _ in 0..40 {
         match client.get(&url).send().await {

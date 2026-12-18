@@ -12,6 +12,14 @@ use ucloud_api::build_mtls_client;
 
 use crate::CtlError;
 
+/// Metadata about a `ucloud-etcd` Raft cluster member.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtcdMemberInfo {
+    pub id: String,
+    pub name: String,
+    pub peer_urls: Vec<String>,
+}
+
 /// Abstract key-value persistence layer for Cluster 0 state.
 ///
 /// Production runs `EtcdStore` backed by the dedicated `ucloud-etcd` systemd
@@ -29,6 +37,19 @@ pub trait StateStore: Send + Sync {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, CtlError>;
+
+    async fn etcd_list_members(
+        &self,
+    ) -> Result<Vec<EtcdMemberInfo>, CtlError> {
+        Ok(Vec::new())
+    }
+
+    async fn etcd_add_member(
+        &self,
+        _peer_url: &str,
+    ) -> Result<String, CtlError> {
+        Ok(String::new())
+    }
 }
 
 pub async fn get_json<T: DeserializeOwned>(
@@ -78,6 +99,37 @@ struct EtcdKv {
     key: String,
     #[serde(default)]
     value: String,
+}
+
+#[derive(Deserialize)]
+struct EtcdMemberListResp {
+    #[serde(default)]
+    members: Vec<EtcdMemberRaw>,
+}
+
+#[derive(Deserialize)]
+struct EtcdMemberAddResp {
+    #[serde(default)]
+    member: Option<EtcdMemberRaw>,
+}
+
+#[derive(Deserialize)]
+struct EtcdMemberRaw {
+    #[serde(default, rename = "ID")]
+    id: serde_json::Value,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "peerURLs")]
+    peer_urls: Vec<String>,
+}
+
+impl EtcdMemberRaw {
+    fn id_string(&self) -> String {
+        match &self.id {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Dedicated `ucloud-etcd` v3 store using etcd's native HTTP/JSON gRPC-Gateway
@@ -198,6 +250,43 @@ impl StateStore for EtcdStore {
             out.push((key, val));
         }
         Ok(out)
+    }
+
+    async fn etcd_list_members(
+        &self,
+    ) -> Result<Vec<EtcdMemberInfo>, CtlError> {
+        let resp: EtcdMemberListResp = self
+            .post_etcd("/v3/cluster/member/list", &json!({}))
+            .await?;
+        Ok(resp
+            .members
+            .into_iter()
+            .map(|m| EtcdMemberInfo {
+                id: m.id_string(),
+                name: m.name,
+                peer_urls: m.peer_urls,
+            })
+            .collect())
+    }
+
+    async fn etcd_add_member(
+        &self,
+        peer_url: &str,
+    ) -> Result<String, CtlError> {
+        let existing = self.etcd_list_members().await?;
+        if let Some(m) = existing
+            .iter()
+            .find(|m| m.peer_urls.iter().any(|u| u == peer_url))
+        {
+            return Ok(m.id.clone());
+        }
+        let resp: EtcdMemberAddResp = self
+            .post_etcd(
+                "/v3/cluster/member/add",
+                &json!({ "peerURLs": [peer_url] }),
+            )
+            .await?;
+        Ok(resp.member.map(|m| m.id_string()).unwrap_or_default())
     }
 }
 

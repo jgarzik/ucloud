@@ -6,6 +6,7 @@
   gather_facts: false
   vars:
     stage_dir: /tmp/ucloud-stage
+    keep_admin_cert: false
   tasks:
     - name: Apply signed controller CA certs, manifest, and start stack
       ansible.builtin.command:
@@ -20,3 +21,4 @@
       ansible.builtin.file:
         path: "{{ stage_dir }}"
         state: absent
+      when: not (keep_admin_cert | bool)

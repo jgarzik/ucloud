@@ -120,11 +120,11 @@ impl UserInviteBundle {
     }
 }
 
-/// Wave 1 output of `init_org_wallet` (offline Org Root ceremony only).
+/// Wave 1 output of `init_org_root` (offline Org Root ceremony only).
 ///
 /// Online CA private keys are NOT generated here — each Cluster 0 controller
 /// generates its own CA keys locally during Wave 2 and submits only CSRs.
-pub struct OrgWalletArtifacts {
+pub struct OrgRootArtifacts {
     pub org_id: OrgId,
     pub network_id: NetworkId,
     pub cluster0_id: ClusterId,
@@ -183,14 +183,19 @@ pub struct ControllerApplyPayload {
     pub infra_ca_cert_pem: String,
     pub k3s_token: String,
     pub ha_join: Option<HaControllerJoinInfo>,
+    /// Optional founding admin CSR generated locally on the admin's
+    /// workstation during primary `node1` bootstrap; signed locally by
+    /// `node1`'s `Identity CA` so neither private key ever crosses the wire.
+    #[serde(default)]
+    pub admin_csr_pem: Option<String>,
 }
 
-/// Wave 1 wallet ceremony: creates the deterministic 24-word BIP-39 Org Root
+/// Wave 1 ceremony: creates the deterministic 24-word BIP-39 Org Root
 /// (ECDSA P-384 + ML-DSA-87), offline Root CA cert, and encrypted RecoveryKit.
-pub fn init_org_wallet(
+pub fn init_org_root(
     config: &ClusterConfig,
     recovery_passphrase: Option<&str>,
-) -> Result<OrgWalletArtifacts, BundleError> {
+) -> Result<OrgRootArtifacts, BundleError> {
     config.validate()?;
     let org_id = OrgId::new();
     let network_id = NetworkId::new();
@@ -214,7 +219,7 @@ pub fn init_org_wallet(
     let paper_backup_sheet =
         root_kp.format_paper_backup(&config.org_name, org_id.as_str())?;
 
-    Ok(OrgWalletArtifacts {
+    Ok(OrgRootArtifacts {
         org_id,
         network_id,
         cluster0_id,

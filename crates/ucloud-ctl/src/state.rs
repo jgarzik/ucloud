@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::BootstrapBundle;
 use ucloud_core::{
-    ClusterConfig, ClusterId, NodeCapabilities, NodeRecord, NodeRole,
+    ClusterConfig, ClusterId, NodeCapabilities, NodeId, NodeRecord, NodeRole,
     NodeState, OrgId, PolicyConstraints, PrincipalId, PrincipalKind,
     PrincipalRecord, Role,
 };
@@ -229,14 +230,85 @@ impl AppState {
         ))
     }
 
+    /// Persists a symmetric WireGuard preshared key for both directions of a
+    /// peer pair so either node retrieves it via heartbeat or join response.
+    pub async fn store_peer_psk(
+        &self,
+        a: &NodeId,
+        b: &NodeId,
+        psk_b64: &str,
+    ) -> Result<(), CtlError> {
+        put_json(
+            self.store(),
+            &format!("/ucloud/psks/{a}/{b}"),
+            &psk_b64.to_string(),
+        )
+        .await?;
+        put_json(
+            self.store(),
+            &format!("/ucloud/psks/{b}/{a}"),
+            &psk_b64.to_string(),
+        )
+        .await
+    }
+
+    /// Loads all WireGuard preshared keys assigned to `node_id`.
+    pub async fn load_peer_psks(
+        &self,
+        node_id: &str,
+    ) -> Result<BTreeMap<NodeId, String>, CtlError> {
+        let prefix = format!("/ucloud/psks/{node_id}/");
+        let rows = self.store().list_prefix(&prefix).await?;
+        let mut psks = BTreeMap::new();
+        for (key, val) in rows {
+            let Some(peer_raw) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let (Ok(peer_id), Ok(psk)) = (
+                peer_raw.parse::<NodeId>(),
+                serde_json::from_slice::<String>(&val),
+            ) {
+                psks.insert(peer_id, psk);
+            }
+        }
+        Ok(psks)
+    }
+
     /// Refreshes and re-signs the Global Manifest Bootstrap Cache with the
-    /// latest active WireGuard peers from `ucloud-etcd`.
+    /// latest active WireGuard peers and controller API endpoints.
     pub async fn refresh_manifest_cache(
         &self,
     ) -> Result<GlobalManifest, CtlError> {
         let current = self.current_manifest().await?;
         let nodes: Vec<NodeRecord> =
             list_json(self.store(), "/ucloud/nodes/").await?;
+
+        let api_port = self.config().network.api_port;
+        let expose_ext = self.config().network.expose_external_api;
+        let mut endpoints: Vec<String> = Vec::new();
+        let mut push_ep = |ep: String| {
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        };
+
+        for n in &nodes {
+            if n.role == NodeRole::Controller && n.state != NodeState::Revoked
+            {
+                push_ep(format!("https://{}:{api_port}", n.wireguard_ip));
+                if expose_ext {
+                    if let Some(raw_ep) = &n.endpoint {
+                        let host = strip_wg_port(raw_ep);
+                        if !host.is_empty() {
+                            push_ep(format!("https://{host}:{api_port}"));
+                        }
+                    }
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            endpoints = current.bootstrap_cache.cluster0_endpoints.clone();
+        }
 
         let peers = nodes
             .into_iter()
@@ -257,6 +329,7 @@ impl AppState {
         let mut next_cache = current.bootstrap_cache.clone();
         next_cache.revision += 1;
         next_cache.updated_at = Utc::now();
+        next_cache.cluster0_endpoints = endpoints;
         next_cache.wireguard_peers = peers;
 
         let ctl_key =
@@ -271,4 +344,13 @@ impl AppState {
         put_json(self.store(), "/ucloud/manifest", &updated).await?;
         Ok(updated)
     }
+}
+
+fn strip_wg_port(endpoint: &str) -> &str {
+    if let Some(bracketed) = endpoint.strip_prefix('[') {
+        if let Some(end) = bracketed.find(']') {
+            return &endpoint[..=end + 1];
+        }
+    }
+    endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host)
 }
