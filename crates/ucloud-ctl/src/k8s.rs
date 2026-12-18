@@ -267,6 +267,54 @@ pub async fn uncordon_k8s_node(
     Ok(())
 }
 
+/// Reconciles the HA `Service/ucloud-ctl-acme` and `Endpoints/ucloud-ctl-acme`
+/// inside the `cert-manager` namespace to point to all active controllers.
+pub async fn reconcile_acme_service_endpoints(
+    kubeconfig: Option<&Path>,
+    controller_ips: &[std::net::Ipv4Addr],
+    api_port: u16,
+) {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return;
+    };
+    if controller_ips.is_empty() {
+        return;
+    }
+    let mut addrs = String::new();
+    for ip in controller_ips {
+        let _ = writeln!(addrs, "      - ip: {ip}");
+    }
+    let yaml = format!(
+        "apiVersion: v1\n\
+         kind: Service\n\
+         metadata:\n\
+         \x20 name: ucloud-ctl-acme\n\
+         \x20 namespace: cert-manager\n\
+         spec:\n\
+         \x20 ports:\n\
+         \x20   - name: https\n\
+         \x20     port: {api_port}\n\
+         \x20     targetPort: {api_port}\n\
+         \x20     protocol: TCP\n\
+         ---\n\
+         apiVersion: v1\n\
+         kind: Endpoints\n\
+         metadata:\n\
+         \x20 name: ucloud-ctl-acme\n\
+         \x20 namespace: cert-manager\n\
+         subsets:\n\
+         \x20 - addresses:\n\
+         {addrs}\
+         \x20   ports:\n\
+         \x20     - name: https\n\
+         \x20       port: {api_port}\n\
+         \x20       protocol: TCP\n"
+    );
+    if let Err(err) = apply_yaml(kc_path, &yaml).await {
+        warn!(error = %err, "failed to reconcile ucloud-ctl-acme Endpoints");
+    }
+}
+
 /// Removes a revoked node object from Kubernetes (`kubectl delete node`).
 pub async fn delete_k8s_node(
     kubeconfig: Option<&Path>,

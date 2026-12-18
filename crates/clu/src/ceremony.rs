@@ -2,6 +2,8 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::Utc;
 use dialoguer::Confirm;
 use rand::RngExt;
@@ -103,6 +105,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
     let admin_principal_id = PrincipalId::new();
     let k3s_token_bytes: [u8; 32] = rand::rng().random();
     let k3s_agent_token_bytes: [u8; 32] = rand::rng().random();
+    let eab_key_bytes: [u8; 32] = rand::rng().random();
     let payload = ControllerApplyPayload {
         version: 1,
         config: cfg.clone(),
@@ -116,6 +119,8 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         infra_ca_cert_pem: infra_ca_cert,
         k3s_token: hex::encode(k3s_token_bytes),
         k3s_agent_token: hex::encode(k3s_agent_token_bytes),
+        acme_eab_kid: format!("ucloud-eab-{}", org_root.org_id),
+        acme_eab_hmac_key_b64url: URL_SAFE_NO_PAD.encode(eab_key_bytes),
         ha_join: None,
         admin_csr_pem: Some(admin_csr_pem),
         admin_principal_id: Some(admin_principal_id),
@@ -552,6 +557,8 @@ fn build_ha_controller_payload(
         infra_ca_cert_pem: infra_ca_cert,
         k3s_token: reg.k3s_token.clone(),
         k3s_agent_token: reg.k3s_agent_token,
+        acme_eab_kid: String::new(),
+        acme_eab_hmac_key_b64url: String::new(),
         ha_join: Some(HaControllerJoinInfo {
             etcd_initial_cluster: reg.etcd_initial_cluster,
             k3s_server_url: reg.k3s_server_url,

@@ -270,6 +270,12 @@ pub struct KubeconfigResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcmeDirectoryMeta {
+    #[serde(rename = "externalAccountRequired")]
+    pub external_account_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcmeDirectory {
     #[serde(rename = "newNonce")]
     pub new_nonce: String,
@@ -277,4 +283,6 @@ pub struct AcmeDirectory {
     pub new_account: String,
     #[serde(rename = "newOrder")]
     pub new_order: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<AcmeDirectoryMeta>,
 }

@@ -395,7 +395,41 @@ pub fn issue_infra_cert(
     Ok(bundle)
 }
 
-/// Signs a node or service CSR under the Infrastructure CA.
+/// Verifies that an ACME workload TLS CSR uses a strong public key:
+/// ECDSA P-384, ECDSA P-256, Ed25519, or RSA >= 2048 bits.
+pub fn verify_csr_is_strong_acme_key(csr_pem: &str) -> Result<(), PkiError> {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::prelude::FromDer;
+    use x509_parser::public_key::PublicKey;
+
+    let der = pem_to_der(csr_pem)?;
+    let (_, csr) = X509CertificationRequest::from_der(&der)
+        .map_err(|e| PkiError::Certificate(format!("invalid CSR DER: {e}")))?;
+    let pki = &csr.certification_request_info.subject_pki;
+    if p384::PublicKey::from_public_key_der(pki.raw).is_ok() {
+        return Ok(());
+    }
+    match pki.parsed() {
+        Ok(PublicKey::RSA(rsa)) if rsa.key_size() >= 2048 => Ok(()),
+        Ok(PublicKey::EC(ec)) if ec.key_size() >= 256 => Ok(()),
+        Ok(PublicKey::Unknown(_)) => {
+            // Ed25519 OID 1.3.101.112
+            if pki.algorithm.algorithm.to_id_string() == "1.3.101.112" {
+                Ok(())
+            } else {
+                Err(PkiError::Key(
+                    "unsupported ACME CSR public key algorithm".to_string(),
+                ))
+            }
+        }
+        _ => Err(PkiError::Key(
+            "ACME CSR must use ECDSA P-256/P-384, Ed25519, or RSA >= 2048 bits"
+                .to_string(),
+        )),
+    }
+}
+
+/// Signs a node or service CSR under the Infrastructure CA (requires P-384).
 pub fn sign_infra_csr(
     infra_ca: &CaMaterial,
     root_ca_cert_pem: &str,
@@ -403,6 +437,31 @@ pub fn sign_infra_csr(
     req: &InfraCertRequest<'_>,
 ) -> Result<IssuedCertBundle, PkiError> {
     verify_csr_is_p384(csr_pem)?;
+    sign_infra_csr_inner(infra_ca, root_ca_cert_pem, csr_pem, req)
+}
+
+/// Signs a `cert-manager` ACME workload TLS CSR under the Infrastructure CA.
+///
+/// Accepts strong standard Kubernetes ACME keys (ECDSA P-384/P-256, Ed25519,
+/// or RSA >= 2048 bits) and ALWAYS omits `ClientAuth` EKU.
+pub fn sign_acme_service_csr(
+    infra_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    csr_pem: &str,
+    req: &InfraCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
+    verify_csr_is_strong_acme_key(csr_pem)?;
+    let mut server_only = req.clone();
+    server_only.client_auth = false;
+    sign_infra_csr_inner(infra_ca, root_ca_cert_pem, csr_pem, &server_only)
+}
+
+fn sign_infra_csr_inner(
+    infra_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    csr_pem: &str,
+    req: &InfraCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
     let issuer = issuer_from_material(infra_ca)?;
     let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
         .map_err(|e| PkiError::Certificate(e.to_string()))?;

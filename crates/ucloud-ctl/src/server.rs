@@ -53,8 +53,8 @@ use uuid::Uuid;
 use crate::acme;
 use crate::k8s::{
     delete_k8s_node, issue_user_kubeconfig_token, probe_k8s_health,
-    reconcile_user_namespace, render_kubeconfig_yaml, revoke_user_k8s_access,
-    uncordon_k8s_node,
+    reconcile_acme_service_endpoints, reconcile_user_namespace,
+    render_kubeconfig_yaml, revoke_user_k8s_access, uncordon_k8s_node,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -115,17 +115,11 @@ pub fn build_router(state: AppState) -> Router {
             get(acme::new_nonce).head(acme::new_nonce),
         )
         .route("/acme/new-account", post(acme::new_account))
-        .route(
-            "/acme/acct/{id}",
-            get(acme::get_account).post(acme::get_account),
-        )
+        .route("/acme/acct/{id}", post(acme::get_account))
         .route("/acme/new-order", post(acme::new_order))
-        .route(
-            "/acme/order/{id}",
-            get(acme::get_order).post(acme::get_order),
-        )
+        .route("/acme/order/{id}", post(acme::get_order))
         .route("/acme/order/{id}/finalize", post(acme::finalize_order))
-        .route("/acme/cert/{id}", get(acme::get_cert).post(acme::get_cert))
+        .route("/acme/cert/{id}", post(acme::get_cert))
         .with_state(state)
 }
 
@@ -649,6 +643,7 @@ async fn register_controller(
         .join(",");
 
     let manifest = state.refresh_manifest_cache().await?;
+    sync_controller_acme_endpoints(&state, &all_nodes).await;
     let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
         .await?
         .unwrap_or_default();
@@ -684,6 +679,25 @@ async fn register_controller(
         manifest,
         peer_psks,
     }))
+}
+
+async fn sync_controller_acme_endpoints(
+    state: &AppState,
+    nodes: &[NodeRecord],
+) {
+    let ctrl_ips: Vec<std::net::Ipv4Addr> = nodes
+        .iter()
+        .filter(|n| {
+            n.role == NodeRole::Controller && n.state != NodeState::Revoked
+        })
+        .map(|n| n.wireguard_ip)
+        .collect();
+    reconcile_acme_service_endpoints(
+        state.kubeconfig(),
+        &ctrl_ips,
+        state.config().network.api_port,
+    )
+    .await;
 }
 
 async fn reserve_controller_wg_ip(
@@ -840,6 +854,9 @@ async fn revoke_controller(
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
+    let all_nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    sync_controller_acme_endpoints(&state, &all_nodes).await;
 
     info!(
         controller = %node.hostname,
@@ -2058,6 +2075,9 @@ async fn revoke_node(
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
+    let all_nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    sync_controller_acme_endpoints(&state, &all_nodes).await;
 
     Ok(Json(RevokeResponse {
         revoked: true,
@@ -2487,6 +2507,100 @@ mod tests {
         );
     }
 
+    fn test_acme_es256_signer(
+    ) -> (aws_lc_rs::signature::EcdsaKeyPair, serde_json::Value) {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{
+            EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING,
+        };
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+        )
+        .unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        assert_eq!(pub_bytes[0], 0x04);
+        let jwk = serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]),
+        });
+        (kp, jwk)
+    }
+
+    fn sign_acme_jws(
+        kp: &aws_lc_rs::signature::EcdsaKeyPair,
+        protected: &serde_json::Value,
+        payload_opt: Option<&serde_json::Value>,
+    ) -> serde_json::Value {
+        use aws_lc_rs::rand::SystemRandom;
+        let rng = SystemRandom::new();
+        let prot_b64 =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(protected).unwrap());
+        let pay_b64 = match payload_opt {
+            Some(v) => URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap()),
+            None => String::new(),
+        };
+        let input = format!("{prot_b64}.{pay_b64}");
+        let sig = kp.sign(&rng, input.as_bytes()).unwrap();
+        serde_json::json!({
+            "protected": prot_b64,
+            "payload": pay_b64,
+            "signature": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+        })
+    }
+
+    fn build_acme_eab(
+        kid: &str,
+        hmac_key_b64url: &str,
+        jwk: &serde_json::Value,
+        url: &str,
+    ) -> serde_json::Value {
+        let prot = serde_json::json!({
+            "alg": "HS256",
+            "kid": kid,
+            "url": url,
+        });
+        let prot_b64 =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
+        let pay_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(jwk).unwrap());
+        let key_bytes = URL_SAFE_NO_PAD.decode(hmac_key_b64url).unwrap();
+        let key = aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            &key_bytes,
+        );
+        let tag = aws_lc_rs::hmac::sign(
+            &key,
+            format!("{prot_b64}.{pay_b64}").as_bytes(),
+        );
+        serde_json::json!({
+            "protected": prot_b64,
+            "payload": pay_b64,
+            "signature": URL_SAFE_NO_PAD.encode(tag.as_ref()),
+        })
+    }
+
+    async fn fetch_acme_nonce(client: &reqwest::Client, url: &str) -> String {
+        client
+            .head(url)
+            .send()
+            .await
+            .unwrap()
+            .headers()
+            .get("replay-nonce")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
     #[tokio::test]
     async fn acme_issuer_mints_internal_org_cert_for_cert_manager() {
         let srv = spawn_test_server().await;
@@ -2500,20 +2614,124 @@ mod tests {
             .await
             .unwrap();
         assert!(dir.new_order.ends_with("/acme/new-order"));
+        assert!(dir.meta.as_ref().unwrap().external_account_required);
 
-        let order_body = serde_json::json!({
-            "identifiers": [{"type": "dns", "value": "web.acme.ucloud"}]
-        });
-        let order: serde_json::Value = srv
+        let (acct_kp, acct_jwk) = test_acme_es256_signer();
+
+        // 1. Account registration WITHOUT EAB must be rejected (403).
+        let n_bad = fetch_acme_nonce(&srv.pinned, &dir.new_nonce).await;
+        let no_eab_jws = sign_acme_jws(
+            &acct_kp,
+            &serde_json::json!({
+                "alg": "ES256",
+                "nonce": n_bad,
+                "url": dir.new_account,
+                "jwk": acct_jwk,
+            }),
+            Some(&serde_json::json!({ "termsOfServiceAgreed": true })),
+        );
+        let rej_no_eab = srv
             .pinned
-            .post(&dir.new_order)
-            .json(&order_body)
+            .post(&dir.new_account)
+            .json(&no_eab_jws)
             .send()
             .await
-            .unwrap()
-            .json()
+            .unwrap();
+        assert_eq!(rej_no_eab.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Reusing the consumed nonce must fail with 400 badNonce.
+        let replay_nonce = srv
+            .pinned
+            .post(&dir.new_account)
+            .json(&no_eab_jws)
+            .send()
             .await
             .unwrap();
+        assert_eq!(replay_nonce.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Valid RFC 8555 EAB + ES256 JWS creates authenticated ACME account.
+        let n_acct = fetch_acme_nonce(&srv.pinned, &dir.new_nonce).await;
+        let eab = build_acme_eab(
+            &srv.init.bootstrap_bundle.acme_eab_kid,
+            &srv.init.bootstrap_bundle.acme_eab_hmac_key_b64url,
+            &acct_jwk,
+            &dir.new_account,
+        );
+        let create_acct_req = sign_acme_jws(
+            &acct_kp,
+            &serde_json::json!({
+                "alg": "ES256",
+                "nonce": n_acct,
+                "url": dir.new_account,
+                "jwk": acct_jwk,
+            }),
+            Some(&serde_json::json!({
+                "termsOfServiceAgreed": true,
+                "externalAccountBinding": eab,
+            })),
+        );
+        let acct_resp = srv
+            .pinned
+            .post(&dir.new_account)
+            .json(&create_acct_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acct_resp.status(), reqwest::StatusCode::CREATED);
+        let acct_kid = acct_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // 4. Create order, finalize P-384 CSR, and fetch cert via POST-as-GET.
+        assert_acme_order_and_denylist(&srv, &dir, &acct_kp, &acct_kid).await;
+    }
+
+    async fn post_acme_kid(
+        srv: &TestServer,
+        nonce_url: &str,
+        url: &str,
+        acct_kp: &aws_lc_rs::signature::EcdsaKeyPair,
+        acct_kid: &str,
+        payload: Option<&serde_json::Value>,
+    ) -> reqwest::Response {
+        let nonce = fetch_acme_nonce(&srv.pinned, nonce_url).await;
+        let jws = sign_acme_jws(
+            acct_kp,
+            &serde_json::json!({
+                "alg": "ES256",
+                "nonce": nonce,
+                "url": url,
+                "kid": acct_kid,
+            }),
+            payload,
+        );
+        srv.pinned.post(url).json(&jws).send().await.unwrap()
+    }
+
+    async fn assert_acme_order_and_denylist(
+        srv: &TestServer,
+        dir: &AcmeDirectory,
+        acct_kp: &aws_lc_rs::signature::EcdsaKeyPair,
+        acct_kid: &str,
+    ) {
+        let order: serde_json::Value = post_acme_kid(
+            srv,
+            &dir.new_nonce,
+            &dir.new_order,
+            acct_kp,
+            acct_kid,
+            Some(&serde_json::json!({
+                "identifiers": [{"type": "dns", "value": "web.acme.ucloud"}]
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
         let finalize_url = order["finalize"].as_str().unwrap();
 
         let (csr_pem, _) = generate_p384_csr(
@@ -2523,43 +2741,50 @@ mod tests {
         )
         .unwrap();
         let csr_der = pem::parse(&csr_pem).unwrap().into_contents();
-        let fin: serde_json::Value = srv
-            .pinned
-            .post(finalize_url)
-            .json(&serde_json::json!({
+        let fin: serde_json::Value = post_acme_kid(
+            srv,
+            &dir.new_nonce,
+            finalize_url,
+            acct_kp,
+            acct_kid,
+            Some(&serde_json::json!({
                 "csr": URL_SAFE_NO_PAD.encode(csr_der),
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
         let cert_url = fin["certificate"].as_str().unwrap();
-        let cert_chain = srv
-            .pinned
-            .get(cert_url)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let cert_chain = post_acme_kid(
+            srv,
+            &dir.new_nonce,
+            cert_url,
+            acct_kp,
+            acct_kid,
+            None,
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
         assert!(cert_chain.contains("BEGIN CERTIFICATE"));
 
         // Reserved control-plane and wildcard ACME domains must be rejected.
         for forbidden_dns in
             ["c0.acme.ucloud", "*.acme.ucloud", "x.nodes.acme.ucloud"]
         {
-            let rej = srv
-                .pinned
-                .post(&dir.new_order)
-                .json(&serde_json::json!({
+            let rej = post_acme_kid(
+                srv,
+                &dir.new_nonce,
+                &dir.new_order,
+                acct_kp,
+                acct_kid,
+                Some(&serde_json::json!({
                     "identifiers": [{"type": "dns", "value": forbidden_dns}]
-                }))
-                .send()
-                .await
-                .unwrap();
+                })),
+            )
+            .await;
             assert_eq!(rej.status(), reqwest::StatusCode::FORBIDDEN);
         }
     }
@@ -3337,8 +3562,13 @@ mod tests {
         let hb_paused = send_reboot_hb(&srv, &node0_id, "boot-1", true).await;
         assert!(!hb_paused.reboot_lease_granted);
 
-        // Resume -> next heartbeat grants the reboot lease!
+        // Resume -> 1st heartbeat claims Draining lock asynchronously, then
+        // background drain completes and 2nd heartbeat grants the reboot lease!
         resume_maint(&srv, false).await;
+        let hb_drain = send_reboot_hb(&srv, &node0_id, "boot-1", true).await;
+        assert!(!hb_drain.reboot_lease_granted);
+        assert!(hb_drain.reboot_lock_id.is_some());
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
         let hb_go = send_reboot_hb(&srv, &node0_id, "boot-1", true).await;
         assert!(hb_go.reboot_lease_granted);
         assert!(hb_go.reboot_lock_id.is_some());

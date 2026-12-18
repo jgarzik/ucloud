@@ -499,6 +499,8 @@ fn start_controller_k3s(
             &payload.manifest,
             payload.wireguard_ip,
             payload.config.network.api_port,
+            &payload.acme_eab_kid,
+            &payload.acme_eab_hmac_key_b64url,
         )?;
     }
     Ok(())
@@ -523,6 +525,8 @@ fn issue_local_controller_certs(
     let mut ctl_dns = vec![
         format!("c0.{}", payload.config.org_domain),
         format!("ctl.{}", payload.config.org_domain),
+        "ucloud-ctl-acme.cert-manager.svc.cluster.local".to_string(),
+        "ucloud-ctl-acme.cert-manager.svc".to_string(),
         payload.hostname.clone(),
         "localhost".to_string(),
     ];
@@ -673,6 +677,8 @@ fn stage_ctl_files(
             node0_cert: certs.node.clone(),
             k3s_token: payload.k3s_token.clone(),
             k3s_agent_token: payload.k3s_agent_token.clone(),
+            acme_eab_kid: payload.acme_eab_kid.clone(),
+            acme_eab_hmac_key_b64url: payload.acme_eab_hmac_key_b64url.clone(),
             admin_principal_id: Some(admin_principal_id.clone()),
         };
         write_file_mode(

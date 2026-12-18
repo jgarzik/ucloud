@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
 use crate::server::effective_node_state;
 use crate::state::AppState;
-use crate::store::{create_json_if_absent, get_json, list_json, put_json};
+use crate::store::{
+    compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
+    list_json, put_json,
+};
 use crate::CtlError;
 
 /// Key storing cluster-wide maintenance pause / circuit-breaker state.
@@ -121,9 +124,9 @@ pub async fn evaluate_reboot_for_heartbeat(
         });
     }
 
-    // 5. Claim durable Draining lock under guard, then release guard BEFORE
-    //    running kubectl cordon/drain so other nodes' heartbeats are never
-    //    blocked across long drains.
+    // 5. Claim durable Draining lock under guard, then spawn cordon/drain in
+    //    a background controller task so HTTP heartbeats NEVER block across
+    //    long drains (avoids 30s client timeout stranding a draining node).
     let Some(lock) = try_claim_draining_lock(
         state,
         node,
@@ -140,8 +143,27 @@ pub async fn evaluate_reboot_for_heartbeat(
     };
     drop(guard);
 
-    drain_and_grant_lease(state, node, &all_nodes, lock, explicit_request)
-        .await
+    let active_node_count = all_nodes
+        .iter()
+        .filter(|n| n.state != NodeState::Revoked)
+        .count();
+    node.state = NodeState::Draining;
+    node.cordoned = true;
+    let lock_id = lock.lock_id.clone();
+    spawn_background_drain(
+        state.clone(),
+        node.node_id.clone(),
+        node.hostname.clone(),
+        node.reboot_force,
+        active_node_count,
+        lock,
+        explicit_request,
+    )
+    .await;
+    Ok(RebootDecision {
+        lease_granted: false,
+        lock_id: Some(lock_id),
+    })
 }
 
 async fn handle_existing_lock(
@@ -154,6 +176,32 @@ async fn handle_existing_lock(
     if lock.phase == RebootPhase::Draining {
         node.state = NodeState::Draining;
         node.cordoned = true;
+        // Resume an orphaned drain if the controller that started draining
+        // crashed/restarted or failed over to another HA peer.
+        let is_running =
+            state.active_drains().lock().await.contains(&node.node_id);
+        if !is_running && (now - lock.acquired_at).num_seconds() >= 30 {
+            let all_nodes = state.load_merged_nodes().await?;
+            let active_node_count = all_nodes
+                .iter()
+                .filter(|n| n.state != NodeState::Revoked)
+                .count();
+            warn!(
+                node = %node.hostname,
+                lock_id = %lock.lock_id,
+                "resuming orphaned Draining lock in background"
+            );
+            spawn_background_drain(
+                state.clone(),
+                node.node_id.clone(),
+                node.hostname.clone(),
+                node.reboot_force,
+                active_node_count,
+                lock.clone(),
+                node.reboot_requested_at.is_some(),
+            )
+            .await;
+        }
         return Ok(RebootDecision {
             lease_granted: false,
             lock_id: Some(lock.lock_id.clone()),
@@ -349,67 +397,98 @@ async fn try_claim_draining_lock(
     Ok(Some(lock))
 }
 
-async fn drain_and_grant_lease(
-    state: &AppState,
-    node: &mut NodeRecord,
-    all_nodes: &[NodeRecord],
+async fn spawn_background_drain(
+    state: AppState,
+    node_id: NodeId,
+    hostname: String,
+    reboot_force: bool,
+    active_node_count: usize,
     mut lock: RebootLockRecord,
     explicit_request: bool,
-) -> Result<RebootDecision, CtlError> {
-    let key = lock_key(&node.node_id);
-    // Cordon, and drain on multi-node clusters (single-node clusters have no
-    // peer node to reschedule pods onto, so cordoning avoids PDB deadlock).
-    let active_node_count = all_nodes
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .count();
-    let cordon_res = cordon_k8s_node(state.kubeconfig(), &node.hostname).await;
-    let drain_res = if cordon_res.is_ok() && active_node_count > 1 {
-        drain_k8s_node(
-            state.kubeconfig(),
-            &node.hostname,
-            node.reboot_force,
-            DEFAULT_DRAIN_TIMEOUT_SECS,
-        )
-        .await
-    } else {
-        cordon_res
-    };
+) {
+    {
+        let mut active = state.active_drains().lock().await;
+        if !active.insert(node_id.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        let key = lock_key(&node_id);
+        let cordon_res = cordon_k8s_node(state.kubeconfig(), &hostname).await;
+        let drain_res = if cordon_res.is_ok() && active_node_count > 1 {
+            drain_k8s_node(
+                state.kubeconfig(),
+                &hostname,
+                reboot_force,
+                DEFAULT_DRAIN_TIMEOUT_SECS,
+            )
+            .await
+        } else {
+            cordon_res
+        };
 
-    if let Err(err) = drain_res {
-        warn!(
-            node = %node.hostname,
-            error = %err,
-            "cordon/drain failed (PDB or timeout); aborting reboot safely"
-        );
-        let _ = uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
-        let _ = state.store().delete(&key).await;
+        if let Err(err) = drain_res {
+            warn!(
+                node = %hostname,
+                error = %err,
+                "background cordon/drain failed (PDB or timeout); aborting reboot"
+            );
+            let _ = uncordon_k8s_node(state.kubeconfig(), &hostname).await;
+            let _ = state.store().delete(&key).await;
+            clear_aborted_drain_node_state(
+                &state,
+                &node_id,
+                explicit_request && !reboot_force,
+            )
+            .await;
+        } else if let Ok(Some((cur_lock, rev))) =
+            get_json_with_rev::<RebootLockRecord>(state.store(), &key).await
+        {
+            if cur_lock.lock_id == lock.lock_id {
+                lock.phase = RebootPhase::Rebooting;
+                lock.reboot_issued_at = Some(Utc::now());
+                let _ = compare_and_put_json(state.store(), &key, rev, &lock)
+                    .await;
+                info!(
+                    node = %hostname,
+                    lock_id = %lock.lock_id,
+                    "background drain complete; reboot lease ready"
+                );
+            }
+        }
+        state.active_drains().lock().await.remove(&node_id);
+    });
+}
+
+async fn clear_aborted_drain_node_state(
+    state: &AppState,
+    node_id: &NodeId,
+    clear_request: bool,
+) {
+    let node_key = format!("/ucloud/nodes/{node_id}");
+    for _ in 0..4 {
+        let Ok(Some((mut node, rev))) =
+            get_json_with_rev::<NodeRecord>(state.store(), &node_key).await
+        else {
+            return;
+        };
+        if node.state == NodeState::Revoked {
+            return;
+        }
         node.cordoned = false;
-        if explicit_request && !node.reboot_force {
+        if node.state == NodeState::Draining {
+            node.state = NodeState::Ready;
+        }
+        if clear_request {
             node.reboot_requested_at = None;
         }
-        return Ok(RebootDecision {
-            lease_granted: false,
-            lock_id: None,
-        });
+        if compare_and_put_json(state.store(), &node_key, rev, &node)
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
     }
-
-    lock.phase = RebootPhase::Rebooting;
-    lock.reboot_issued_at = Some(Utc::now());
-    put_json(state.store(), &key, &lock).await?;
-
-    node.state = NodeState::Draining;
-    node.cordoned = true;
-    let lock_id = lock.lock_id;
-    info!(
-        node = %node.hostname,
-        lock_id = %lock_id,
-        "granted coordinated reboot lease"
-    );
-    Ok(RebootDecision {
-        lease_granted: true,
-        lock_id: Some(lock_id),
-    })
 }
 
 #[cfg(test)]
@@ -531,7 +610,16 @@ mod tests {
             .await
             .unwrap();
 
-        // w1 acquires lock first.
+        // w1 claims Draining lock immediately without blocking heartbeat, then
+        // background drain transitions lock to Rebooting for the next heartbeat.
+        let d1_start =
+            evaluate_reboot_for_heartbeat(&state, &mut w1, true, now, 900)
+                .await
+                .unwrap();
+        assert!(!d1_start.lease_granted);
+        assert!(d1_start.lock_id.is_some());
+        assert!(w1.cordoned);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let d1 =
             evaluate_reboot_for_heartbeat(&state, &mut w1, true, now, 900)
                 .await
@@ -566,7 +654,13 @@ mod tests {
         assert!(d1_done.lock_id.is_none());
         assert!(!w1.cordoned);
 
-        // Now w2 is granted its turn!
+        // Now w2 claims Draining lock, finishes background drain, and gets lease!
+        let d2_start =
+            evaluate_reboot_for_heartbeat(&state, &mut w2, true, now, 900)
+                .await
+                .unwrap();
+        assert!(d2_start.lock_id.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let d2_now =
             evaluate_reboot_for_heartbeat(&state, &mut w2, true, now, 900)
                 .await
@@ -615,11 +709,17 @@ mod tests {
                 .unwrap();
         assert!(!blocked.lease_granted);
 
-        // Once node2 is healthy again, node1 gets the reboot lease...
+        // Once node2 is healthy again, node1 claims Draining lock and gets lease...
         n2.last_seen = now;
         put_json(state.store(), &format!("/ucloud/nodes/{}", n2.node_id), &n2)
             .await
             .unwrap();
+        let draining =
+            evaluate_reboot_for_heartbeat(&state, &mut n1, true, now, 900)
+                .await
+                .unwrap();
+        assert!(draining.lock_id.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let granted =
             evaluate_reboot_for_heartbeat(&state, &mut n1, true, now, 900)
                 .await
@@ -663,6 +763,12 @@ mod tests {
             .await
             .unwrap();
 
+        let d1_start =
+            evaluate_reboot_for_heartbeat(&state, &mut w1, true, t0, 60)
+                .await
+                .unwrap();
+        assert!(d1_start.lock_id.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let d1 = evaluate_reboot_for_heartbeat(&state, &mut w1, true, t0, 60)
             .await
             .unwrap();
@@ -683,5 +789,50 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("circuit breaker"));
+    }
+
+    #[tokio::test]
+    async fn resumes_orphaned_draining_lock_after_controller_restart() {
+        let (state, _ctrl) =
+            seeded_state("00:00-24:00", 1, HaMode::SingleNode).await;
+        let t0 = Utc::now();
+        let mut w1 = make_node(
+            &state,
+            "w1",
+            NodeRole::Worker,
+            Ipv4Addr::new(10, 90, 0, 2),
+            t0,
+        );
+        w1.reboot_required = true;
+        put_json(state.store(), &format!("/ucloud/nodes/{}", w1.node_id), &w1)
+            .await
+            .unwrap();
+
+        // Simulate a Draining lock left behind by a crashed controller 45s ago
+        // (no local background drain task is registered in active_drains).
+        let orphaned = RebootLockRecord {
+            lock_id: Uuid::now_v7().to_string(),
+            node_id: w1.node_id.clone(),
+            hostname: w1.hostname.clone(),
+            role: w1.role,
+            phase: RebootPhase::Draining,
+            pre_reboot_boot_id: w1.boot_id.clone(),
+            reason: "simulated crash".into(),
+            acquired_at: t0 - Duration::seconds(45),
+            reboot_issued_at: None,
+        };
+        put_json(state.store(), &lock_key(&w1.node_id), &orphaned)
+            .await
+            .unwrap();
+
+        let d1 = evaluate_reboot_for_heartbeat(&state, &mut w1, true, t0, 900)
+            .await
+            .unwrap();
+        assert!(!d1.lease_granted);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let d2 = evaluate_reboot_for_heartbeat(&state, &mut w1, true, t0, 900)
+            .await
+            .unwrap();
+        assert!(d2.lease_granted);
     }
 }

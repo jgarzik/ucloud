@@ -119,6 +119,8 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
             &bundle.manifest,
             bundle.node0_wg_ip,
             bundle.config.network.api_port,
+            &bundle.acme_eab_kid,
+            &bundle.acme_eab_hmac_key_b64url,
         ) {
             warn!(error = %err, "cert-manager deployment deferred");
         }
@@ -710,15 +712,19 @@ pub fn write_k3s_custom_cas(cas: &K3sCaBundle, org_chain: &str) -> Result<()> {
 }
 
 /// Deploys `cert-manager`, injects our Org Root CA into `cert-manager`'s
-/// trust store (`SSL_CERT_FILE`), and configures the `ucloud-ca` ClusterIssuer.
+/// trust store (`SSL_CERT_FILE`), creates the HA `Service/Endpoints`
+/// (`ucloud-ctl-acme`) and EAB secret strictly inside the `cert-manager`
+/// namespace, and configures the `ucloud-ca` ClusterIssuer.
 pub fn deploy_cert_manager_with_org_ca(
     manifest: &GlobalManifest,
     node0_wg_ip: Ipv4Addr,
     api_port: u16,
+    acme_eab_kid: &str,
+    acme_eab_hmac_key_b64url: &str,
 ) -> Result<()> {
     info!(
         version = CERT_MANAGER_VERSION,
-        "deploying cert-manager with Org Root CA trust"
+        "deploying cert-manager with Org Root CA trust and EAB ACME"
     );
     let manifest_url = format!(
         "https://github.com/cert-manager/cert-manager/releases/download/\
@@ -726,7 +732,88 @@ pub fn deploy_cert_manager_with_org_ca(
     );
     run_cmd("k3s", &["kubectl", "apply", "-f", &manifest_url])?;
     patch_cert_manager_org_ca(manifest)?;
-    apply_ucloud_cluster_issuer(node0_wg_ip, api_port)
+    apply_acme_ha_service(&[node0_wg_ip], api_port)?;
+    if !acme_eab_hmac_key_b64url.is_empty() {
+        apply_acme_eab_secret(acme_eab_hmac_key_b64url)?;
+    }
+    apply_ucloud_cluster_issuer(api_port, acme_eab_kid)
+}
+
+fn apply_acme_ha_service(
+    controller_ips: &[Ipv4Addr],
+    api_port: u16,
+) -> Result<()> {
+    let yaml = render_acme_service_yaml(controller_ips, api_port);
+    let path = Path::new("/etc/ucloud/cert-manager-acme-svc.yaml");
+    write_file_mode(path, &yaml, 0o644)?;
+    run_cmd(
+        "k3s",
+        &[
+            "kubectl",
+            "apply",
+            "-f",
+            "/etc/ucloud/cert-manager-acme-svc.yaml",
+        ],
+    )?;
+    Ok(())
+}
+
+fn apply_acme_eab_secret(hmac_key_b64url: &str) -> Result<()> {
+    let key_file = Path::new("/run/ucloud-acme-eab.key");
+    write_file_mode(key_file, hmac_key_b64url, 0o600)?;
+    let res = run_cmd(
+        "bash",
+        &[
+            "-euo",
+            "pipefail",
+            "-c",
+            "k3s kubectl -n cert-manager create secret generic ucloud-acme-eab \
+             --from-file=hmac-key=/run/ucloud-acme-eab.key \
+             --dry-run=client -o yaml | k3s kubectl apply -f -",
+        ],
+    );
+    let _ = std::fs::remove_file(key_file);
+    res?;
+    Ok(())
+}
+
+/// Renders the HA-backed Kubernetes `Service` + `Endpoints` pointing to all
+/// active Cluster 0 controllers over `wg0`.
+pub fn render_acme_service_yaml(
+    controller_ips: &[Ipv4Addr],
+    api_port: u16,
+) -> String {
+    use std::fmt::Write as _;
+    let mut addrs = String::new();
+    for ip in controller_ips {
+        let _ = writeln!(addrs, "      - ip: {ip}");
+    }
+    format!(
+        "apiVersion: v1\n\
+         kind: Service\n\
+         metadata:\n\
+         \x20 name: ucloud-ctl-acme\n\
+         \x20 namespace: cert-manager\n\
+         spec:\n\
+         \x20 ports:\n\
+         \x20   - name: https\n\
+         \x20     port: {api_port}\n\
+         \x20     targetPort: {api_port}\n\
+         \x20     protocol: TCP\n\
+         ---\n\
+         apiVersion: v1\n\
+         kind: Endpoints\n\
+         metadata:\n\
+         \x20 name: ucloud-ctl-acme\n\
+         \x20 namespace: cert-manager\n\
+         subsets:\n\
+         \x20 - addresses:\n\
+         {addrs}\
+         \x20   ports:\n\
+         \x20     - name: https\n\
+         \x20       port: {api_port}\n\
+         \x20       protocol: TCP\n"
+    )
 }
 
 fn patch_cert_manager_org_ca(manifest: &GlobalManifest) -> Result<()> {
@@ -815,35 +902,48 @@ fn patch_cert_manager_org_ca(manifest: &GlobalManifest) -> Result<()> {
 }
 
 pub fn render_ucloud_cluster_issuer_yaml(
-    node0_wg_ip: Ipv4Addr,
     api_port: u16,
+    acme_eab_kid: &str,
 ) -> String {
-    let acme_url = format!("https://{node0_wg_ip}:{api_port}/acme/directory");
+    let acme_url = format!(
+        "https://ucloud-ctl-acme.cert-manager.svc.cluster.local:{api_port}/acme/directory"
+    );
+    let eab_block = if acme_eab_kid.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "    externalAccountBinding:\n\
+             \x20     keyID: {acme_eab_kid}\n\
+             \x20     keySecretRef:\n\
+             \x20       name: ucloud-acme-eab\n\
+             \x20       key: hmac-key\n\
+             \x20     keyAlgorithm: HS256\n"
+        )
+    };
     format!(
-        concat!(
-            "apiVersion: cert-manager.io/v1\n",
-            "kind: ClusterIssuer\n",
-            "metadata:\n",
-            "  name: ucloud-ca\n",
-            "spec:\n",
-            "  acme:\n",
-            "    server: {acme_url}\n",
-            "    privateKeySecretRef:\n",
-            "      name: ucloud-acme-account-key\n",
-            "    solvers:\n",
-            "      - http01:\n",
-            "          ingress:\n",
-            "            ingressClassName: traefik\n",
-        ),
-        acme_url = acme_url,
+        "apiVersion: cert-manager.io/v1\n\
+         kind: ClusterIssuer\n\
+         metadata:\n\
+         \x20 name: ucloud-ca\n\
+         spec:\n\
+         \x20 acme:\n\
+         \x20   server: {acme_url}\n\
+         {eab_block}\
+         \x20   privateKeySecretRef:\n\
+         \x20     name: ucloud-acme-account-key\n\
+         \x20   solvers:\n\
+         \x20     - http01:\n\
+         \x20         ingress:\n\
+         \x20           ingressClassName: traefik\n"
     )
 }
 
 fn apply_ucloud_cluster_issuer(
-    node0_wg_ip: Ipv4Addr,
     api_port: u16,
+    acme_eab_kid: &str,
 ) -> Result<()> {
-    let issuer_yaml = render_ucloud_cluster_issuer_yaml(node0_wg_ip, api_port);
+    let issuer_yaml =
+        render_ucloud_cluster_issuer_yaml(api_port, acme_eab_kid);
     let issuer_path = Path::new("/etc/ucloud/cert-manager-issuer.yaml");
     write_file_mode(issuer_path, &issuer_yaml, 0o644)?;
 
@@ -945,15 +1045,23 @@ mod tests {
 
     #[test]
     fn renders_indented_cluster_issuer_yaml() {
-        let yaml = render_ucloud_cluster_issuer_yaml(
-            Ipv4Addr::new(10, 90, 0, 1),
-            8443,
-        );
+        let yaml = render_ucloud_cluster_issuer_yaml(8443, "ucloud-eab-test");
         assert!(yaml.contains("metadata:\n  name: ucloud-ca\n"));
         assert!(yaml.contains(
-            "spec:\n  acme:\n    server: https://10.90.0.1:8443/acme/directory\n"
+            "spec:\n  acme:\n    server: \
+             https://ucloud-ctl-acme.cert-manager.svc.cluster.local:8443/acme/directory\n"
         ));
+        assert!(yaml.contains("    externalAccountBinding:\n"));
+        assert!(yaml.contains("      keyID: ucloud-eab-test\n"));
         assert!(yaml.contains("            ingressClassName: traefik\n"));
+
+        let svc = render_acme_service_yaml(
+            &[Ipv4Addr::new(10, 90, 0, 1), Ipv4Addr::new(10, 90, 0, 2)],
+            8443,
+        );
+        assert!(svc.contains("name: ucloud-ctl-acme"));
+        assert!(svc.contains("      - ip: 10.90.0.1\n"));
+        assert!(svc.contains("      - ip: 10.90.0.2\n"));
     }
 
     #[test]

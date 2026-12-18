@@ -53,6 +53,10 @@ pub struct BootstrapBundle {
     #[serde(default)]
     pub k3s_agent_token: String,
     #[serde(default)]
+    pub acme_eab_kid: String,
+    #[serde(default)]
+    pub acme_eab_hmac_key_b64url: String,
+    #[serde(default)]
     #[zeroize(skip)]
     pub admin_principal_id: Option<PrincipalId>,
 }
@@ -190,6 +194,10 @@ pub struct ControllerApplyPayload {
     pub k3s_token: String,
     #[serde(default)]
     pub k3s_agent_token: String,
+    #[serde(default)]
+    pub acme_eab_kid: String,
+    #[serde(default)]
+    pub acme_eab_hmac_key_b64url: String,
     pub ha_join: Option<HaControllerJoinInfo>,
     /// Optional founding admin CSR generated locally on the admin's
     /// workstation during primary `node1` bootstrap; signed locally by
@@ -322,6 +330,7 @@ pub fn init_organization(
 
     let k3s_token_bytes: [u8; 32] = rand::rng().random();
     let k3s_agent_bytes: [u8; 32] = rand::rng().random();
+    let eab_key_bytes: [u8; 32] = rand::rng().random();
     let bootstrap_bundle = BootstrapBundle {
         version: 1,
         config: config.clone(),
@@ -340,6 +349,8 @@ pub fn init_organization(
         node0_cert: certs.node0,
         k3s_token: hex::encode(k3s_token_bytes),
         k3s_agent_token: hex::encode(k3s_agent_bytes),
+        acme_eab_kid: format!("ucloud-eab-{org_id}"),
+        acme_eab_hmac_key_b64url: URL_SAFE_NO_PAD.encode(eab_key_bytes),
         admin_principal_id: Some(admin_principal_id),
     };
 
@@ -363,6 +374,8 @@ fn issue_node0_certs(
     let mut ctl_dns = vec![
         format!("c0.{}", config.org_domain),
         format!("ctl.{}", config.org_domain),
+        "ucloud-ctl-acme.cert-manager.svc.cluster.local".to_string(),
+        "ucloud-ctl-acme.cert-manager.svc".to_string(),
         config.node0.hostname.clone(),
         "localhost".to_string(),
     ];

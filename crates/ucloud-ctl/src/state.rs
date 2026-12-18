@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::Utc;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,13 @@ pub struct AppState {
     inner: Arc<AppStateInner>,
 }
 
+/// ACME External Account Binding (RFC 8555) secret stored in `ucloud-etcd`.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct AcmeEabCredentials {
+    pub kid: String,
+    pub hmac_key_b64url: String,
+}
+
 struct AppStateInner {
     store: Arc<dyn StateStore>,
     identity_ca: CaMaterial,
@@ -56,6 +65,7 @@ struct AppStateInner {
     local_wg_ip: Ipv4Addr,
     kubeconfig: Option<PathBuf>,
     maintenance_guard: tokio::sync::Mutex<()>,
+    active_drains: tokio::sync::Mutex<HashSet<NodeId>>,
 }
 
 impl AppState {
@@ -94,6 +104,7 @@ impl AppState {
                 local_wg_ip: bundle.node0_wg_ip,
                 kubeconfig,
                 maintenance_guard: tokio::sync::Mutex::new(()),
+                active_drains: tokio::sync::Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -150,6 +161,7 @@ impl AppState {
                 local_wg_ip,
                 kubeconfig,
                 maintenance_guard: tokio::sync::Mutex::new(()),
+                active_drains: tokio::sync::Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -276,6 +288,10 @@ impl AppState {
 
     pub fn maintenance_guard(&self) -> &tokio::sync::Mutex<()> {
         &self.inner.maintenance_guard
+    }
+
+    pub fn active_drains(&self) -> &tokio::sync::Mutex<HashSet<NodeId>> {
+        &self.inner.active_drains
     }
 
     pub async fn current_manifest(&self) -> Result<GlobalManifest, CtlError> {
@@ -570,6 +586,27 @@ async fn seed_initial_store(
         bundle.k3s_agent_token.clone()
     };
     put_json(store, "/ucloud/k3s_agent_token", &agent_tok).await?;
+
+    let eab_kid = if bundle.acme_eab_kid.is_empty() {
+        format!("ucloud-eab-{}", bundle.manifest.authoritative.org_id)
+    } else {
+        bundle.acme_eab_kid.clone()
+    };
+    let eab_key = if bundle.acme_eab_hmac_key_b64url.is_empty() {
+        let raw: [u8; 32] = rand::rng().random();
+        URL_SAFE_NO_PAD.encode(raw)
+    } else {
+        bundle.acme_eab_hmac_key_b64url.clone()
+    };
+    put_json(
+        store,
+        "/ucloud/acme/eab",
+        &AcmeEabCredentials {
+            kid: eab_kid,
+            hmac_key_b64url: eab_key,
+        },
+    )
+    .await?;
 
     let admin_pid = bundle.admin_principal_id.clone().unwrap_or_default();
     let admin = PrincipalRecord {
