@@ -338,6 +338,19 @@ pub fn verify_cert_signed_by(
     Ok(())
 }
 
+/// Extracts the normalized SPKI PEM from an X.509 certificate PEM.
+pub fn cert_spki_pem(cert_pem: &str) -> Result<String, PkiError> {
+    use der::EncodePem;
+
+    let der = pem_to_der(cert_pem)?;
+    let cert = DerCertificate::from_der(&der)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    cert.tbs_certificate()
+        .subject_public_key_info()
+        .to_pem(LineEnding::LF)
+        .map_err(|e| PkiError::Key(e.to_string()))
+}
+
 /// Parses an X.509 certificate PEM and extracts Ulti-cloud identity fields.
 pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
     let der = pem_to_der(cert_pem)?;

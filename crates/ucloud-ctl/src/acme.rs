@@ -1,15 +1,20 @@
-use axum::extract::{Path, State};
+use std::net::IpAddr;
+
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ucloud_api::AcmeDirectory;
+use ucloud_core::IssuedCertRecord;
 use ucloud_pki::{sign_infra_csr, InfraCertRequest};
 use uuid::Uuid;
 
+use crate::server::PeerSocketAddr;
 use crate::state::AppState;
 use crate::store::{get_json, put_json};
 use crate::CtlError;
@@ -22,33 +27,103 @@ struct AcmeOrder {
     cert_chain_pem: Option<String>,
 }
 
+/// Enforces that ACME endpoints are reachable only from cluster-internal
+/// addresses (loopback, WireGuard overlay, or pod CIDR) — never the public
+/// or external LAN interface.
+fn ensure_internal_acme_peer(
+    state: &AppState,
+    peer: &PeerSocketAddr,
+) -> Result<(), CtlError> {
+    let ip = peer.0.ip();
+    if is_internal_cluster_ip(state, ip) {
+        return Ok(());
+    }
+    Err(CtlError::Forbidden(format!(
+        "ACME endpoint is restricted to internal cluster networks (got {ip})"
+    )))
+}
+
+pub fn is_internal_cluster_ip(state: &AppState, ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    if let IpAddr::V4(v4) = ip {
+        let net = &state.config().network;
+        return net.wireguard_cidr.contains(&v4) || net.pod_cidr.contains(&v4);
+    }
+    false
+}
+
+/// Validates an ACME DNS identifier: must reside under `.<org_domain>` or
+/// `.svc.cluster.local`, must not contain wildcards, and must never claim
+/// reserved Cluster 0 control-plane or node hostnames.
+pub fn validate_acme_dns_name(
+    dns: &str,
+    org_domain: &str,
+) -> Result<(), CtlError> {
+    let lower = dns.to_ascii_lowercase();
+    if lower.contains('*') || lower.is_empty() {
+        return Err(CtlError::Forbidden(format!(
+            "wildcard or empty ACME domain `{dns}` is forbidden"
+        )));
+    }
+    let org_suffix = format!(".{org_domain}");
+    let allowed =
+        lower.ends_with(&org_suffix) || lower.ends_with(".svc.cluster.local");
+    if !allowed {
+        return Err(CtlError::Forbidden(format!(
+            "ACME domain `{dns}` outside `.{org_domain}`"
+        )));
+    }
+    let reserved_exact = [
+        format!("c0.{org_domain}"),
+        format!("ctl.{org_domain}"),
+        format!("etcd.{org_domain}"),
+    ];
+    let nodes_suffix = format!(".nodes.{org_domain}");
+    if reserved_exact.contains(&lower) || lower.ends_with(&nodes_suffix) {
+        return Err(CtlError::Forbidden(format!(
+            "ACME domain `{dns}` is reserved for cluster infrastructure"
+        )));
+    }
+    Ok(())
+}
+
 /// RFC 8555 ACME directory consumed by `cert-manager` on k3s.
 pub async fn directory(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
-) -> Json<AcmeDirectory> {
+) -> Result<Json<AcmeDirectory>, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let base = external_base_url(&state, &headers);
-    Json(AcmeDirectory {
+    Ok(Json(AcmeDirectory {
         new_nonce: format!("{base}/acme/new-nonce"),
         new_account: format!("{base}/acme/new-account"),
         new_order: format!("{base}/acme/new-order"),
-    })
+    }))
 }
 
-pub async fn new_nonce() -> impl IntoResponse {
+pub async fn new_nonce(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
+) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let nonce = fresh_nonce();
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&nonce) {
         headers.insert("Replay-Nonce", val);
     }
     headers.insert("Cache-Control", HeaderValue::from_static("no-store"));
-    (StatusCode::NO_CONTENT, headers)
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn new_account(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let base = external_base_url(&state, &headers);
     let acct_id = Uuid::now_v7().to_string();
     let mut resp_headers = nonce_headers();
@@ -57,21 +132,23 @@ pub async fn new_account(
     {
         resp_headers.insert("Location", loc);
     }
-    (
+    Ok((
         StatusCode::CREATED,
         resp_headers,
         Json(json!({
             "status": "valid",
             "orders": format!("{base}/acme/acct/{acct_id}/orders"),
         })),
-    )
+    ))
 }
 
 pub async fn new_order(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
     body: String,
 ) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let payload = decode_jws_payload(&body)?;
     let org_domain = &state.config().org_domain;
 
@@ -80,15 +157,7 @@ pub async fn new_order(
     {
         for ident in idents {
             if let Some(val) = ident.get("value").and_then(Value::as_str) {
-                // Only issue ACME certs inside the organization's private
-                // domain or cluster-local DNS suffix.
-                let allowed = val.ends_with(&format!(".{org_domain}"))
-                    || val.ends_with(".svc.cluster.local");
-                if !allowed {
-                    return Err(CtlError::Forbidden(format!(
-                        "ACME domain `{val}` outside `.{org_domain}`"
-                    )));
-                }
+                validate_acme_dns_name(val, org_domain)?;
                 dns_names.push(val.to_string());
             }
         }
@@ -138,9 +207,11 @@ pub async fn new_order(
 
 pub async fn get_order(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
     Path(order_id): Path<String>,
 ) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let order: AcmeOrder =
         get_json(state.store(), &format!("/ucloud/acme/orders/{order_id}"))
             .await?
@@ -167,10 +238,12 @@ pub async fn get_order(
 
 pub async fn finalize_order(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
     Path(order_id): Path<String>,
     body: String,
 ) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let key = format!("/ucloud/acme/orders/{order_id}");
     let mut order: AcmeOrder =
         get_json(state.store(), &key).await?.ok_or_else(|| {
@@ -210,6 +283,22 @@ pub async fn finalize_order(
     order.cert_chain_pem = Some(issued.chain_pem.clone());
     put_json(state.store(), &key, &order).await?;
 
+    let cert_rec = IssuedCertRecord {
+        serial_hex: issued.serial_hex.clone(),
+        subject_cn: cn,
+        owner_username: "system:acme".to_string(),
+        dns_names: order.dns_names.clone(),
+        issued_at: Utc::now(),
+        expires_at: issued.expires_at,
+        revoked_at: None,
+    };
+    put_json(
+        state.store(),
+        &format!("/ucloud/certs/{}", cert_rec.serial_hex),
+        &cert_rec,
+    )
+    .await?;
+
     let base = external_base_url(&state, &headers);
     let identifiers: Vec<Value> = order
         .dns_names
@@ -231,8 +320,10 @@ pub async fn finalize_order(
 
 pub async fn get_cert(
     State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
     Path(order_id): Path<String>,
 ) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
     let order: AcmeOrder =
         get_json(state.store(), &format!("/ucloud/acme/orders/{order_id}"))
             .await?

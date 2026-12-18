@@ -153,6 +153,15 @@ can never confer authority.
   offline `RecoveryKit` and is never embedded in any bootstrap or join bundle.
 - `clu` and `clud` TLS clients pin exclusively to the organization's
   `GlobalManifest` CA bundle; system WebPKI roots are never trusted.
+- `ucloud-ctl` enforces strict CA branch isolation on mTLS authentication:
+  user/agent certs must chain to `User/Identity CA` with a matching SPIFFE
+  principal URI, node certs must chain to `Infrastructure CA` with a node
+  SPIFFE URI, and service certs cannot authenticate as API principals.
+- `/acme/*` endpoints accept requests only from cluster-internal addresses
+  (loopback, `wg0`, `pod_cidr`) and reject wildcards and reserved
+  control-plane/node hostnames.
+- Global Manifest Bootstrap Cache signatures must chain to `Infrastructure CA`
+  and carry `spiffe://<org_id>/controller/cluster-0`.
 - `k3s` (`6443`), `ucloud-etcd` (`2399`/`2400`), k3s embedded `etcd`
   (`2379`/`2380`), `kubelet` (`10250`), and Flannel (`8472/udp`) are
   restricted to `wg0` by deny-by-default `nftables`.

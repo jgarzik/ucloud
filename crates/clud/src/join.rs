@@ -42,7 +42,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
 
     driver.configure_wireguard(
         bundle.assigned_wg_ip,
-        16,
+        bundle.wireguard_prefix_len,
         bundle.wireguard_port,
         &wg_kp.private_key_b64,
         &bundle.manifest.bootstrap_cache.wireguard_peers,
@@ -74,7 +74,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
 
     driver.configure_wireguard(
         bundle.assigned_wg_ip,
-        16,
+        bundle.wireguard_prefix_len,
         bundle.wireguard_port,
         &wg_kp.private_key_b64,
         &joined.wireguard_peers,
@@ -99,7 +99,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         hostname: bundle.hostname.clone(),
         role: bundle.role,
         wireguard_ip: bundle.assigned_wg_ip,
-        wireguard_prefix_len: 16,
+        wireguard_prefix_len: bundle.wireguard_prefix_len,
         wireguard_port: bundle.wireguard_port,
         wireguard_private_key: wg_kp.private_key_b64.clone(),
     };

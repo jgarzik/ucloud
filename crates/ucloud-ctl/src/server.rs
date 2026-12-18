@@ -30,7 +30,8 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
     encapsulate_wg_psk, parse_cert_info, sign_infra_csr, sign_user_csr,
-    InfraCertRequest, IssuedCertBundle, UserCertRequest,
+    verify_cert_signed_by, InfraCertRequest, IssuedCertBundle,
+    UserCertRequest,
 };
 use uuid::Uuid;
 
@@ -43,6 +44,10 @@ use crate::CtlError;
 /// Verified X.509 client certificate PEM extracted from the TLS session.
 #[derive(Clone, Default)]
 pub struct PeerClientCert(pub Option<String>);
+
+/// Remote peer socket address injected per TLS connection.
+#[derive(Clone, Copy)]
+pub struct PeerSocketAddr(pub SocketAddr);
 
 /// Builds the full `ucloud-ctl` Axum router (API + ACME v2 issuer).
 pub fn build_router(state: AppState) -> Router {
@@ -104,7 +109,7 @@ pub async fn serve_tls(
     info!(listen = %addr, "ucloud-ctl mTLS API listening");
 
     loop {
-        let (tcp, _peer_addr) = listener
+        let (tcp, peer_addr) = listener
             .accept()
             .await
             .map_err(|e| CtlError::Internal(e.to_string()))?;
@@ -129,6 +134,7 @@ pub async fn serve_tls(
                 });
 
             let peer_ext = PeerClientCert(peer_pem);
+            let addr_ext = PeerSocketAddr(peer_addr);
             let io = TokioIo::new(tls_stream);
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<Incoming>| {
@@ -136,6 +142,7 @@ pub async fn serve_tls(
                     let ext = peer_ext.clone();
                     async move {
                         req.extensions_mut().insert(ext);
+                        req.extensions_mut().insert(addr_ext);
                         svc.call(req).await
                     }
                 },
@@ -173,11 +180,19 @@ async fn authenticate_caller(
         }
     }
 
-    // Node daemon certificates authenticate with SPIFFE `.../node/<node_id>`.
+    // Node daemon certificates MUST chain to Infrastructure CA and carry
+    // `spiffe://<org_id>/node/<node_id>`.
     if let Some(spiffe) = &info.spiffe_uri {
         if let Some(node_id) =
             spiffe.strip_prefix(&format!("spiffe://{}/node/", state.org_id()))
         {
+            verify_cert_signed_by(cert_pem, &state.infra_ca().cert_pem)
+                .map_err(|_| {
+                    CtlError::Unauthenticated(
+                        "node certificate must be issued by Infrastructure CA"
+                            .into(),
+                    )
+                })?;
             let node: NodeRecord =
                 get_json(state.store(), &format!("/ucloud/nodes/{node_id}"))
                     .await?
@@ -201,6 +216,17 @@ async fn authenticate_caller(
         }
     }
 
+    // Human and AI agent principals MUST chain strictly to User/Identity CA
+    // (never Infrastructure CA / service certs) and carry a matching SPIFFE
+    // principal URI.
+    verify_cert_signed_by(cert_pem, &state.identity_ca().cert_pem).map_err(
+        |_| {
+            CtlError::Unauthenticated(
+                "client certificate must be issued by User/Identity CA".into(),
+            )
+        },
+    )?;
+
     let principal: PrincipalRecord = get_json(
         state.store(),
         &format!("/ucloud/principals/{}", info.common_name),
@@ -212,6 +238,18 @@ async fn authenticate_caller(
             info.common_name
         ))
     })?;
+
+    let expected_spiffe = format!(
+        "spiffe://{}/principal/{}/{}",
+        state.org_id(),
+        principal.kind,
+        principal.username
+    );
+    if info.spiffe_uri.as_deref() != Some(expected_spiffe.as_str()) {
+        return Err(CtlError::Unauthenticated(
+            "principal certificate SPIFFE URI mismatch".into(),
+        ));
+    }
 
     if principal.revoked {
         return Err(CtlError::Unauthenticated(format!(
@@ -439,6 +477,12 @@ async fn renew_self_cert(
 ) -> Result<Json<IssuedCertBundle>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::RenewSelfCert)?;
+    if caller.kind == PrincipalKind::Service {
+        return Err(CtlError::Forbidden(
+            "service and node certificates cannot renew via user identity CA"
+                .into(),
+        ));
+    }
 
     let cert = sign_user_csr(
         state.identity_ca(),
@@ -505,6 +549,18 @@ async fn create_node(
     authorize(&caller, &Action::ManageNodes)?;
     validate_dns_label(&req.hostname, "hostname")?;
 
+    let existing_nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    if existing_nodes
+        .iter()
+        .any(|n| n.hostname == req.hostname && n.state != NodeState::Revoked)
+    {
+        return Err(CtlError::Conflict(format!(
+            "active node with hostname `{}` already exists",
+            req.hostname
+        )));
+    }
+
     let node_id = NodeId::new();
     let wg_ip = state.allocate_wireguard_ip().await?;
     let node = NodeRecord {
@@ -549,6 +605,11 @@ async fn create_node(
         hostname: req.hostname,
         role: req.role,
         assigned_wg_ip: wg_ip,
+        wireguard_prefix_len: state
+            .config()
+            .network
+            .wireguard_cidr
+            .prefix_len(),
         wireguard_port: state.config().network.wireguard_port,
         keep_breakglass_ssh: req.keep_breakglass_ssh,
         join_token: token,
@@ -1108,5 +1169,149 @@ mod tests {
             .await
             .unwrap();
         assert!(cert_chain.contains("BEGIN CERTIFICATE"));
+
+        // Reserved control-plane and wildcard ACME domains must be rejected.
+        for forbidden_dns in
+            ["c0.acme.ucloud", "*.acme.ucloud", "x.nodes.acme.ucloud"]
+        {
+            let rej = srv
+                .pinned
+                .post(&dir.new_order)
+                .json(&serde_json::json!({
+                    "identifiers": [{"type": "dns", "value": forbidden_dns}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rej.status(), reqwest::StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn service_cert_with_admin_cn_cannot_impersonate_org_admin() {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+
+        // Create developer `bob` and enroll him.
+        let created: CreateUserResponse = srv
+            .admin
+            .post(format!("{}/v1/users", srv.base))
+            .json(&CreateUserRequest {
+                username: "bob".to_string(),
+                email: None,
+                kind: PrincipalKind::Human,
+                role: Role::Developer,
+                constraints: PolicyConstraints::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (bob_csr, bob_key) = generate_p384_csr("bob", &[], &[]).unwrap();
+        let enrolled: UserEnrollResponse = srv
+            .pinned
+            .post(format!("{}/v1/enroll/user", srv.base))
+            .json(&UserEnrollRequest {
+                enroll_token: created.invite.enroll_token.clone(),
+                csr_pem: bob_csr,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bob = build_mtls_client(&ca, &enrolled.cert.chain_pem, &bob_key)
+            .unwrap();
+
+        // Attack: `bob` requests a service cert with CN="alice" in his own
+        // DNS namespace, then attempts to authenticate to ucloud-ctl as alice.
+        let (spoof_csr, spoof_key) = generate_p384_csr(
+            "alice",
+            &["web.bob.svc.acme.ucloud".to_string()],
+            &[],
+        )
+        .unwrap();
+        let spoof_cert: IssuedCertBundle = bob
+            .post(format!("{}/v1/certs/service", srv.base))
+            .json(&IssueServiceCertRequest {
+                common_name: "alice".to_string(),
+                dns_names: vec!["web.bob.svc.acme.ucloud".to_string()],
+                ip_addrs: vec![],
+                csr_pem: spoof_csr,
+                ttl_days: Some(7),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let attacker =
+            build_mtls_client(&ca, &spoof_cert.chain_pem, &spoof_key).unwrap();
+        let resp = attacker
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn node_cert_cannot_renew_as_user_identity_cert() {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+
+        let node_created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-1".to_string(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let wg = WireGuardKeypair::generate();
+        let (node_csr, node_key) =
+            generate_p384_csr("worker-1", &[], &[]).unwrap();
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: node_created.join_bundle.join_token.clone(),
+                csr_pem: node_csr,
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                endpoint: None,
+                pq_encapsulation_key_b64: None,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let node_client =
+            build_mtls_client(&ca, &joined.node_cert.chain_pem, &node_key)
+                .unwrap();
+        let (fake_csr, _) = generate_p384_csr("worker-1", &[], &[]).unwrap();
+        let resp = node_client
+            .post(format!("{}/v1/certs/renew", srv.base))
+            .json(&CertRenewRequest { csr_pem: fake_csr })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     }
 }

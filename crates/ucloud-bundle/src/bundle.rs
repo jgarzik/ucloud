@@ -73,6 +73,7 @@ pub struct NodeJoinBundle {
     pub role: NodeRole,
     #[zeroize(skip)]
     pub assigned_wg_ip: Ipv4Addr,
+    pub wireguard_prefix_len: u8,
     pub wireguard_port: u16,
     pub keep_breakglass_ssh: bool,
     pub join_token: String,

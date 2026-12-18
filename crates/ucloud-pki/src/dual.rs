@@ -183,6 +183,11 @@ pub fn verify_dual_cms(
     trusted_signers: &[DualRootPublicKey],
     threshold: usize,
 ) -> Result<usize, PkiError> {
+    if threshold == 0 {
+        return Err(PkiError::Verification(
+            "signature threshold must be >= 1".into(),
+        ));
+    }
     let signed_data = parse_cms_signed_data(&sig.cms_signed_data_pem)?;
     let p384_verified = verify_cms_p384_signers(
         payload,
@@ -205,12 +210,11 @@ pub fn verify_dual_cms(
             .iter()
             .find(|e| e.signer_fingerprint == *fp)
         else {
-            return Err(PkiError::Verification(format!(
-                "missing ML-DSA-87 signature for signer {fp}"
-            )));
+            continue;
         };
-        verify_mldsa87_entry(payload, trusted, pq_entry)?;
-        valid_both += 1;
+        if verify_mldsa87_entry(payload, trusted, pq_entry).is_ok() {
+            valid_both += 1;
+        }
     }
 
     if valid_both < threshold {
@@ -362,8 +366,10 @@ fn verify_cms_p384_signers(
 ) -> Result<Vec<String>, PkiError> {
     let mut matched = Vec::new();
     for info in signed_data.signer_infos.0.iter() {
-        let sig = DerSignature::from_bytes(info.signature.as_bytes())
-            .map_err(|e| PkiError::Verification(e.to_string()))?;
+        let Ok(sig) = DerSignature::from_bytes(info.signature.as_bytes())
+        else {
+            continue;
+        };
         for (id, spki_pem) in trusted {
             if matched.iter().any(|m| m == id) {
                 continue;
@@ -385,6 +391,12 @@ fn verify_mldsa87_entry(
     trusted: &DualRootPublicKey,
     entry: &PqSignatureEntry,
 ) -> Result<(), PkiError> {
+    if entry.algorithm != "ml-dsa-87" {
+        return Err(PkiError::Verification(format!(
+            "unsupported PQ signature algorithm `{}`",
+            entry.algorithm
+        )));
+    }
     let vk_bytes = B64
         .decode(&trusted.mldsa87_vk_b64)
         .map_err(|e| PkiError::Encoding(e.to_string()))?;
@@ -420,6 +432,23 @@ fn frame_mldsa_payload(payload: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Verifies that a `DualRootPublicKey`'s SHA-384 fingerprint matches its
+/// P-384 SPKI and ML-DSA-87 verifying key.
+pub fn verify_dual_public_key_fingerprint(
+    pk: &DualRootPublicKey,
+) -> Result<(), PkiError> {
+    let vk_bytes = B64
+        .decode(&pk.mldsa87_vk_b64)
+        .map_err(|e| PkiError::Encoding(e.to_string()))?;
+    let expected = compute_dual_fingerprint(&pk.p384_spki_pem, &vk_bytes);
+    if expected != pk.fingerprint_sha384 {
+        return Err(PkiError::Verification(
+            "dual root public key fingerprint mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn compute_dual_fingerprint(p384_spki_pem: &str, mldsa_vk: &[u8]) -> String {
     let mut hasher = Sha384::new();
     hasher.update(b"ucloud-dual-root-v1:");
@@ -427,4 +456,55 @@ fn compute_dual_fingerprint(p384_spki_pem: &str, mldsa_vk: &[u8]) -> String {
     hasher.update(b":");
     hasher.update(mldsa_vk);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{CertificateParams, KeyPair};
+
+    use super::*;
+
+    fn self_signed_cert_for(kp: &DualRootKeypair) -> String {
+        let rc_kp = KeyPair::from_pem(kp.p384_private_key_pem()).unwrap();
+        let params =
+            CertificateParams::new(vec!["signer".to_string()]).unwrap();
+        params.self_signed(&rc_kp).unwrap().pem()
+    }
+
+    #[test]
+    fn dual_cms_supports_two_of_three_multisig_quorum() {
+        let k1 = DualRootKeypair::generate().unwrap();
+        let k2 = DualRootKeypair::generate().unwrap();
+        let k3 = DualRootKeypair::generate().unwrap();
+        let c1 = self_signed_cert_for(&k1);
+        let c2 = self_signed_cert_for(&k2);
+        let c3 = self_signed_cert_for(&k3);
+
+        let trusted = vec![
+            k1.public_key().unwrap(),
+            k2.public_key().unwrap(),
+            k3.public_key().unwrap(),
+        ];
+        let payload = b"governance-update-v2";
+
+        // 2-of-3 quorum succeeds.
+        let sig = sign_dual_cms(payload, &[(&k1, &c1), (&k3, &c3)]).unwrap();
+        assert_eq!(verify_dual_cms(payload, &sig, &trusted, 2).unwrap(), 2);
+
+        // Corrupting signer 1's PQ signature drops quorum to 1/2 -> fails.
+        let mut degraded = sig.clone();
+        degraded.mldsa87_signatures[0].signature_b64 = "AAAA".to_string();
+        assert!(verify_dual_cms(payload, &degraded, &trusted, 2).is_err());
+        // Still satisfies 1-of-3 because signer 3 has both valid P-384 + PQ.
+        assert_eq!(
+            verify_dual_cms(payload, &degraded, &trusted, 1).unwrap(),
+            1
+        );
+
+        // 3-of-3 succeeds when all sign.
+        let sig3 =
+            sign_dual_cms(payload, &[(&k1, &c1), (&k2, &c2), (&k3, &c3)])
+                .unwrap();
+        assert_eq!(verify_dual_cms(payload, &sig3, &trusted, 3).unwrap(), 3);
+    }
 }

@@ -113,20 +113,66 @@ async fn run_serve(
     };
 
     let kc = Some(kubeconfig.to_path_buf());
-    let state = if seed_path.exists() {
-        let seed_raw = std::fs::read_to_string(&seed_path)?;
-        let bundle: BootstrapBundle = serde_json::from_str(&seed_raw)?;
-        let state = AppState::seed_from_bundle(store, &bundle, kc).await?;
-        let _ = std::fs::remove_file(&seed_path);
-        info!("seeded Cluster 0 state into datastore and removed seed file");
-        state
-    } else {
-        AppState::load_existing(store, keys, kc).await?
-    };
+    let state = init_state_with_retry(store, keys, &seed_path, kc).await?;
 
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
     serve_tls(listener, state).await?;
     Ok(())
+}
+
+async fn init_state_with_retry(
+    store: Arc<dyn ucloud_ctl::StateStore>,
+    keys: ControllerKeys,
+    seed_path: &Path,
+    kc: Option<PathBuf>,
+) -> Result<AppState> {
+    let mut last_err = None;
+    for attempt in 1..=10 {
+        let res = if seed_path.exists() {
+            let seed_raw = std::fs::read_to_string(seed_path)?;
+            let bundle: BootstrapBundle = serde_json::from_str(&seed_raw)?;
+            match AppState::seed_from_bundle(
+                Arc::clone(&store),
+                &bundle,
+                kc.clone(),
+            )
+            .await
+            {
+                Ok(state) => {
+                    let _ = std::fs::remove_file(seed_path);
+                    info!(
+                        "seeded Cluster 0 state into datastore and removed seed"
+                    );
+                    Ok(state)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            AppState::load_existing(
+                Arc::clone(&store),
+                keys.clone(),
+                kc.clone(),
+            )
+            .await
+        };
+
+        match res {
+            Ok(state) => return Ok(state),
+            Err(err) => {
+                tracing::warn!(
+                    attempt,
+                    error = %err,
+                    "datastore not yet ready; retrying"
+                );
+                last_err = Some(err);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "failed to initialize ucloud-ctl state: {}",
+        last_err.map_or_else(|| "unknown".into(), |e| e.to_string())
+    ))
 }

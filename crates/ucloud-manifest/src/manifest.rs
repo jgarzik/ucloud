@@ -2,9 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ucloud_core::{ClusterId, NetworkId, OrgId, WireGuardPeer};
 use ucloud_pki::{
-    sign_dual_cms, sign_p384_cms, verify_cert_signed_by, verify_dual_cms,
-    verify_p384_cms, CmsP384Signature, DualCmsSignature, DualRootKeypair,
-    DualRootPublicKey,
+    cert_spki_pem, parse_cert_info, sign_dual_cms, sign_p384_cms,
+    verify_cert_signed_by, verify_dual_cms,
+    verify_dual_public_key_fingerprint, verify_p384_cms, CmsP384Signature,
+    DualCmsSignature, DualRootKeypair, DualRootPublicKey,
 };
 
 use crate::canonical::to_canonical_json;
@@ -165,10 +166,26 @@ impl GlobalManifest {
             ));
         }
 
-        // 1. Verify dual-algorithm (P-384 CMS + ML-DSA-87) Authoritative sig.
+        // 1. Verify dual root key fingerprint, SPKI binding to Root CA cert,
+        //    and dual-algorithm (P-384 CMS + ML-DSA-87) Authoritative sig.
+        verify_dual_public_key_fingerprint(
+            &self.authoritative.root_public_key,
+        )?;
+        let root_cert_spki =
+            cert_spki_pem(&self.authoritative.root_ca_cert_pem)?;
+        if root_cert_spki.trim()
+            != self.authoritative.root_public_key.p384_spki_pem.trim()
+        {
+            return Err(ManifestError::Verification(
+                "root_ca_cert_pem public key does not match root_public_key"
+                    .into(),
+            ));
+        }
+
         let mut trusted_roots =
             vec![self.authoritative.root_public_key.clone()];
         for signer in &self.authoritative.governance_signers {
+            verify_dual_public_key_fingerprint(signer)?;
             if !trusted_roots.contains(signer) {
                 trusted_roots.push(signer.clone());
             }
@@ -194,11 +211,24 @@ impl GlobalManifest {
             &self.authoritative.root_ca_cert_pem,
         )?;
 
-        // 3. Verify Bootstrap Cache signer cert chains to Infrastructure CA.
+        // 3. Verify Bootstrap Cache signer cert chains to Infrastructure CA
+        //    AND specifically identifies Cluster 0's controller.
         verify_cert_signed_by(
             &self.bootstrap_cache_signature.signer_cert_pem,
             &self.authoritative.infra_ca_cert_pem,
         )?;
+        let signer_info =
+            parse_cert_info(&self.bootstrap_cache_signature.signer_cert_pem)?;
+        let expected_spiffe = format!(
+            "spiffe://{}/controller/cluster-0",
+            self.authoritative.org_id
+        );
+        if signer_info.spiffe_uri.as_deref() != Some(expected_spiffe.as_str())
+        {
+            return Err(ManifestError::Verification(format!(
+                "bootstrap cache must be signed by `{expected_spiffe}`"
+            )));
+        }
         let cache_bytes = to_canonical_json(&self.bootstrap_cache)?;
         verify_p384_cms(
             cache_bytes.as_bytes(),
@@ -382,5 +412,64 @@ mod tests {
         reloaded.verify_update(&refreshed).unwrap();
         // Downgrade from rev 2 back to rev 1 must be rejected.
         assert!(refreshed.verify_update(&reloaded).is_err());
+    }
+
+    #[test]
+    fn rejects_bootstrap_cache_signed_by_worker_or_service_cert() {
+        let org_id = OrgId::new();
+        let net_id = NetworkId::new();
+        let clu0_id = ClusterId::new();
+        let pki =
+            generate_org_pki(&org_id, "acme", &PkiPolicy::default()).unwrap();
+
+        let worker_cert = issue_infra_cert(
+            &pki.infra_ca,
+            &pki.root_ca_cert_pem,
+            &InfraCertRequest {
+                org_id: &org_id,
+                common_name: "worker-1",
+                spiffe_path: "node/node_1",
+                dns_names: &[],
+                ip_addrs: &[],
+                ttl_days: 30,
+            },
+        )
+        .unwrap();
+
+        let auth = AuthoritativeSection {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            revision: 1,
+            org_id: org_id.clone(),
+            org_name: "acme".to_string(),
+            org_domain: "acme.ucloud".to_string(),
+            network_id: net_id,
+            cluster0_id: clu0_id,
+            root_public_key: pki.root_keypair.public_key().unwrap(),
+            governance_signers: vec![],
+            root_ca_cert_pem: pki.root_ca_cert_pem.clone(),
+            identity_ca_cert_pem: pki.identity_ca.cert_pem.clone(),
+            infra_ca_cert_pem: pki.infra_ca.cert_pem.clone(),
+            founding_admins: vec!["alice".to_string()],
+            governance: GovernancePolicy::default(),
+            issued_at: Utc::now(),
+        };
+        let cache = BootstrapCacheSection {
+            revision: 1,
+            org_id,
+            updated_at: Utc::now(),
+            cluster0_endpoints: vec!["https://evil:8443".to_string()],
+            wireguard_peers: vec![],
+            clusters: vec![],
+            recovery_snapshot_refs: vec![],
+        };
+
+        let res = GlobalManifest::build_and_sign(
+            auth,
+            &[(&pki.root_keypair, &pki.root_ca_cert_pem)],
+            cache,
+            worker_cert.key_pem.as_deref().unwrap(),
+            &worker_cert.cert_pem,
+        );
+        assert!(res.is_err());
     }
 }
