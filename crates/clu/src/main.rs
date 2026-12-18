@@ -1,15 +1,20 @@
+mod ansible;
+mod ceremony;
 mod client;
 mod commands;
 mod context;
 mod interview;
+mod vault;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use ucloud_core::{NodeRole, PrincipalKind, Role};
+use ucloud_core::{NodeRole, OrgId, PrincipalKind, Role};
 
+use crate::ansible::SshTarget;
+use crate::ceremony::BootstrapCeremonyOpts;
 use crate::commands::{InitOpts, NodeAddOpts, SshPushOpts};
 
 #[derive(Parser)]
@@ -33,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize a new organization, dual-algo PKI, Global Manifest, and Node 0 bundle.
+    /// Initialize a new organization Org Root and secret-free Stage 1 cloud-init.
     Init {
         /// Preseed TOML configuration file (skips interactive interview).
         #[arg(long)]
@@ -43,7 +48,7 @@ enum Command {
         #[arg(long)]
         advanced: bool,
 
-        /// Output directory for generated manifest, recovery kit, and bundles.
+        /// Output directory for generated recovery kit and Stage 1 cloud-init.
         #[arg(long, short)]
         output_dir: Option<PathBuf>,
 
@@ -54,12 +59,30 @@ enum Command {
         /// Recovery kit passphrase (or set UCLOUD_RECOVERY_PASSPHRASE).
         #[arg(long)]
         passphrase: Option<String>,
+
+        /// Optional SSH public key or path to embed in Stage 1 cloud-init.
+        #[arg(long)]
+        ssh_pubkey: Option<String>,
+
+        /// Skip interactive 2-word recovery phrase confirmation quiz.
+        #[arg(long)]
+        yes: bool,
+
+        /// Do not write paper-backup.txt to disk (still prints to stdout).
+        #[arg(long)]
+        no_paper_file: bool,
+
+        /// Emit legacy one-shot BootstrapBundle + bootstrap.sh instead of
+        /// two-stage secret-free Stage 1 cloud-init.
+        #[arg(long)]
+        one_shot: bool,
     },
 
-    /// Push a Node 0 bootstrap bundle to an Ubuntu LTS host over SSH.
+    /// Bootstrap Cluster 0 Node 0 over SSH via local Ansible CSR ceremony.
     Bootstrap {
+        /// Optional legacy one-shot BootstrapBundle file (skips CSR ceremony).
         #[arg(long)]
-        bundle: PathBuf,
+        bundle: Option<PathBuf>,
 
         /// SSH target (e.g. ubuntu@192.168.77.10).
         #[arg(long)]
@@ -71,12 +94,34 @@ enum Command {
         #[arg(long)]
         ssh_key: Option<PathBuf>,
 
+        /// Override controller hostname during Stage 2 CSR ceremony.
+        #[arg(long)]
+        hostname: Option<String>,
+
+        /// Override external IP/hostname advertised in manifest and TLS SANs.
+        #[arg(long)]
+        node_endpoint: Option<String>,
+
         /// Local directory containing prebuilt `clud` and `ucloud-ctl` binaries.
         #[arg(long)]
         stage_bins: Option<PathBuf>,
 
         #[arg(long)]
         binary_base_url: Option<String>,
+
+        /// Org Root passphrase (or set UCLOUD_RECOVERY_PASSPHRASE).
+        #[arg(long)]
+        passphrase: Option<String>,
+
+        /// Shamir shares if Org Root uses M-of-N recovery.
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
+
+    /// Manage Cluster 0 lifecycle and HA mode.
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCmd,
     },
 
     /// Enroll this workstation using a single-use `ucloud-invite-v1:...` bundle.
@@ -134,6 +179,20 @@ enum ManifestCmd {
 }
 
 #[derive(Subcommand)]
+enum ClusterCmd {
+    /// Permanently switch Cluster 0 from single-node to HA mode (one-way).
+    EnableHa {
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+        /// Skip interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum RecoveryCmd {
     /// Verify that an offline recovery kit unseals cleanly.
     Verify {
@@ -143,6 +202,22 @@ enum RecoveryCmd {
         passphrase: Option<String>,
         #[arg(long = "share")]
         shares: Vec<String>,
+    },
+    /// Deterministically restore an Org Root from a 24-word BIP-39 phrase.
+    Restore {
+        #[arg(long)]
+        org_name: String,
+        #[arg(long)]
+        org_id: OrgId,
+        /// 24-word BIP-39 recovery phrase.
+        #[arg(long)]
+        mnemonic: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -246,6 +321,10 @@ enum NodeCmd {
         stage_bins: Option<PathBuf>,
         #[arg(long)]
         binary_base_url: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
     },
     /// List registered nodes and their WireGuard mesh IPs.
     List,
@@ -297,28 +376,64 @@ async fn dispatch(cli: Cli) -> Result<()> {
             output_dir,
             binary_base_url,
             passphrase,
+            ssh_pubkey,
+            yes,
+            no_paper_file,
+            one_shot,
         } => commands::cmd_init(InitOpts {
             config,
             advanced,
             output_dir,
             binary_base_url,
             passphrase,
+            ssh_pubkey,
+            yes,
+            no_paper_file,
+            one_shot,
         }),
         Command::Bootstrap {
             bundle,
             ssh,
             ssh_port,
             ssh_key,
+            hostname,
+            node_endpoint,
             stage_bins,
             binary_base_url,
-        } => commands::cmd_bootstrap_ssh(SshPushOpts {
+            passphrase,
+            shares,
+        } => dispatch_bootstrap(
+            cli.org,
+            cli.endpoint,
             bundle,
-            target: ssh,
-            port: ssh_port,
-            ssh_key,
-            stage_bins_dir: stage_bins,
+            SshTarget {
+                target: ssh,
+                port: ssh_port,
+                ssh_key,
+            },
+            hostname,
+            node_endpoint,
+            stage_bins,
             binary_base_url,
-        }),
+            passphrase,
+            shares,
+        ),
+        Command::Cluster { action } => match action {
+            ClusterCmd::EnableHa {
+                passphrase,
+                shares,
+                yes,
+            } => {
+                ceremony::cmd_cluster_enable_ha(
+                    cli.org.as_deref(),
+                    cli.endpoint,
+                    passphrase,
+                    &shares,
+                    yes,
+                )
+                .await
+            }
+        },
         Command::Enroll { invite } => {
             commands::cmd_enroll(&invite, cli.endpoint).await
         }
@@ -335,13 +450,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .await
             }
         },
-        Command::Recovery { action } => match action {
-            RecoveryCmd::Verify {
-                kit,
-                passphrase,
-                shares,
-            } => commands::cmd_recovery_verify(&kit, passphrase, &shares),
-        },
+        Command::Recovery { action } => dispatch_recovery(action),
         Command::User { action } => {
             dispatch_user(action, cli.org.as_deref(), cli.endpoint).await
         }
@@ -357,6 +466,66 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 commands::cmd_context_use(&org_name)
             }
         },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_bootstrap(
+    org: Option<String>,
+    endpoint: Option<String>,
+    bundle: Option<PathBuf>,
+    ssh: SshTarget,
+    hostname: Option<String>,
+    node_endpoint: Option<String>,
+    stage_bins: Option<PathBuf>,
+    binary_base_url: Option<String>,
+    passphrase: Option<String>,
+    shares: Vec<String>,
+) -> Result<()> {
+    match bundle {
+        Some(bundle_path) => commands::cmd_bootstrap_ssh(SshPushOpts {
+            bundle: bundle_path,
+            target: ssh.target,
+            port: ssh.port,
+            ssh_key: ssh.ssh_key,
+            stage_bins_dir: stage_bins,
+            binary_base_url,
+        }),
+        None => ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
+            org,
+            ssh,
+            hostname_override: hostname,
+            node_endpoint,
+            stage_bins,
+            passphrase,
+            shares,
+            endpoint_override: endpoint,
+        }),
+    }
+}
+
+fn dispatch_recovery(action: RecoveryCmd) -> Result<()> {
+    match action {
+        RecoveryCmd::Verify {
+            kit,
+            passphrase,
+            shares,
+        } => commands::cmd_recovery_verify(&kit, passphrase, &shares),
+        RecoveryCmd::Restore {
+            org_name,
+            org_id,
+            mnemonic,
+            config,
+            passphrase,
+            out,
+        } => ceremony::cmd_recovery_restore(
+            &org_name,
+            &org_id,
+            &mnemonic,
+            config.as_ref(),
+            passphrase,
+            out.as_ref(),
+        ),
     }
 }
 
@@ -408,6 +577,8 @@ async fn dispatch_node(
             ssh_key,
             stage_bins,
             binary_base_url,
+            passphrase,
+            shares,
         } => {
             commands::cmd_node_add(NodeAddOpts {
                 org,
@@ -422,6 +593,8 @@ async fn dispatch_node(
                 ssh_key,
                 stage_bins_dir: stage_bins,
                 binary_base_url,
+                passphrase,
+                shares,
             })
             .await
         }

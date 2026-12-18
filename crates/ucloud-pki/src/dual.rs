@@ -153,7 +153,8 @@ impl DualRootKeypair {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Restore offline with: clu recovery restore --org {org_name}"
+            "Restore offline with:\n  \
+             clu recovery restore --org-name {org_name} --org-id {org_id}"
         );
         let _ = writeln!(out, "{:=<76}", "");
         Ok(Zeroizing::new(out))

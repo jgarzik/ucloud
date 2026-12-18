@@ -1,0 +1,607 @@
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use dialoguer::Confirm;
+use rand::RngExt;
+use ucloud_api::{
+    EnableHaResponse, RegisterControllerRequest, RegisterControllerResponse,
+    UpdateManifestRequest,
+};
+use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
+use ucloud_core::{
+    ClusterConfig, ClusterId, HaMode, NetworkId, NodeId, NodeRecord,
+    NodeState, OrgId, Role, WireGuardPeer,
+};
+use ucloud_manifest::{
+    AuthoritativeSection, BootstrapCacheSection, ClusterDirectoryEntry,
+    ControllerCaEntry, GlobalManifest, GovernancePolicy,
+    MANIFEST_SCHEMA_VERSION,
+};
+use ucloud_pki::{
+    generate_p384_csr, generate_self_signed_root_ca, sign_sub_ca_csr,
+    DualRootKeypair, RecoveryKit, SubCaBranch,
+};
+
+use crate::ansible::{
+    resolve_stage_bins_dir, run_stage2_controller_finish,
+    run_stage2_controller_prep, SshTarget,
+};
+use crate::client::CluClient;
+use crate::context::{load_active_context, save_context, write_mode};
+use crate::vault::{
+    load_local_org_root, save_local_org_root, unlock_org_root, LocalOrgRoot,
+};
+
+pub struct BootstrapCeremonyOpts {
+    pub org: Option<String>,
+    pub ssh: SshTarget,
+    pub hostname_override: Option<String>,
+    pub node_endpoint: Option<String>,
+    pub stage_bins: Option<PathBuf>,
+    pub passphrase: Option<String>,
+    pub shares: Vec<String>,
+    pub endpoint_override: Option<String>,
+}
+
+/// Wave 2 primary `node1` bootstrap ceremony over local Ansible.
+///
+/// Zero controller CA private keys or admin private keys cross the wire.
+pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
+    let org_root = load_local_org_root(opts.org.as_deref())?;
+    let cfg = resolve_bootstrap_config(&org_root.config, &opts);
+    let root_kp = unlock_org_root(
+        &org_root.recovery_kit,
+        opts.passphrase,
+        &opts.shares,
+    )?;
+    let bins_dir = resolve_stage_bins_dir(
+        opts.stage_bins.as_deref(),
+        &["clud", "ucloud-ctl"],
+    )?;
+
+    println!(
+        "Stage 2a: generating local CA & WireGuard keys on `{}` ({})...",
+        cfg.node0.hostname, opts.ssh.target
+    );
+    let csrs = run_stage2_controller_prep(
+        &opts.ssh,
+        &bins_dir,
+        &org_root.org_id,
+        &cfg.node0.hostname,
+    )?;
+
+    let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
+        &root_kp,
+        &org_root,
+        &cfg.node0.hostname,
+        &csrs.identity_ca_csr_pem,
+        &csrs.infra_ca_csr_pem,
+    )?;
+
+    let node0_id = NodeId::new();
+    let node0_wg_ip = cfg.node0_wireguard_ip()?;
+    let manifest = build_genesis_manifest(
+        &org_root,
+        &cfg,
+        &root_kp,
+        &node0_id,
+        node0_wg_ip,
+        &csrs.wireguard_pubkey,
+        &id_ca_cert,
+        &infra_ca_cert,
+    )?;
+
+    let (admin_csr_pem, admin_key_pem) =
+        generate_p384_csr(&cfg.admin_username, &[], &[])?;
+    let k3s_token_bytes: [u8; 32] = rand::rng().random();
+    let payload = ControllerApplyPayload {
+        version: 1,
+        config: cfg.clone(),
+        manifest: manifest.clone(),
+        node_id: node0_id,
+        hostname: cfg.node0.hostname.clone(),
+        wireguard_ip: node0_wg_ip,
+        wireguard_prefix_len: cfg.network.wireguard_cidr.prefix_len(),
+        external_endpoint: cfg.node0.endpoint.clone(),
+        identity_ca_cert_pem: id_ca_cert,
+        infra_ca_cert_pem: infra_ca_cert,
+        k3s_token: hex::encode(k3s_token_bytes),
+        ha_join: None,
+        admin_csr_pem: Some(admin_csr_pem),
+    };
+
+    println!(
+        "Stage 2b: applying signed CA certs and starting Cluster 0 on `{}`...",
+        cfg.node0.hostname
+    );
+    let admin_cert = run_stage2_controller_finish(&opts.ssh, &payload, true)?
+        .context("missing signed founding admin certificate from node1")?;
+
+    let ep_override = opts.endpoint_override.or_else(|| {
+        cfg.network.expose_external_api.then(|| {
+            format!("https://{}:{}", cfg.node0.endpoint, cfg.network.api_port)
+        })
+    });
+    let ctx_dir = save_context(
+        &manifest,
+        &admin_cert,
+        &admin_key_pem,
+        &cfg.admin_username,
+        Role::OrgAdmin,
+        &format!("u-{}", cfg.admin_username),
+        ep_override,
+    )?;
+
+    println!(
+        "\nCluster 0 `{}` bootstrapped in single-node mode.",
+        cfg.node0.hostname
+    );
+    println!("  Org:           {} ({})", cfg.org_name, org_root.org_id);
+    println!("  WireGuard IP:  {node0_wg_ip}");
+    println!("  Local context: {}", ctx_dir.display());
+    println!("Next: run `clu status` to verify Cluster 0 health.");
+    Ok(())
+}
+
+fn resolve_bootstrap_config(
+    base: &ClusterConfig,
+    opts: &BootstrapCeremonyOpts,
+) -> ClusterConfig {
+    let mut cfg = base.clone();
+    if let Some(h) = &opts.hostname_override {
+        cfg.node0.hostname.clone_from(h);
+    }
+    if let Some(ep) = &opts.node_endpoint {
+        cfg.node0.endpoint = strip_port(ep).to_string();
+    } else {
+        let ext_host = extract_ssh_host(&opts.ssh.target);
+        if !ext_host.is_empty()
+            && ext_host != "127.0.0.1"
+            && ext_host != "localhost"
+            && cfg.node0.endpoint == "192.168.77.10"
+        {
+            cfg.node0.endpoint = ext_host;
+        }
+    }
+    cfg
+}
+
+fn sign_controller_sub_cas(
+    root_kp: &DualRootKeypair,
+    org_root: &LocalOrgRoot,
+    hostname: &str,
+    id_csr_pem: &str,
+    infra_csr_pem: &str,
+) -> Result<(String, String)> {
+    let ttl = org_root.config.pki.intermediate_ca_ttl_days;
+    let id_cert = sign_sub_ca_csr(
+        root_kp,
+        &org_root.root_ca_cert_pem,
+        id_csr_pem,
+        &org_root.org_id,
+        &format!("{hostname} User Identity CA"),
+        SubCaBranch::Identity,
+        ttl,
+    )?;
+    let infra_cert = sign_sub_ca_csr(
+        root_kp,
+        &org_root.root_ca_cert_pem,
+        infra_csr_pem,
+        &org_root.org_id,
+        &format!("{hostname} Infrastructure CA"),
+        SubCaBranch::Infrastructure,
+        ttl,
+    )?;
+    Ok((id_cert, infra_cert))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_genesis_manifest(
+    org_root: &LocalOrgRoot,
+    cfg: &ClusterConfig,
+    root_kp: &DualRootKeypair,
+    node0_id: &NodeId,
+    node0_wg_ip: Ipv4Addr,
+    node0_wg_pubkey: &str,
+    identity_ca_cert_pem: &str,
+    infra_ca_cert_pem: &str,
+) -> Result<GlobalManifest> {
+    let root_pub = root_kp.public_key()?;
+    let authoritative = AuthoritativeSection {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        revision: 1,
+        org_id: org_root.org_id.clone(),
+        org_name: cfg.org_name.clone(),
+        org_domain: cfg.org_domain.clone(),
+        network_id: org_root.network_id.clone(),
+        cluster0_id: org_root.cluster0_id.clone(),
+        root_public_key: root_pub,
+        governance_signers: Vec::new(),
+        root_ca_cert_pem: org_root.root_ca_cert_pem.clone(),
+        identity_ca_cert_pem: identity_ca_cert_pem.to_string(),
+        infra_ca_cert_pem: infra_ca_cert_pem.to_string(),
+        extra_identity_cas: Vec::new(),
+        extra_infra_cas: Vec::new(),
+        founding_admins: vec![cfg.admin_username.clone()],
+        governance: GovernancePolicy::default(),
+        issued_at: Utc::now(),
+    };
+
+    let mut endpoints =
+        vec![format!("https://{node0_wg_ip}:{}", cfg.network.api_port)];
+    if cfg.network.expose_external_api {
+        endpoints.push(format!(
+            "https://{}:{}",
+            cfg.node0.endpoint, cfg.network.api_port
+        ));
+    }
+    let cache = BootstrapCacheSection {
+        revision: 1,
+        org_id: org_root.org_id.clone(),
+        updated_at: Utc::now(),
+        cluster0_endpoints: endpoints.clone(),
+        wireguard_peers: vec![WireGuardPeer {
+            node_id: node0_id.clone(),
+            hostname: cfg.node0.hostname.clone(),
+            public_key: node0_wg_pubkey.to_string(),
+            preshared_key_id: None,
+            wireguard_ip: node0_wg_ip,
+            endpoint: Some(format!(
+                "{}:{}",
+                cfg.node0.endpoint, cfg.network.wireguard_port
+            )),
+            is_relay: true,
+        }],
+        clusters: vec![ClusterDirectoryEntry {
+            cluster_id: org_root.cluster0_id.clone(),
+            name: "cluster-0".to_string(),
+            is_cluster0: true,
+            endpoints,
+        }],
+        recovery_snapshot_refs: Vec::new(),
+    };
+
+    let signers = [(root_kp, org_root.root_ca_cert_pem.as_str())];
+    Ok(GlobalManifest::build_and_sign(
+        authoritative,
+        &signers,
+        cache,
+        root_kp.p384_private_key_pem(),
+        &org_root.root_ca_cert_pem,
+    )?)
+}
+
+/// Permanently flips Cluster 0 from `single-node` to `ha` mode.
+pub async fn cmd_cluster_enable_ha(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    passphrase: Option<String>,
+    shares: &[String],
+    yes: bool,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let org_name = ctx.meta.org_name.clone();
+    let org_root = load_local_org_root(Some(&org_name))?;
+    let mut client = CluClient::connect(ctx, endpoint).await?;
+
+    let current: GlobalManifest = client.get_json("/v1/manifest").await?;
+    if current.authoritative.governance.ha_mode == HaMode::Ha {
+        println!(
+            "Cluster 0 `{org_name}` is already in HA mode (auth rev {}).",
+            current.authoritative.revision
+        );
+        return Ok(());
+    }
+
+    if !yes {
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "Permanently switch Cluster 0 `{org_name}` from single-node \
+                 to HA mode? (one-way switch)"
+            ))
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            bail!("aborted by operator");
+        }
+    }
+
+    let root_kp = unlock_org_root(&org_root.recovery_kit, passphrase, shares)?;
+    let mut next_auth = current.authoritative.clone();
+    next_auth.revision += 1;
+    next_auth.governance.ha_mode = HaMode::Ha;
+
+    let signers = [(&root_kp, org_root.root_ca_cert_pem.as_str())];
+    let updated = current.update_authoritative(next_auth, &signers)?;
+
+    let resp: EnableHaResponse = client
+        .post_json(
+            "/v1/cluster/enable-ha",
+            &UpdateManifestRequest {
+                manifest: updated.clone(),
+            },
+        )
+        .await?;
+    client.ctx.update_manifest(updated)?;
+
+    println!(
+        "Cluster 0 `{org_name}` switched to HA mode (auth rev {}, mode={}).",
+        resp.authoritative_revision, resp.ha_mode
+    );
+    println!(
+        "Next: add secondary controllers with \
+         `clu node add <host> --role controller --ssh ubuntu@<ip>`."
+    );
+    Ok(())
+}
+
+pub struct ControllerAddOpts {
+    pub org: Option<String>,
+    pub endpoint: Option<String>,
+    pub hostname: String,
+    pub node_endpoint: Option<String>,
+    pub ssh: SshTarget,
+    pub stage_bins: Option<PathBuf>,
+    pub passphrase: Option<String>,
+    pub shares: Vec<String>,
+}
+
+/// Joins a secondary HA Cluster 0 controller (`node2`, `node3`) via the Wave 2
+/// server-side CSR ceremony and live `ucloud-etcd` Raft + `k3s` expansion.
+pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
+    let ctx = load_active_context(opts.org.as_deref())?;
+    let org_name = ctx.meta.org_name.clone();
+    let org_root = load_local_org_root(Some(&org_name))?;
+    let mut client = CluClient::connect(ctx, opts.endpoint).await?;
+
+    let current: GlobalManifest = client.get_json("/v1/manifest").await?;
+    if current.authoritative.governance.ha_mode != HaMode::Ha {
+        bail!(
+            "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
+             before adding controller nodes"
+        );
+    }
+
+    let root_kp = unlock_org_root(
+        &org_root.recovery_kit,
+        opts.passphrase,
+        &opts.shares,
+    )?;
+    let bins_dir = resolve_stage_bins_dir(
+        opts.stage_bins.as_deref(),
+        &["clud", "ucloud-ctl"],
+    )?;
+
+    let existing_nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    let assigned_wg_ip = next_free_wg_ip(&org_root.config, &existing_nodes)?;
+    let ext_host = opts
+        .node_endpoint
+        .as_deref()
+        .map(strip_port)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| extract_ssh_host(&opts.ssh.target), str::to_string);
+    let wg_endpoint = opts.node_endpoint.unwrap_or_else(|| {
+        format!("{ext_host}:{}", org_root.config.network.wireguard_port)
+    });
+
+    println!(
+        "Stage 2a: generating local CA & WireGuard keys on HA controller \
+         `{}` ({})...",
+        opts.hostname, opts.ssh.target
+    );
+    let csrs = run_stage2_controller_prep(
+        &opts.ssh,
+        &bins_dir,
+        &org_root.org_id,
+        &opts.hostname,
+    )?;
+
+    let node_id = NodeId::new();
+    let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
+        &root_kp,
+        &org_root,
+        &opts.hostname,
+        &csrs.identity_ca_csr_pem,
+        &csrs.infra_ca_csr_pem,
+    )?;
+    let signed_manifest = append_controller_cas_and_sign(
+        &current,
+        &root_kp,
+        &org_root.root_ca_cert_pem,
+        &node_id,
+        &opts.hostname,
+        &id_ca_cert,
+        &infra_ca_cert,
+    )?;
+
+    let reg: RegisterControllerResponse = client
+        .post_json(
+            "/v1/controllers/register",
+            &RegisterControllerRequest {
+                node_id: node_id.clone(),
+                hostname: opts.hostname.clone(),
+                wireguard_ip: assigned_wg_ip,
+                wireguard_pubkey: csrs.wireguard_pubkey,
+                endpoint: Some(wg_endpoint),
+                updated_manifest: signed_manifest,
+            },
+        )
+        .await?;
+    client.ctx.update_manifest(reg.manifest.clone())?;
+
+    let payload = build_ha_controller_payload(
+        &org_root.config,
+        &node_id,
+        &opts.hostname,
+        assigned_wg_ip,
+        ext_host,
+        id_ca_cert,
+        infra_ca_cert,
+        reg,
+    );
+
+    println!(
+        "Stage 2b: starting HA controller `{}` (wg_ip={assigned_wg_ip})...",
+        opts.hostname
+    );
+    let _ = run_stage2_controller_finish(&opts.ssh, &payload, false)?;
+
+    println!(
+        "HA controller `{}` ({node_id}, wg_ip={assigned_wg_ip}) joined \
+         Cluster 0.",
+        opts.hostname
+    );
+    Ok(())
+}
+
+fn append_controller_cas_and_sign(
+    current: &GlobalManifest,
+    root_kp: &DualRootKeypair,
+    root_ca_cert_pem: &str,
+    node_id: &NodeId,
+    hostname: &str,
+    id_ca_cert: &str,
+    infra_ca_cert: &str,
+) -> Result<GlobalManifest> {
+    let mut next_auth = current.authoritative.clone();
+    next_auth.revision += 1;
+    next_auth.extra_identity_cas.push(ControllerCaEntry {
+        controller_node_id: node_id.clone(),
+        hostname: hostname.to_string(),
+        cert_pem: id_ca_cert.to_string(),
+        revoked: false,
+    });
+    next_auth.extra_infra_cas.push(ControllerCaEntry {
+        controller_node_id: node_id.clone(),
+        hostname: hostname.to_string(),
+        cert_pem: infra_ca_cert.to_string(),
+        revoked: false,
+    });
+    Ok(current
+        .update_authoritative(next_auth, &[(root_kp, root_ca_cert_pem)])?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ha_controller_payload(
+    cfg: &ClusterConfig,
+    node_id: &NodeId,
+    hostname: &str,
+    assigned_wg_ip: Ipv4Addr,
+    ext_host: String,
+    id_ca_cert: String,
+    infra_ca_cert: String,
+    reg: RegisterControllerResponse,
+) -> ControllerApplyPayload {
+    ControllerApplyPayload {
+        version: 1,
+        config: cfg.clone(),
+        manifest: reg.manifest,
+        node_id: node_id.clone(),
+        hostname: hostname.to_string(),
+        wireguard_ip: assigned_wg_ip,
+        wireguard_prefix_len: cfg.network.wireguard_cidr.prefix_len(),
+        external_endpoint: ext_host,
+        identity_ca_cert_pem: id_ca_cert,
+        infra_ca_cert_pem: infra_ca_cert,
+        k3s_token: reg.k3s_token.clone(),
+        ha_join: Some(HaControllerJoinInfo {
+            etcd_initial_cluster: reg.etcd_initial_cluster,
+            k3s_server_url: reg.k3s_server_url,
+            k3s_token: reg.k3s_token,
+            peer_psks: reg.peer_psks,
+        }),
+        admin_csr_pem: None,
+    }
+}
+
+/// Deterministically restores an Org Root recovery record from a 24-word
+/// BIP-39 recovery phrase.
+pub fn cmd_recovery_restore(
+    org_name: &str,
+    org_id: &OrgId,
+    mnemonic: &str,
+    config_path: Option<&PathBuf>,
+    passphrase: Option<String>,
+    out_kit: Option<&PathBuf>,
+) -> Result<()> {
+    let cfg = match config_path {
+        Some(path) => {
+            ClusterConfig::from_toml(&std::fs::read_to_string(path)?)?
+        }
+        None => ClusterConfig::with_defaults(org_name, "admin", "127.0.0.1"),
+    };
+    let root_kp = DualRootKeypair::from_mnemonic(mnemonic)?;
+    let root_ca_cert_pem = generate_self_signed_root_ca(
+        &root_kp,
+        org_id,
+        &cfg.org_name,
+        cfg.pki.root_ca_ttl_days,
+    )?;
+
+    let pass = match passphrase {
+        Some(p) => p,
+        None => match std::env::var("UCLOUD_RECOVERY_PASSPHRASE") {
+            Ok(env_p) if !env_p.is_empty() => env_p,
+            _ => dialoguer::Password::new()
+                .with_prompt("New local Org Root passphrase (min 8 chars)")
+                .with_confirmation("Confirm passphrase", "Passphrases differ")
+                .interact()?,
+        },
+    };
+    let kit = RecoveryKit::seal_with_passphrase(
+        org_id,
+        &cfg.org_name,
+        &root_ca_cert_pem,
+        &root_kp,
+        &pass,
+    )?;
+
+    let local_root = LocalOrgRoot {
+        version: 1,
+        org_id: org_id.clone(),
+        network_id: NetworkId::new(),
+        cluster0_id: ClusterId::new(),
+        config: cfg,
+        root_ca_cert_pem,
+        recovery_kit: kit.clone(),
+    };
+    let saved_path = save_local_org_root(&local_root)?;
+    if let Some(out) = out_kit {
+        write_mode(out, &serde_json::to_string_pretty(&kit)?, 0o600)?;
+    }
+
+    let pub_key = root_kp.public_key()?;
+    println!("Restored Org Root for `{org_name}` ({org_id})");
+    println!("  Suite:       {}", pub_key.suite);
+    println!("  Fingerprint: {}", pub_key.fingerprint_sha384);
+    println!("  Local store: {}", saved_path.display());
+    Ok(())
+}
+
+fn next_free_wg_ip(
+    cfg: &ClusterConfig,
+    existing: &[NodeRecord],
+) -> Result<Ipv4Addr> {
+    let used: Vec<Ipv4Addr> = existing
+        .iter()
+        .filter(|n| n.state != NodeState::Revoked)
+        .map(|n| n.wireguard_ip)
+        .collect();
+    for ip in cfg.network.wireguard_cidr.hosts() {
+        if !used.contains(&ip) {
+            return Ok(ip);
+        }
+    }
+    bail!("wireguard_cidr address pool exhausted")
+}
+
+fn extract_ssh_host(target: &str) -> String {
+    let host = target.rsplit_once('@').map_or(target, |(_, h)| h);
+    host.trim().to_string()
+}
+
+fn strip_port(ep: &str) -> &str {
+    ep.rsplit_once(':').map_or(ep, |(h, _)| h)
+}

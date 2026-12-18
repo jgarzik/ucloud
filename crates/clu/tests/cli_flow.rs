@@ -25,7 +25,7 @@ fn assert_ok(out: &std::process::Output, label: &str) {
     );
 }
 
-fn init_preseed_org(work: &Path, admin_cfg_dir: &Path) -> PathBuf {
+fn init_preseed_org_one_shot(work: &Path, admin_cfg_dir: &Path) -> PathBuf {
     let init_out = work.join("init-out");
     let preseed_path = work.join("preseed.toml");
     let preseed = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
@@ -35,6 +35,7 @@ fn init_preseed_org(work: &Path, admin_cfg_dir: &Path) -> PathBuf {
         admin_cfg_dir,
         &[
             "init",
+            "--one-shot",
             "--config",
             preseed_path.to_str().unwrap(),
             "--output-dir",
@@ -43,7 +44,7 @@ fn init_preseed_org(work: &Path, admin_cfg_dir: &Path) -> PathBuf {
             "correct-horse-battery",
         ],
     );
-    assert_ok(&out, "clu init");
+    assert_ok(&out, "clu init --one-shot");
     init_out
 }
 
@@ -114,20 +115,184 @@ fn verify_offline_artifacts(admin_cfg: &Path, init_out: &Path) {
     assert_ok(&rec, "recovery verify");
 }
 
+#[test]
+fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
+    let work = TempDir::new().unwrap();
+    let cfg_dir = work.path().join("cfg");
+    let restore_cfg = work.path().join("restore-cfg");
+    let init_out = work.path().join("stage1-out");
+    let preseed_path = work.path().join("preseed.toml");
+    let preseed =
+        ClusterConfig::with_defaults("ovhlab", "alice", "203.0.113.10");
+    std::fs::write(&preseed_path, preseed.to_toml().unwrap()).unwrap();
+
+    let out = run_clu(
+        &cfg_dir,
+        &[
+            "init",
+            "--config",
+            preseed_path.to_str().unwrap(),
+            "--output-dir",
+            init_out.to_str().unwrap(),
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert_ok(&out, "clu init stage1");
+
+    // Stage 1 cloud-init must be tiny, install ansible-core, and contain zero
+    // private keys or certificates.
+    let ci =
+        std::fs::read_to_string(init_out.join("cloud-init.yaml")).unwrap();
+    assert!(ci.len() < 2048, "stage1 cloud-init too large: {}", ci.len());
+    assert!(ci.contains("ansible-core"));
+    assert!(!ci.contains("PRIVATE KEY"));
+    assert!(!ci.contains("BEGIN CERTIFICATE"));
+
+    let verify_out = run_clu(
+        &cfg_dir,
+        &[
+            "recovery",
+            "verify",
+            "--kit",
+            init_out
+                .join("recovery-kit.ucloud-recovery.json")
+                .to_str()
+                .unwrap(),
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert_ok(&verify_out, "recovery verify");
+    let verify_text = String::from_utf8_lossy(&verify_out.stdout);
+    let orig_fp = verify_text
+        .lines()
+        .find_map(|l| l.strip_prefix("  Fingerprint: "))
+        .unwrap()
+        .trim();
+
+    let paper =
+        std::fs::read_to_string(init_out.join("paper-backup.txt")).unwrap();
+    let (org_id, mnemonic) = parse_paper_backup(&paper);
+
+    let restored = run_clu(
+        &restore_cfg,
+        &[
+            "recovery",
+            "restore",
+            "--org-name",
+            "ovhlab",
+            "--org-id",
+            &org_id,
+            "--mnemonic",
+            &mnemonic,
+            "--passphrase",
+            "new-restored-passphrase",
+        ],
+    );
+    assert_ok(&restored, "clu recovery restore");
+    let restored_text = String::from_utf8_lossy(&restored.stdout);
+    assert!(
+        restored_text.contains(orig_fp),
+        "restored fingerprint did not match original {orig_fp}:\n{restored_text}"
+    );
+}
+
+fn parse_paper_backup(paper: &str) -> (String, String) {
+    let org_line = paper
+        .lines()
+        .find(|l| l.starts_with("Organization:"))
+        .unwrap();
+    let org_id = org_line
+        .split('(')
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(')')
+        .trim()
+        .to_string();
+    let mut numbered: Vec<(usize, String)> = Vec::new();
+    for line in paper.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        while i + 1 < toks.len() {
+            if let Some(num_str) = toks[i].strip_suffix('.') {
+                if let Ok(num) = num_str.parse::<usize>() {
+                    numbered.push((num, toks[i + 1].to_string()));
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    numbered.sort_by_key(|(n, _)| *n);
+    assert_eq!(numbered.len(), 24, "expected 24 words in paper-backup.txt");
+    let mnemonic = numbered
+        .into_iter()
+        .map(|(_, w)| w)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (org_id, mnemonic)
+}
+
+fn verify_ha_switch_cli(admin_cfg: &Path, endpoint: &str) {
+    let st = run_clu(admin_cfg, &["--endpoint", endpoint, "status"]);
+    assert_ok(&st, "clu status");
+    let st_text = String::from_utf8_lossy(&st.stdout);
+    assert!(st_text.contains("Organization: acme"));
+    assert!(st_text.contains("HA Mode:      single-node"));
+
+    // Adding a controller before `clu cluster enable-ha` must fail cleanly.
+    let blocked_ctrl = run_clu(
+        admin_cfg,
+        &[
+            "--endpoint",
+            endpoint,
+            "node",
+            "add",
+            "node2",
+            "--role",
+            "controller",
+            "--ssh",
+            "ubuntu@127.0.0.1",
+        ],
+    );
+    assert!(!blocked_ctrl.status.success());
+    assert!(String::from_utf8_lossy(&blocked_ctrl.stderr)
+        .contains("clu cluster enable-ha"));
+
+    // Flip permanent one-way HA switch via `clu cluster enable-ha`.
+    let ha_on = run_clu(
+        admin_cfg,
+        &[
+            "--endpoint",
+            endpoint,
+            "cluster",
+            "enable-ha",
+            "--yes",
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert_ok(&ha_on, "clu cluster enable-ha");
+    let st_ha = run_clu(admin_cfg, &["--endpoint", endpoint, "status"]);
+    assert_ok(&st_ha, "clu status after enable-ha");
+    assert!(
+        String::from_utf8_lossy(&st_ha.stdout).contains("HA Mode:      ha")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
     let work = TempDir::new().unwrap();
     let admin_cfg = work.path().join("admin-cfg");
     let bob_cfg = work.path().join("bob-cfg");
-    let init_out = init_preseed_org(work.path(), &admin_cfg);
+    let init_out = init_preseed_org_one_shot(work.path(), &admin_cfg);
     verify_offline_artifacts(&admin_cfg, &init_out);
 
     let (endpoint, server) =
         spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
-
-    let st = run_clu(&admin_cfg, &["--endpoint", &endpoint, "status"]);
-    assert_ok(&st, "clu status");
-    assert!(String::from_utf8_lossy(&st.stdout).contains("Organization: acme"));
+    verify_ha_switch_cli(&admin_cfg, &endpoint);
 
     let invite = work.path().join("bob.invite");
     assert_ok(

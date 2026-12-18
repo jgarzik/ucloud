@@ -11,8 +11,9 @@ use ucloud_api::{
 };
 use ucloud_bundle::{
     emit_autoinstall_yaml, emit_bootstrap_script, emit_cloud_init_yaml,
-    emit_node_join_cloud_init, emit_node_join_script, init_organization,
-    BinarySource, BootstrapBundle, UserInviteBundle,
+    emit_node_join_cloud_init, emit_node_join_script, emit_stage1_autoinstall,
+    emit_stage1_cloud_init, init_org_root, init_organization, BinarySource,
+    BootstrapBundle, UserInviteBundle,
 };
 use ucloud_core::{
     ClusterConfig, ClusterStatus, IssuedCertRecord, NodeRecord, NodeRole,
@@ -21,12 +22,17 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
 
+use crate::ansible::{
+    apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker, SshTarget,
+};
+use crate::ceremony::{cmd_node_add_controller, ControllerAddOpts};
 use crate::client::CluClient;
 use crate::context::{
     list_contexts, load_active_context, save_context, set_active_context,
     write_mode,
 };
 use crate::interview::run_interview;
+use crate::vault::{confirm_mnemonic_quiz, save_local_org_root, LocalOrgRoot};
 
 pub struct InitOpts {
     pub config: Option<PathBuf>,
@@ -34,10 +40,15 @@ pub struct InitOpts {
     pub output_dir: Option<PathBuf>,
     pub binary_base_url: Option<String>,
     pub passphrase: Option<String>,
+    pub ssh_pubkey: Option<String>,
+    pub yes: bool,
+    pub no_paper_file: bool,
+    pub one_shot: bool,
 }
 
 pub fn cmd_init(opts: InitOpts) -> Result<()> {
-    let (cfg, passphrase) = match opts.config {
+    let interactive = opts.config.is_none();
+    let (mut cfg, passphrase) = match opts.config {
         Some(path) => {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
@@ -48,12 +59,123 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
         None => run_interview(opts.advanced)?,
     };
 
-    let artifacts = init_organization(&cfg, passphrase.as_deref())?;
+    if let Some(key_arg) = opts.ssh_pubkey {
+        cfg.node0.ssh_pubkey = Some(resolve_ssh_pubkey(&key_arg)?);
+    }
+
     let out_dir = opts.output_dir.unwrap_or_else(|| {
         PathBuf::from(format!("ucloud-init-{}", cfg.org_name))
     });
     std::fs::create_dir_all(&out_dir)?;
 
+    if opts.one_shot {
+        return run_init_one_shot(
+            &cfg,
+            passphrase.as_deref(),
+            &out_dir,
+            opts.binary_base_url,
+        );
+    }
+
+    run_init_stage1(
+        &cfg,
+        passphrase.as_deref(),
+        &out_dir,
+        interactive && !opts.yes,
+        opts.no_paper_file,
+    )
+}
+
+fn run_init_stage1(
+    cfg: &ClusterConfig,
+    passphrase: Option<&str>,
+    out_dir: &Path,
+    run_quiz: bool,
+    no_paper_file: bool,
+) -> Result<()> {
+    let artifacts = init_org_root(cfg, passphrase)?;
+    write_mode(&out_dir.join("ucloud.toml"), &cfg.to_toml()?, 0o644)?;
+    write_mode(
+        &out_dir.join("recovery-kit.ucloud-recovery.json"),
+        &serde_json::to_string_pretty(&artifacts.recovery_kit)?,
+        0o600,
+    )?;
+    if !artifacts.shamir_shares.is_empty() {
+        write_mode(
+            &out_dir.join("shamir-shares.txt"),
+            &format!("{}\n", artifacts.shamir_shares.join("\n")),
+            0o600,
+        )?;
+    }
+    if !no_paper_file {
+        write_mode(
+            &out_dir.join("paper-backup.txt"),
+            &artifacts.paper_backup_sheet,
+            0o600,
+        )?;
+    }
+
+    write_mode(
+        &out_dir.join("cloud-init.yaml"),
+        &emit_stage1_cloud_init(None, cfg.node0.ssh_pubkey.as_deref()),
+        0o644,
+    )?;
+    write_mode(
+        &out_dir.join("autoinstall.yaml"),
+        &emit_stage1_autoinstall(
+            &cfg.node0.hostname,
+            &cfg.node0.ssh_user,
+            cfg.node0.ssh_pubkey.as_deref(),
+        ),
+        0o644,
+    )?;
+
+    let root_store_path = save_local_org_root(&LocalOrgRoot {
+        version: 1,
+        org_id: artifacts.org_id.clone(),
+        network_id: artifacts.network_id,
+        cluster0_id: artifacts.cluster0_id,
+        config: cfg.clone(),
+        root_ca_cert_pem: artifacts.root_ca_cert_pem,
+        recovery_kit: artifacts.recovery_kit.clone(),
+    })?;
+
+    println!("Initialized Ulti-cloud Org Root `{}`", cfg.org_name);
+    println!("  Org ID:        {}", artifacts.org_id);
+    println!(
+        "  Crypto suite:  {}",
+        artifacts.recovery_kit.root_public_key.suite
+    );
+    println!("  Local root:    {}", root_store_path.display());
+    println!("  Output dir:    {}", out_dir.display());
+    println!("\n{}", *artifacts.paper_backup_sheet);
+
+    if run_quiz {
+        confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
+    }
+
+    println!(
+        "Stage 1 cloud-init.yaml contains ZERO secrets and can be pasted into \
+         OVH, AWS, Hetzner, or KVM for one or many servers at once."
+    );
+    println!(
+        "Next: install Ubuntu 24.04 LTS with `{}/cloud-init.yaml`, then run:\n  \
+         clu bootstrap --org {} --ssh {}@{}",
+        out_dir.display(),
+        cfg.org_name,
+        cfg.node0.ssh_user,
+        cfg.node0.endpoint
+    );
+    Ok(())
+}
+
+fn run_init_one_shot(
+    cfg: &ClusterConfig,
+    passphrase: Option<&str>,
+    out_dir: &Path,
+    binary_base_url: Option<String>,
+) -> Result<()> {
+    let artifacts = init_organization(cfg, passphrase)?;
     write_mode(&out_dir.join("ucloud.toml"), &cfg.to_toml()?, 0o644)?;
     write_mode(
         &out_dir.join("manifest.json"),
@@ -72,7 +194,6 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
             0o600,
         )?;
     }
-
     write_mode(
         &out_dir.join("bootstrap-bundle.json"),
         &serde_json::to_string_pretty(&artifacts.bootstrap_bundle)?,
@@ -80,7 +201,7 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
     )?;
 
     let src = BinarySource {
-        base_url: opts.binary_base_url,
+        base_url: binary_base_url,
     };
     write_mode(
         &out_dir.join("cloud-init.yaml"),
@@ -112,30 +233,39 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
         &format!("u-{}", cfg.admin_username),
         None,
     )?;
+    let _ = save_local_org_root(&LocalOrgRoot {
+        version: 1,
+        org_id: artifacts.manifest.authoritative.org_id.clone(),
+        network_id: artifacts.manifest.authoritative.network_id.clone(),
+        cluster0_id: artifacts.manifest.authoritative.cluster0_id.clone(),
+        config: cfg.clone(),
+        root_ca_cert_pem: artifacts
+            .manifest
+            .authoritative
+            .root_ca_cert_pem
+            .clone(),
+        recovery_kit: artifacts.recovery_kit.clone(),
+    })?;
 
-    println!("Initialized Ulti-cloud organization `{}`", cfg.org_name);
+    println!(
+        "Initialized Ulti-cloud organization `{}` (one-shot mode)",
+        cfg.org_name
+    );
     println!(
         "  Org ID:        {}",
         artifacts.manifest.authoritative.org_id
     );
-    println!(
-        "  Crypto suite:  {}",
-        artifacts.manifest.authoritative.root_public_key.suite
-    );
     println!("  Output dir:    {}", out_dir.display());
     println!("  Local context: {}", ctx_dir.display());
-    println!(
-        "\nIMPORTANT: Move `{}` (and any Shamir shares) to offline storage.",
-        out_dir.join("recovery-kit.ucloud-recovery.json").display()
-    );
-    println!(
-        "Next: boot Node 0 with `cloud-init.yaml` / `autoinstall.yaml`, \
-         or run `clu bootstrap --bundle {}/bootstrap-bundle.json --ssh {}@{}`.",
-        out_dir.display(),
-        cfg.node0.ssh_user,
-        cfg.node0.endpoint
-    );
     Ok(())
+}
+
+fn resolve_ssh_pubkey(arg: &str) -> Result<String> {
+    let path = Path::new(arg);
+    if path.exists() {
+        return Ok(std::fs::read_to_string(path)?.trim().to_string());
+    }
+    Ok(arg.trim().to_string())
 }
 
 pub struct SshPushOpts {
@@ -460,9 +590,35 @@ pub struct NodeAddOpts {
     pub ssh_key: Option<PathBuf>,
     pub stage_bins_dir: Option<PathBuf>,
     pub binary_base_url: Option<String>,
+    pub passphrase: Option<String>,
+    pub shares: Vec<String>,
 }
 
 pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+    if opts.role == NodeRole::Controller {
+        let Some(target) = opts.ssh_target else {
+            bail!(
+                "adding a controller node requires `--ssh <user@host>` for \
+                 the Stage 2 CSR ceremony"
+            );
+        };
+        return cmd_node_add_controller(ControllerAddOpts {
+            org: opts.org,
+            endpoint: opts.endpoint,
+            hostname: opts.hostname,
+            node_endpoint: opts.node_endpoint,
+            ssh: SshTarget {
+                target,
+                port: opts.ssh_port,
+                ssh_key: opts.ssh_key,
+            },
+            stage_bins: opts.stage_bins_dir,
+            passphrase: opts.passphrase,
+            shares: opts.shares,
+        })
+        .await;
+    }
+
     let ctx = load_active_context(opts.org.as_deref())?;
     let client = CluClient::connect(ctx, opts.endpoint).await?;
     let resp: CreateNodeResponse = client
@@ -499,28 +655,30 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     write_mode(&out_dir.join("join.sh"), &join_script, 0o755)?;
 
     println!(
-        "Created node `{}` ({}, wg_ip={})",
+        "Created worker `{}` ({}, wg_ip={})",
         opts.hostname, resp.node_id, resp.join_bundle.assigned_wg_ip
     );
     println!("Join artifacts written to {}", out_dir.display());
 
     if let Some(ssh_target) = &opts.ssh_target {
-        if let Some(bin_dir) = &opts.stage_bins_dir {
-            stage_binaries_over_ssh(
+        let ssh = SshTarget {
+            target: ssh_target.clone(),
+            port: opts.ssh_port,
+            ssh_key: opts.ssh_key.clone(),
+        };
+        if let Ok(bins_dir) =
+            resolve_stage_bins_dir(opts.stage_bins_dir.as_deref(), &["clud"])
+        {
+            run_stage2_worker(&ssh, &bins_dir, &resp.join_bundle)?;
+        } else {
+            run_remote_script(
                 ssh_target,
                 opts.ssh_port,
                 opts.ssh_key.as_deref(),
-                bin_dir,
-                &["clud"],
+                &join_script,
             )?;
         }
-        run_remote_script(
-            ssh_target,
-            opts.ssh_port,
-            opts.ssh_key.as_deref(),
-            &join_script,
-        )?;
-        println!("Node `{}` joined over SSH.", opts.hostname);
+        println!("Worker `{}` joined over SSH.", opts.hostname);
     }
     Ok(())
 }
@@ -774,17 +932,4 @@ fn run_remote_command(
         bail!("remote command failed on {target}");
     }
     Ok(())
-}
-
-fn apply_ssh_host_opts(cmd: &mut Command) {
-    if let Ok(kh) = std::env::var("UCLOUD_SSH_KNOWN_HOSTS") {
-        cmd.args([
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            &format!("UserKnownHostsFile={kh}"),
-        ]);
-    } else {
-        cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
-    }
 }

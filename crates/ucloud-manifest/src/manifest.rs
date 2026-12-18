@@ -287,31 +287,37 @@ impl GlobalManifest {
             )?;
         }
 
-        // 3. Verify Bootstrap Cache signer cert chains to an active
-        //    Infrastructure CA AND identifies a Cluster 0 controller.
+        // 3. Verify Bootstrap Cache signer cert is either the Org Root CA
+        //    (genesis rev 1 during server-side CSR bootstrap) or a Cluster 0
+        //    controller cert chaining to an active Infrastructure CA.
         let signer_pem = &self.bootstrap_cache_signature.signer_cert_pem;
-        let signed_by_active_infra = self
-            .authoritative
-            .active_infra_ca_pems()
-            .into_iter()
-            .any(|ca| verify_cert_signed_by(signer_pem, ca).is_ok());
-        if !signed_by_active_infra {
-            return Err(ManifestError::Verification(
-                "bootstrap cache signer does not chain to an active Infra CA"
+        let is_org_root =
+            signer_pem.trim() == self.authoritative.root_ca_cert_pem.trim();
+        if !is_org_root {
+            let signed_by_active_infra = self
+                .authoritative
+                .active_infra_ca_pems()
+                .into_iter()
+                .any(|ca| verify_cert_signed_by(signer_pem, ca).is_ok());
+            if !signed_by_active_infra {
+                return Err(ManifestError::Verification(
+                    "bootstrap cache signer does not chain to an active Infra \
+                     CA"
                     .into(),
-            ));
-        }
-        let signer_info = parse_cert_info(signer_pem)?;
-        let spiffe_prefix =
-            format!("spiffe://{}/controller/", self.authoritative.org_id);
-        let valid_controller_spiffe = signer_info
-            .spiffe_uri
-            .as_deref()
-            .is_some_and(|u| u.starts_with(&spiffe_prefix));
-        if !valid_controller_spiffe {
-            return Err(ManifestError::Verification(format!(
-                "bootstrap cache must be signed by `{spiffe_prefix}*`"
-            )));
+                ));
+            }
+            let signer_info = parse_cert_info(signer_pem)?;
+            let spiffe_prefix =
+                format!("spiffe://{}/controller/", self.authoritative.org_id);
+            let valid_controller_spiffe = signer_info
+                .spiffe_uri
+                .as_deref()
+                .is_some_and(|u| u.starts_with(&spiffe_prefix));
+            if !valid_controller_spiffe {
+                return Err(ManifestError::Verification(format!(
+                    "bootstrap cache must be signed by `{spiffe_prefix}*`"
+                )));
+            }
         }
         let cache_bytes = to_canonical_json(&self.bootstrap_cache)?;
         verify_p384_cms(
