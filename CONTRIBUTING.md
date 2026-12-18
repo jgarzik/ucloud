@@ -61,8 +61,8 @@ Key crates in `crates/`:
   WireGuard PSKs
 - `ucloud-manifest` — RFC 8785 Canonical JSON Global Manifest with multi-CA
   and one-way `HaMode` verification
-- `ucloud-bundle` — Stage 1 secret-free `cloud-init`/`autoinstall`, CSR
-  ceremony payloads, and legacy one-shot bundle emitters
+- `ucloud-bundle` — Stage 1 secret-free `cloud-init`/`autoinstall` and Stage 2
+  CSR ceremony payloads
 - `ucloud-api` — HTTPS/JSON API contract and CA-pinned mTLS builders
 - `ucloud-ctl` — unprivileged Cluster 0 controller (`ucloud-etcd` Raft,
   multi-CA auth, ACME v2)

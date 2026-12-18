@@ -19,8 +19,10 @@ universal root of trust.
   never cross the wire.
 - **Effortless X.509 and CA UX:** Deterministic 24-word BIP-39 Org Root
   (ECDSA P-384 + FIPS 204 ML-DSA-87), per-controller online CAs, automatic
-  short-lived client cert renewal, namespace-scoped service certificates, and
-  `cert-manager` wired to Cluster 0's ACME issuer on Day 1.
+  short-lived user/node/controller certificate rotation, offline Org-Root admin
+  cert recovery (`clu recovery admin-cert`), namespace-scoped service
+  certificates, and HA `cert-manager` wired to Cluster 0's EAB-authenticated
+  ACME issuer on Day 1.
 - **Explicit single-node to HA progression:** Cluster 0 starts in single-node
   mode even as workers join; an org-admin flips a permanent one-way switch
   (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`

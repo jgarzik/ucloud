@@ -309,9 +309,24 @@ clu node revoke <node-id>
 ```
 
 Revoking a user cascades immediately across all three layers: mTLS API
-authentication (`401`), all owned workstation WireGuard peers (purged from
-`wg0` on every controller within 5 seconds), and Kubernetes `ServiceAccount`
-bindings (invalidating cached `kubeconfig` tokens immediately).
+authentication (`401`, with `principal_id` SPIFFE binding and cert revocation
+so recreating a username later can never reactivate old certs or invites), all
+owned workstation WireGuard peers (purged from `wg0` on every controller within
+5 seconds), and Kubernetes `ServiceAccount` bindings (invalidating cached
+`kubeconfig` tokens immediately).
+
+Revoking an HA controller via `clu node revoke <controller-node-id>` unlocks
+your offline Org Root to sign a new Global Manifest marking that controller's
+Identity and Infrastructure CAs revoked, removes its `ucloud-etcd` Raft member
+and `k3s` node, updates `cert-manager`'s HA ACME `Endpoints`, and strips its
+WireGuard peer and PSKs.
+
+If the sole `org-admin`'s 7-day client certificate expires, mint a fresh admin
+certificate offline using your Org Root without rebuilding the cluster:
+
+```bash
+clu recovery admin-cert --org acme
+```
 
 ## Step 7: Coordinated OS patching and reboots
 
@@ -368,6 +383,14 @@ Every node runs a persistent deny-by-default `nftables` ruleset
 
 - **Inspect host daemons on a controller:**
   `systemctl status ucloud-nftables wg-quick@wg0 ucloud-etcd ucloud-ctl k3s clud`
+- **Automatic certificate rotation:** `clud` rotates node mTLS certificates
+  automatically at half TTL (`POST /v1/nodes/{id}/renew`), and `ucloud-ctl`
+  rotates its own TLS server certificate and hot-reloads its `TlsAcceptor`
+  without restarting.
+- **Internal ACME & `cert-manager`:** `ClusterIssuer/ucloud-ca` targets the
+  HA Kubernetes `Service` `ucloud-ctl-acme.cert-manager.svc.cluster.local:8443`
+  with RFC 8555 External Account Binding (`Secret/ucloud-acme-eab` stored only
+  in the `cert-manager` namespace) and strict JWS/single-use nonce verification.
 - **Inspect `ucloud-etcd` Raft members:**
   ```bash
   sudo etcdctl --endpoints=https://127.0.0.1:2399 \
