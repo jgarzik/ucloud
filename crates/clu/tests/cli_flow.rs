@@ -378,6 +378,7 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
     );
     assert!(node_out.join("cloud-init.yaml").exists());
     assert!(node_out.join("join.sh").exists());
+    verify_maintenance_cli(&admin_cfg, &endpoint);
 
     verify_shellcheck(&[
         init_out.join("bootstrap.sh"),
@@ -438,4 +439,58 @@ fn verify_wg_whoami_and_reinvite(
     assert!(std::fs::read_to_string(&reinv_file)
         .unwrap()
         .starts_with("ucloud-invite-v1:"));
+}
+
+fn verify_maintenance_cli(admin_cfg: &Path, endpoint: &str) {
+    let st = run_clu(
+        admin_cfg,
+        &["--endpoint", endpoint, "maintenance", "status"],
+    );
+    assert_ok(&st, "clu maintenance status");
+    assert!(String::from_utf8_lossy(&st.stdout)
+        .contains("Paused:              no"));
+
+    assert_ok(
+        &run_clu(
+            admin_cfg,
+            &[
+                "--endpoint",
+                endpoint,
+                "maintenance",
+                "pause",
+                "--reason",
+                "release freeze",
+            ],
+        ),
+        "clu maintenance pause",
+    );
+    let paused = run_clu(
+        admin_cfg,
+        &["--endpoint", endpoint, "maintenance", "status"],
+    );
+    assert_ok(&paused, "clu maintenance status paused");
+    let paused_out = String::from_utf8_lossy(&paused.stdout);
+    assert!(paused_out.contains("Paused:              YES"));
+    assert!(paused_out.contains("release freeze"));
+
+    assert_ok(
+        &run_clu(
+            admin_cfg,
+            &["--endpoint", endpoint, "node", "reboot", "worker-1"],
+        ),
+        "clu node reboot worker-1",
+    );
+    let nodes = run_clu(admin_cfg, &["--endpoint", endpoint, "node", "list"]);
+    assert_ok(&nodes, "clu node list");
+    assert!(
+        String::from_utf8_lossy(&nodes.stdout).contains("reboot-scheduled")
+    );
+
+    assert_ok(
+        &run_clu(
+            admin_cfg,
+            &["--endpoint", endpoint, "maintenance", "resume"],
+        ),
+        "clu maintenance resume",
+    );
 }

@@ -19,10 +19,12 @@ use ucloud_api::{
     build_server_tls_config, CertRenewRequest, CreateNodeRequest,
     CreateNodeResponse, CreateUserRequest, CreateUserResponse,
     EnableHaResponse, HealthResponse, IssueServiceCertRequest,
-    KubeconfigResponse, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    NodeJoinRequest, NodeJoinResponse, RegisterControllerRequest,
-    RegisterControllerResponse, RegisterWgDeviceRequest,
-    RegisterWgDeviceResponse, RevokeResponse, UpdateManifestRequest,
+    KubeconfigResponse, MaintenanceStatusResponse, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, NodeJoinRequest, NodeJoinResponse,
+    NodeRebootRequest, NodeRebootResponse, PauseMaintenanceRequest,
+    RegisterControllerRequest, RegisterControllerResponse,
+    RegisterWgDeviceRequest, RegisterWgDeviceResponse,
+    ResumeMaintenanceRequest, RevokeResponse, UpdateManifestRequest,
     UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
@@ -30,9 +32,10 @@ use ucloud_bundle::{
 };
 use ucloud_core::{
     authorize, validate_dns_label, Action, CallerIdentity, ClusterStatus,
-    EnrollmentTokenRecord, HaMode, IssuedCertRecord, NodeCapabilities, NodeId,
-    NodeRecord, NodeRole, NodeState, PolicyConstraints, PrincipalId,
-    PrincipalKind, PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
+    EnrollmentTokenRecord, HaMode, IssuedCertRecord, MaintenanceState,
+    NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
+    PolicyConstraints, PrincipalId, PrincipalKind, PrincipalRecord, Role,
+    TokenPurpose, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -46,6 +49,10 @@ use crate::acme;
 use crate::k8s::{
     issue_user_kubeconfig_token, probe_k8s_health, reconcile_user_namespace,
     render_kubeconfig_yaml, revoke_user_k8s_access,
+};
+use crate::maintenance::{
+    evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
+    lock_key, DEFAULT_REBOOT_TIMEOUT_SECS, MAINTENANCE_STATE_KEY,
 };
 use crate::state::AppState;
 use crate::store::{get_json, list_json, put_json};
@@ -81,7 +88,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/nodes", get(list_nodes).post(create_node))
         .route("/v1/nodes/join", post(join_node))
         .route("/v1/nodes/{node_id}/heartbeat", post(node_heartbeat))
+        .route("/v1/nodes/{node_id}/reboot", post(request_node_reboot))
         .route("/v1/nodes/{node_id}/revoke", post(revoke_node))
+        .route("/v1/maintenance", get(get_maintenance_status))
+        .route("/v1/maintenance/pause", post(pause_maintenance))
+        .route("/v1/maintenance/resume", post(resume_maintenance))
         .route("/v1/certs", get(list_certs))
         .route("/v1/certs/service", post(issue_service_cert))
         .route("/v1/certs/{serial}/revoke", post(revoke_cert))
@@ -322,7 +333,7 @@ async fn get_manifest(
 /// `Offline` (`clud` heartbeats every 5 seconds).
 pub const NODE_LIVENESS_TTL_SECS: i64 = 25;
 
-fn effective_node_state(
+pub(crate) fn effective_node_state(
     node: &NodeRecord,
     now: chrono::DateTime<Utc>,
     self_node_id: Option<&NodeId>,
@@ -470,6 +481,12 @@ async fn register_controller(
         capabilities: NodeCapabilities::default(),
         enrolled_at: Utc::now(),
         last_seen: Utc::now(),
+        boot_id: None,
+        reboot_required: false,
+        reboot_required_pkgs: Vec::new(),
+        cordoned: false,
+        reboot_requested_at: None,
+        reboot_force: false,
     };
     put_json(
         state.store(),
@@ -1106,6 +1123,12 @@ async fn create_node(
         capabilities: NodeCapabilities::default(),
         enrolled_at: Utc::now(),
         last_seen: Utc::now(),
+        boot_id: None,
+        reboot_required: false,
+        reboot_required_pkgs: Vec::new(),
+        cordoned: false,
+        reboot_requested_at: None,
+        reboot_force: false,
     };
     put_json(state.store(), &format!("/ucloud/nodes/{node_id}"), &node)
         .await?;
@@ -1274,12 +1297,25 @@ async fn node_heartbeat(
         return Err(CtlError::Forbidden("node is revoked".into()));
     }
     node.capabilities = req.capabilities;
+    node.boot_id = req.boot_id;
+    node.reboot_required = req.reboot_required;
+    node.reboot_required_pkgs = req.reboot_required_pkgs;
     node.state = if req.k3s_ready {
         NodeState::Ready
     } else {
         NodeState::Pending
     };
-    node.last_seen = Utc::now();
+    let now = Utc::now();
+    node.last_seen = now;
+
+    let decision = evaluate_reboot_for_heartbeat(
+        &state,
+        &mut node,
+        req.k3s_ready,
+        now,
+        DEFAULT_REBOOT_TIMEOUT_SECS,
+    )
+    .await?;
     put_json(state.store(), &key, &node).await?;
 
     let manifest = state.current_manifest().await?;
@@ -1289,7 +1325,130 @@ async fn node_heartbeat(
         manifest,
         wireguard_peers,
         peer_psks,
+        reboot_lease_granted: decision.lease_granted,
+        reboot_lock_id: decision.lock_id,
+        maintenance_policy: Some(state.config().maintenance.clone()),
     }))
+}
+
+async fn request_node_reboot(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(node_id): Path<String>,
+    Json(req): Json<NodeRebootRequest>,
+) -> Result<Json<NodeRebootResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(
+        &caller,
+        &Action::ApplyMaintenance {
+            target_node_count: 1,
+        },
+    )?;
+
+    let key = format!("/ucloud/nodes/{node_id}");
+    let mut node: NodeRecord = get_json(state.store(), &key)
+        .await?
+        .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
+    if node.state == NodeState::Revoked {
+        return Err(CtlError::Forbidden("node is revoked".into()));
+    }
+    node.reboot_requested_at = Some(Utc::now());
+    node.reboot_force = req.force;
+    put_json(state.store(), &key, &node).await?;
+    info!(
+        node = %node.hostname,
+        by = %caller.username,
+        force = req.force,
+        reason = ?req.reason,
+        "scheduled coordinated node reboot"
+    );
+    Ok(Json(NodeRebootResponse {
+        node_id: node.node_id,
+        hostname: node.hostname,
+        scheduled: true,
+        force: req.force,
+    }))
+}
+
+async fn get_maintenance_status(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<MaintenanceStatusResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadStatus)?;
+
+    let policy = state.config().maintenance.clone();
+    let now = Utc::now();
+    let maint_state = load_maintenance_state(&state).await?;
+    let active_locks = list_reboot_locks(&state).await?;
+    let nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    let pending_reboot_nodes = nodes
+        .into_iter()
+        .filter(|n| {
+            n.state != NodeState::Revoked
+                && (n.reboot_required || n.reboot_requested_at.is_some())
+        })
+        .map(|n| n.hostname)
+        .collect();
+
+    Ok(Json(MaintenanceStatusResponse {
+        in_window_now: policy.is_in_window(now),
+        policy,
+        state: maint_state,
+        active_locks,
+        pending_reboot_nodes,
+    }))
+}
+
+async fn pause_maintenance(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<PauseMaintenanceRequest>,
+) -> Result<Json<MaintenanceState>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(
+        &caller,
+        &Action::ApplyMaintenance {
+            target_node_count: 1,
+        },
+    )?;
+
+    let maint_state = MaintenanceState {
+        paused: true,
+        pause_reason: Some(
+            req.reason
+                .unwrap_or_else(|| "paused by administrator".to_string()),
+        ),
+        paused_by: Some(caller.username),
+        paused_at: Some(Utc::now()),
+    };
+    put_json(state.store(), MAINTENANCE_STATE_KEY, &maint_state).await?;
+    Ok(Json(maint_state))
+}
+
+async fn resume_maintenance(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<ResumeMaintenanceRequest>,
+) -> Result<Json<MaintenanceState>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(
+        &caller,
+        &Action::ApplyMaintenance {
+            target_node_count: 1,
+        },
+    )?;
+
+    let maint_state = MaintenanceState::default();
+    put_json(state.store(), MAINTENANCE_STATE_KEY, &maint_state).await?;
+    if req.clear_locks {
+        let locks = list_reboot_locks(&state).await?;
+        for lock in locks {
+            let _ = state.store().delete(&lock_key(&lock.node_id)).await;
+        }
+    }
+    Ok(Json(maint_state))
 }
 
 async fn revoke_node(
@@ -1306,6 +1465,7 @@ async fn revoke_node(
         .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
     node.state = NodeState::Revoked;
     put_json(state.store(), &key, &node).await?;
+    let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.refresh_manifest_cache().await?;
 
     Ok(Json(RevokeResponse {
@@ -1674,6 +1834,9 @@ mod tests {
             .json(&NodeHeartbeatRequest {
                 capabilities: NodeCapabilities::default(),
                 k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
             })
             .send()
             .await
@@ -2150,6 +2313,12 @@ mod tests {
             capabilities: NodeCapabilities::default(),
             enrolled_at: now - Duration::minutes(5),
             last_seen: now - Duration::seconds(NODE_LIVENESS_TTL_SECS + 5),
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
         };
         assert_eq!(
             effective_node_state(&stale, now, Some(&self_id)),
@@ -2257,6 +2426,9 @@ mod tests {
             .json(&NodeHeartbeatRequest {
                 capabilities: NodeCapabilities::default(),
                 k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
             })
             .send()
             .await
@@ -2297,22 +2469,6 @@ mod tests {
             created.principal.principal_id
         );
 
-        // Revoking bob must immediately purge his WireGuard peer from manifest.
-        let bad_wg = bob
-            .post(format!("{}/v1/wg/devices", srv.base))
-            .json(&RegisterWgDeviceRequest {
-                device_name: "inject".to_string(),
-                wireguard_pubkey: format!(
-                    "{}\nAllowedIPs = 0.0.0.0/0",
-                    WireGuardKeypair::generate().public_key_b64
-                ),
-                pq_encapsulation_key_b64: None,
-            })
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_wg.status(), reqwest::StatusCode::BAD_REQUEST);
-
         let rev = srv
             .admin
             .post(format!("{}/v1/users/bob/revoke", srv.base))
@@ -2334,5 +2490,134 @@ mod tests {
             .wireguard_peers
             .iter()
             .any(|p| p.node_id == bob_dev.device.device_id));
+    }
+
+    #[test]
+    fn rejects_newline_or_malformed_wireguard_pubkeys() {
+        let kp = WireGuardKeypair::generate();
+        let valid = &kp.public_key_b64;
+        assert!(validate_wg_pubkey(valid).is_ok());
+        assert!(validate_wg_pubkey(&format!(
+            "{valid}\nAllowedIPs = 0.0.0.0/0"
+        ))
+        .is_err());
+        assert!(validate_wg_pubkey("not-32-bytes").is_err());
+    }
+
+    async fn send_reboot_hb(
+        srv: &TestServer,
+        node_id: &NodeId,
+        boot_id: &str,
+        reboot_required: bool,
+    ) -> NodeHeartbeatResponse {
+        srv.admin
+            .post(format!("{}/v1/nodes/{node_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: Some(boot_id.into()),
+                reboot_required,
+                reboot_required_pkgs: vec!["linux-image-generic".into()],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn maintenance_endpoints_enforce_rbac_and_manual_reboot_schedule() {
+        let srv = spawn_test_server().await;
+        let (_created, bob) = enroll_test_developer(&srv, "bob").await;
+        let node0_id = srv.init.bootstrap_bundle.node0_id.clone();
+
+        // Developer may inspect status, but cannot pause or schedule reboots.
+        assert_eq!(
+            bob.get(format!("{}/v1/maintenance", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            bob.post(format!("{}/v1/maintenance/pause", srv.base))
+                .json(&PauseMaintenanceRequest { reason: None })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            bob.post(format!("{}/v1/nodes/{node0_id}/reboot", srv.base))
+                .json(&NodeRebootRequest::default())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        let paused: MaintenanceState = srv
+            .admin
+            .post(format!("{}/v1/maintenance/pause", srv.base))
+            .json(&PauseMaintenanceRequest {
+                reason: Some("deploy freeze".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(paused.paused);
+
+        let sched: NodeRebootResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes/{node0_id}/reboot", srv.base))
+            .json(&NodeRebootRequest {
+                force: false,
+                reason: Some("kernel patch".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sched.scheduled);
+
+        // While paused, non-forced scheduled reboot waits.
+        let hb_paused = send_reboot_hb(&srv, &node0_id, "boot-1", true).await;
+        assert!(!hb_paused.reboot_lease_granted);
+
+        // Resume -> next heartbeat grants the reboot lease!
+        let _: MaintenanceState = srv
+            .admin
+            .post(format!("{}/v1/maintenance/resume", srv.base))
+            .json(&ResumeMaintenanceRequest { clear_locks: false })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let hb_go = send_reboot_hb(&srv, &node0_id, "boot-1", true).await;
+        assert!(hb_go.reboot_lease_granted);
+        assert!(hb_go.reboot_lock_id.is_some());
+
+        let status: MaintenanceStatusResponse = srv
+            .admin
+            .get(format!("{}/v1/maintenance", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status.active_locks.len(), 1);
     }
 }

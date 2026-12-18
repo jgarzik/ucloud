@@ -72,6 +72,49 @@ pub struct NodeRecord {
     pub capabilities: NodeCapabilities,
     pub enrolled_at: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    #[serde(default)]
+    pub reboot_required: bool,
+    #[serde(default)]
+    pub reboot_required_pkgs: Vec<String>,
+    #[serde(default)]
+    pub cordoned: bool,
+    #[serde(default)]
+    pub reboot_requested_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reboot_force: bool,
+}
+
+/// Lifecycle phase of a cluster-coordinated node reboot lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RebootPhase {
+    Draining,
+    Rebooting,
+}
+
+/// Durable per-node reboot lock stored in `ucloud-etcd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebootLockRecord {
+    pub lock_id: String,
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub role: NodeRole,
+    pub phase: RebootPhase,
+    pub pre_reboot_boot_id: Option<String>,
+    pub reason: String,
+    pub acquired_at: DateTime<Utc>,
+    pub reboot_issued_at: Option<DateTime<Utc>>,
+}
+
+/// Cluster-wide maintenance pause and circuit-breaker state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MaintenanceState {
+    pub paused: bool,
+    pub pause_reason: Option<String>,
+    pub paused_by: Option<String>,
+    pub paused_at: Option<DateTime<Utc>>,
 }
 
 /// Registered admin or user workstation WireGuard peer stored in `ucloud-etcd`.

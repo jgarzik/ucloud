@@ -4,8 +4,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
-    HaMode, NodeCapabilities, NodeId, NodeRecord, NodeRole, PolicyConstraints,
-    PrincipalKind, PrincipalRecord, Role, WgDeviceRecord, WireGuardPeer,
+    HaMode, MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId,
+    NodeRecord, NodeRole, PolicyConstraints, PrincipalKind, PrincipalRecord,
+    RebootLockRecord, Role, WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::IssuedCertBundle;
@@ -95,6 +96,12 @@ pub struct NodeJoinResponse {
 pub struct NodeHeartbeatRequest {
     pub capabilities: NodeCapabilities,
     pub k3s_ready: bool,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    #[serde(default)]
+    pub reboot_required: bool,
+    #[serde(default)]
+    pub reboot_required_pkgs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +110,49 @@ pub struct NodeHeartbeatResponse {
     pub wireguard_peers: Vec<WireGuardPeer>,
     #[serde(default)]
     pub peer_psks: BTreeMap<NodeId, String>,
+    #[serde(default)]
+    pub reboot_lease_granted: bool,
+    #[serde(default)]
+    pub reboot_lock_id: Option<String>,
+    #[serde(default)]
+    pub maintenance_policy: Option<MaintenancePolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceStatusResponse {
+    pub policy: MaintenancePolicy,
+    pub in_window_now: bool,
+    pub state: MaintenanceState,
+    pub active_locks: Vec<RebootLockRecord>,
+    pub pending_reboot_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PauseMaintenanceRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResumeMaintenanceRequest {
+    #[serde(default)]
+    pub clear_locks: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NodeRebootRequest {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeRebootResponse {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub scheduled: bool,
+    pub force: bool,
 }
 
 /// Request to commit an Org-Root-signed authoritative Global Manifest update

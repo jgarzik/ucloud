@@ -11,8 +11,10 @@ pub use types::{
     AcmeDirectory, CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
     CreateUserRequest, CreateUserResponse, EnableHaResponse, ErrorResponse,
     HealthResponse, IssueServiceCertRequest, KubeconfigResponse,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeJoinRequest,
-    NodeJoinResponse, RegisterControllerRequest, RegisterControllerResponse,
-    RegisterWgDeviceRequest, RegisterWgDeviceResponse, RevokeResponse,
+    MaintenanceStatusResponse, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    NodeJoinRequest, NodeJoinResponse, NodeRebootRequest, NodeRebootResponse,
+    PauseMaintenanceRequest, RegisterControllerRequest,
+    RegisterControllerResponse, RegisterWgDeviceRequest,
+    RegisterWgDeviceResponse, ResumeMaintenanceRequest, RevokeResponse,
     UpdateManifestRequest, UserEnrollRequest, UserEnrollResponse,
 };

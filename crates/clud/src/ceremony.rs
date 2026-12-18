@@ -719,6 +719,7 @@ fn persist_controller_node_state(
         wireguard_port: payload.config.network.wireguard_port,
         wireguard_private_key: pending.wireguard_private_key.clone(),
         peer_psks,
+        applied_maintenance_policy: Some(payload.config.maintenance.clone()),
     };
     write_file_mode(
         &node_dir.join("state.json"),

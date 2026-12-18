@@ -142,6 +142,7 @@ fn persist_joined_node(
         wireguard_port: bundle.wireguard_port,
         wireguard_private_key: wg_private_key.to_string(),
         peer_psks,
+        applied_maintenance_policy: None,
     };
     write_file_mode(
         &node_dir.join("state.json"),

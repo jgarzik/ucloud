@@ -1,6 +1,7 @@
 pub mod acme;
 pub mod error;
 pub mod k8s;
+pub mod maintenance;
 pub mod server;
 pub mod state;
 pub mod store;

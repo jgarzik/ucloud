@@ -168,10 +168,16 @@ enum Command {
         action: UserCmd,
     },
 
-    /// Add, list, and revoke cluster nodes.
+    /// Add, list, reboot, and revoke cluster nodes.
     Node {
         #[command(subcommand)]
         action: NodeCmd,
+    },
+
+    /// Inspect, pause, and resume coordinated cluster maintenance & reboots.
+    Maintenance {
+        #[command(subcommand)]
+        action: MaintenanceCmd,
     },
 
     /// Issue, renew, list, and revoke X.509 certificates.
@@ -375,8 +381,35 @@ enum NodeCmd {
     },
     /// List registered nodes and their WireGuard mesh IPs.
     List,
+    /// Schedule a coordinated drain + reboot for a node (by hostname or ID).
+    Reboot {
+        /// Node hostname or ID (`nd_...`).
+        node: String,
+        /// Override maintenance pause, PDB drain blocks, or HA quorum checks.
+        #[arg(long)]
+        force: bool,
+        /// Optional human-readable reason for the reboot.
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Revoke a node and remove it from the Global Manifest WireGuard cache.
     Revoke { node_id: String },
+}
+
+#[derive(Subcommand)]
+enum MaintenanceCmd {
+    /// Show maintenance window, pause/circuit-breaker state, and active locks.
+    Status,
+    /// Pause automatic coordinated reboots cluster-wide.
+    Pause {
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Resume automatic coordinated reboots (optionally clearing stuck locks).
+    Resume {
+        #[arg(long)]
+        clear_locks: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -465,22 +498,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             passphrase,
             shares,
         ),
-        Command::Cluster { action } => match action {
-            ClusterCmd::EnableHa {
-                passphrase,
-                shares,
-                yes,
-            } => {
-                ceremony::cmd_cluster_enable_ha(
-                    cli.org.as_deref(),
-                    cli.endpoint,
-                    passphrase,
-                    &shares,
-                    yes,
-                )
-                .await
-            }
-        },
+        Command::Cluster { action } => {
+            dispatch_cluster(action, cli.org.as_deref(), cli.endpoint).await
+        }
         Command::Enroll { invite } => {
             commands::cmd_enroll(&invite, cli.endpoint).await
         }
@@ -504,6 +524,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Node { action } => {
             dispatch_node(action, cli.org, cli.endpoint).await
         }
+        Command::Maintenance { action } => {
+            dispatch_maintenance(action, cli.org.as_deref(), cli.endpoint)
+                .await
+        }
         Command::Cert { action } => {
             dispatch_cert(action, cli.org.as_deref(), cli.endpoint).await
         }
@@ -513,6 +537,25 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 commands::cmd_context_use(&org_name)
             }
         },
+    }
+}
+
+async fn dispatch_cluster(
+    action: ClusterCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        ClusterCmd::EnableHa {
+            passphrase,
+            shares,
+            yes,
+        } => {
+            ceremony::cmd_cluster_enable_ha(
+                org, endpoint, passphrase, &shares, yes,
+            )
+            .await
+        }
     }
 }
 
@@ -684,8 +727,40 @@ async fn dispatch_node(
         NodeCmd::List => {
             commands::cmd_node_list(org.as_deref(), endpoint).await
         }
+        NodeCmd::Reboot {
+            node,
+            force,
+            reason,
+        } => {
+            commands::cmd_node_reboot(
+                org.as_deref(),
+                endpoint,
+                &node,
+                force,
+                reason,
+            )
+            .await
+        }
         NodeCmd::Revoke { node_id } => {
             commands::cmd_node_revoke(org.as_deref(), endpoint, &node_id).await
+        }
+    }
+}
+
+async fn dispatch_maintenance(
+    action: MaintenanceCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        MaintenanceCmd::Status => {
+            commands::cmd_maintenance_status(org, endpoint).await
+        }
+        MaintenanceCmd::Pause { reason } => {
+            commands::cmd_maintenance_pause(org, endpoint, reason).await
+        }
+        MaintenanceCmd::Resume { clear_locks } => {
+            commands::cmd_maintenance_resume(org, endpoint, clear_locks).await
         }
     }
 }

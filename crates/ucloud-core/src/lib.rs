@@ -13,8 +13,9 @@ pub use error::CoreError;
 pub use ids::{ClusterId, NetworkId, NodeId, OrgId, PrincipalId};
 pub use model::{
     ClusterStatus, DiskDevice, EnrollmentTokenRecord, IssuedCertRecord,
-    NodeCapabilities, NodeRecord, NodeRole, NodeState, PrincipalRecord,
-    TokenPurpose, WgDeviceRecord, WireGuardPeer,
+    MaintenanceState, NodeCapabilities, NodeRecord, NodeRole, NodeState,
+    PrincipalRecord, RebootLockRecord, RebootPhase, TokenPurpose,
+    WgDeviceRecord, WireGuardPeer,
 };
 pub use rbac::{
     authorize, Action, CallerIdentity, PolicyConstraints, PrincipalKind, Role,

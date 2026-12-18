@@ -8,7 +8,8 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use tracing::{info, warn};
 use ucloud_core::{
-    DiskDevice, MaintenancePolicy, NodeCapabilities, NodeId, WireGuardPeer,
+    DiskDevice, MaintenancePolicy, NodeCapabilities, NodeId, NodeRole,
+    WireGuardPeer,
 };
 
 /// Firewall parameters for rendering the host's deny-by-default nftables rules.
@@ -41,6 +42,10 @@ pub trait OsDriver: Send + Sync {
     ) -> Result<()>;
     fn install_systemd_unit(&self, name: &str, content: &str) -> Result<()>;
     fn collect_capabilities(&self) -> NodeCapabilities;
+    fn is_k3s_active(&self, role: NodeRole) -> bool;
+    fn read_boot_id(&self) -> Option<String>;
+    fn detect_reboot_required(&self) -> (bool, Vec<String>);
+    fn trigger_reboot(&self) -> Result<()>;
 }
 
 /// Opinionated OS driver for Ubuntu 24.04 LTS.
@@ -183,6 +188,49 @@ impl OsDriver for UbuntuLtsDriver {
             k3s_version,
             disks,
         }
+    }
+
+    fn is_k3s_active(&self, role: NodeRole) -> bool {
+        let unit = match role {
+            NodeRole::Controller => "k3s",
+            NodeRole::Worker => "k3s-agent",
+        };
+        Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn read_boot_id(&self) -> Option<String> {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn detect_reboot_required(&self) -> (bool, Vec<String>) {
+        let required = Path::new("/var/run/reboot-required").exists();
+        if !required {
+            return (false, Vec::new());
+        }
+        let pkgs = std::fs::read_to_string("/var/run/reboot-required.pkgs")
+            .map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (true, pkgs)
+    }
+
+    fn trigger_reboot(&self) -> Result<()> {
+        info!(
+            "reboot lease granted by Cluster 0; initiating systemctl reboot"
+        );
+        run_cmd("systemctl", &["reboot", "--no-block"])?;
+        Ok(())
     }
 }
 

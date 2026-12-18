@@ -690,6 +690,7 @@ fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
         wireguard_port: bundle.config.network.wireguard_port,
         wireguard_private_key: bundle.node0_wg_private_key.clone(),
         peer_psks: BTreeMap::new(),
+        applied_maintenance_policy: Some(bundle.config.maintenance.clone()),
     };
     write_file_mode(
         &node_dir.join("state.json"),

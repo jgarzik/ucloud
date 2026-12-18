@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use chrono::{DateTime, Timelike, Utc};
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +116,51 @@ impl Default for MaintenancePolicy {
             window_utc: "03:00-05:00".to_string(),
             max_concurrent_nodes: 1,
         }
+    }
+}
+
+impl MaintenancePolicy {
+    /// Returns `true` when `now` (UTC) falls inside `self.window_utc`.
+    ///
+    /// Supports `HH:MM-HH:MM` ranges (including midnight-wrapping ranges like
+    /// `23:00-02:00`), `00:00-24:00`, and `"always"`.
+    #[must_use]
+    pub fn is_in_window(&self, now: DateTime<Utc>) -> bool {
+        let w = self.window_utc.trim();
+        if w.eq_ignore_ascii_case("always") || w == "00:00-24:00" {
+            return true;
+        }
+        let Some((start_s, end_s)) = w.split_once('-') else {
+            return false;
+        };
+        let (Some(start), Some(end)) =
+            (parse_hhmm(start_s), parse_hhmm(end_s))
+        else {
+            return false;
+        };
+        let cur = now.hour() * 60 + now.minute();
+        if start == end {
+            return true;
+        }
+        if start < end {
+            cur >= start && cur < end
+        } else {
+            cur >= start || cur < end
+        }
+    }
+}
+
+fn parse_hhmm(raw: &str) -> Option<u32> {
+    let (h_s, m_s) = raw.trim().split_once(':')?;
+    let h: u32 = h_s.parse().ok()?;
+    let m: u32 = m_s.parse().ok()?;
+    if h == 24 && m == 0 {
+        return Some(24 * 60);
+    }
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
     }
 }
 
@@ -388,5 +434,39 @@ mod tests {
         cfg.pki.shamir_threshold = Some(3);
         cfg.pki.shamir_shares = Some(2);
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn maintenance_window_handles_normal_and_midnight_wrap() {
+        use chrono::TimeZone;
+
+        let policy = MaintenancePolicy {
+            window_utc: "03:00-05:00".to_string(),
+            ..MaintenancePolicy::default()
+        };
+        let t_in = Utc.with_ymd_and_hms(2026, 12, 18, 3, 30, 0).unwrap();
+        let t_out = Utc.with_ymd_and_hms(2026, 12, 18, 5, 0, 0).unwrap();
+        assert!(policy.is_in_window(t_in));
+        assert!(!policy.is_in_window(t_out));
+
+        let wrap = MaintenancePolicy {
+            window_utc: "23:00-02:00".to_string(),
+            ..MaintenancePolicy::default()
+        };
+        assert!(wrap.is_in_window(
+            Utc.with_ymd_and_hms(2026, 12, 18, 23, 45, 0).unwrap()
+        ));
+        assert!(wrap.is_in_window(
+            Utc.with_ymd_and_hms(2026, 12, 18, 1, 15, 0).unwrap()
+        ));
+        assert!(!wrap.is_in_window(
+            Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap()
+        ));
+
+        let always = MaintenancePolicy {
+            window_utc: "00:00-24:00".to_string(),
+            ..MaintenancePolicy::default()
+        };
+        assert!(always.is_in_window(t_out));
     }
 }

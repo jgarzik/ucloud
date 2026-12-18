@@ -42,6 +42,7 @@ struct AppStateInner {
     local_node_id: Option<NodeId>,
     local_wg_ip: Ipv4Addr,
     kubeconfig: Option<PathBuf>,
+    maintenance_guard: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -98,6 +99,12 @@ impl AppState {
                 capabilities: NodeCapabilities::default(),
                 enrolled_at: Utc::now(),
                 last_seen: Utc::now(),
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+                cordoned: false,
+                reboot_requested_at: None,
+                reboot_force: false,
             };
             put_json(
                 store.as_ref(),
@@ -129,6 +136,7 @@ impl AppState {
                 local_node_id: Some(bundle.node0_id.clone()),
                 local_wg_ip: bundle.node0_wg_ip,
                 kubeconfig,
+                maintenance_guard: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -180,6 +188,7 @@ impl AppState {
                 local_node_id,
                 local_wg_ip,
                 kubeconfig,
+                maintenance_guard: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -230,6 +239,10 @@ impl AppState {
 
     pub fn kubeconfig(&self) -> Option<&std::path::Path> {
         self.inner.kubeconfig.as_deref()
+    }
+
+    pub fn maintenance_guard(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.maintenance_guard
     }
 
     pub async fn current_manifest(&self) -> Result<GlobalManifest, CtlError> {

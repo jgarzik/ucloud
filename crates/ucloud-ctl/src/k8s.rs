@@ -177,6 +177,81 @@ pub async fn revoke_user_k8s_access(
         .await;
 }
 
+/// Marks a Kubernetes node unschedulable prior to coordinated maintenance.
+pub async fn cordon_k8s_node(
+    kubeconfig: Option<&Path>,
+    hostname: &str,
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["cordon", hostname, "--request-timeout=15s"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+/// Drains evictable workloads off `hostname` while honoring PodDisruptionBudgets
+/// unless `force` is set by an explicit admin override.
+pub async fn drain_k8s_node(
+    kubeconfig: Option<&Path>,
+    hostname: &str,
+    force: bool,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let timeout_arg = format!("--timeout={timeout_secs}s");
+    let mut args = vec![
+        "drain",
+        hostname,
+        "--ignore-daemonsets",
+        "--delete-emptydir-data",
+        &timeout_arg,
+    ];
+    if force {
+        args.push("--force");
+        args.push("--disable-eviction");
+    }
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+/// Marks a Kubernetes node schedulable again after post-reboot health recovery.
+pub async fn uncordon_k8s_node(
+    kubeconfig: Option<&Path>,
+    hostname: &str,
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["uncordon", hostname, "--request-timeout=15s"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 /// Renders a standalone `kubeconfig` YAML pinned to the organization's Root CA.
 pub fn render_kubeconfig_yaml(
     org_name: &str,

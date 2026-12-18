@@ -7,7 +7,9 @@ use dialoguer::Password;
 use ucloud_api::{
     build_pinned_client, CreateNodeRequest, CreateNodeResponse,
     CreateUserRequest, CreateUserResponse, IssueServiceCertRequest,
-    RevokeResponse, UserEnrollRequest, UserEnrollResponse,
+    MaintenanceStatusResponse, NodeRebootRequest, NodeRebootResponse,
+    PauseMaintenanceRequest, ResumeMaintenanceRequest, RevokeResponse,
+    UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
     emit_autoinstall_yaml, emit_bootstrap_script, emit_cloud_init_yaml,
@@ -16,8 +18,9 @@ use ucloud_bundle::{
     BootstrapBundle, UserInviteBundle,
 };
 use ucloud_core::{
-    ClusterConfig, ClusterStatus, IssuedCertRecord, NodeRecord, NodeRole,
-    PolicyConstraints, PrincipalKind, PrincipalRecord, Role,
+    ClusterConfig, ClusterStatus, IssuedCertRecord, MaintenanceState,
+    NodeRecord, NodeRole, PolicyConstraints, PrincipalKind, PrincipalRecord,
+    Role,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
@@ -755,15 +758,146 @@ pub async fn cmd_node_list(
     let client = CluClient::connect(ctx, endpoint).await?;
     let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
     for n in nodes {
+        let reboot_flag = if n.cordoned {
+            "cordoned/rebooting"
+        } else if n.reboot_requested_at.is_some() {
+            "reboot-scheduled"
+        } else if n.reboot_required {
+            "reboot-required"
+        } else {
+            "-"
+        };
         println!(
-            "{:<16} {:<11} {:<9} {:<15} {}",
+            "{:<16} {:<11} {:<9} {:<15} {:<18} {}",
             n.hostname,
             format!("{:?}", n.role).to_lowercase(),
             format!("{:?}", n.state).to_lowercase(),
             n.wireguard_ip,
+            reboot_flag,
             n.node_id
         );
     }
+    Ok(())
+}
+
+pub async fn cmd_node_reboot(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    target: &str,
+    force: bool,
+    reason: Option<String>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let node_id = if target.starts_with("nd_") {
+        target.to_string()
+    } else {
+        let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+        nodes
+            .into_iter()
+            .find(|n| n.hostname == target)
+            .map(|n| n.node_id.to_string())
+            .ok_or_else(|| anyhow::anyhow!("node `{target}` not found"))?
+    };
+    let resp: NodeRebootResponse = client
+        .post_json(
+            &format!("/v1/nodes/{node_id}/reboot"),
+            &NodeRebootRequest { force, reason },
+        )
+        .await?;
+    println!(
+        "Scheduled coordinated reboot for `{}` ({}, force={})",
+        resp.hostname, resp.node_id, resp.force
+    );
+    Ok(())
+}
+
+pub async fn cmd_maintenance_status(
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let st: MaintenanceStatusResponse =
+        client.get_json("/v1/maintenance").await?;
+    println!("Maintenance Policy:");
+    println!("  Unattended upgrades: {}", st.policy.unattended_upgrades);
+    println!("  Auto-reboot:         {}", st.policy.auto_reboot);
+    println!(
+        "  Window (UTC):        {} (active now: {})",
+        st.policy.window_utc, st.in_window_now
+    );
+    println!("  Max concurrent:      {}", st.policy.max_concurrent_nodes);
+    println!("Coordinator State:");
+    println!(
+        "  Paused:              {}",
+        if st.state.paused { "YES" } else { "no" }
+    );
+    if let Some(reason) = &st.state.pause_reason {
+        println!("  Pause reason:        {reason}");
+    }
+    if let Some(by) = &st.state.paused_by {
+        println!("  Paused by:           {by}");
+    }
+    println!("  Active reboot locks: {}", st.active_locks.len());
+    for lock in &st.active_locks {
+        println!(
+            "    - {} ({:?}, phase={:?}, acquired={})",
+            lock.hostname, lock.role, lock.phase, lock.acquired_at
+        );
+    }
+    println!(
+        "  Pending reboot:      {}",
+        if st.pending_reboot_nodes.is_empty() {
+            "none".to_string()
+        } else {
+            st.pending_reboot_nodes.join(", ")
+        }
+    );
+    Ok(())
+}
+
+pub async fn cmd_maintenance_pause(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    reason: Option<String>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let st: MaintenanceState = client
+        .post_json(
+            "/v1/maintenance/pause",
+            &PauseMaintenanceRequest { reason },
+        )
+        .await?;
+    println!(
+        "Paused coordinated cluster maintenance (reason: {})",
+        st.pause_reason.as_deref().unwrap_or("none")
+    );
+    Ok(())
+}
+
+pub async fn cmd_maintenance_resume(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    clear_locks: bool,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let _: MaintenanceState = client
+        .post_json(
+            "/v1/maintenance/resume",
+            &ResumeMaintenanceRequest { clear_locks },
+        )
+        .await?;
+    println!(
+        "Resumed coordinated cluster maintenance{}",
+        if clear_locks {
+            " (cleared active reboot locks)"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }
 

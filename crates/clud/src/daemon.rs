@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use ucloud_api::{
     build_mtls_client, NodeHeartbeatRequest, NodeHeartbeatResponse,
 };
-use ucloud_core::{NodeId, NodeRole};
+use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_manifest::GlobalManifest;
 
 use crate::os::{write_file_mode, OsDriver, UbuntuLtsDriver};
@@ -25,6 +25,8 @@ pub struct NodeStateFile {
     pub wireguard_private_key: String,
     #[serde(default)]
     pub peer_psks: BTreeMap<NodeId, String>,
+    #[serde(default)]
+    pub applied_maintenance_policy: Option<MaintenancePolicy>,
 }
 
 /// Runs the continuous node reconciliation and heartbeat loop.
@@ -70,10 +72,17 @@ async fn heartbeat_once(
     )?;
 
     let capabilities = driver.collect_capabilities();
-    let k3s_ready = capabilities.k3s_version.is_some();
+    let k3s_ready =
+        capabilities.k3s_version.is_some() && driver.is_k3s_active(state.role);
+    let boot_id = driver.read_boot_id();
+    let (reboot_required, reboot_required_pkgs) =
+        driver.detect_reboot_required();
     let req = NodeHeartbeatRequest {
         capabilities,
         k3s_ready,
+        boot_id,
+        reboot_required,
+        reboot_required_pkgs,
     };
 
     for ep in &current_manifest.bootstrap_cache.cluster0_endpoints {
@@ -98,10 +107,23 @@ async fn heartbeat_once(
             || body.manifest.authoritative.revision
                 > current_manifest.authoritative.revision;
 
+        let mut state_dirty = false;
         if psks_changed {
             for (peer_id, psk) in body.peer_psks {
                 state.peer_psks.insert(peer_id, psk);
             }
+            state_dirty = true;
+        }
+
+        if let Some(policy) = body.maintenance_policy {
+            if state.applied_maintenance_policy.as_ref() != Some(&policy) {
+                driver.configure_unattended_upgrades(&policy)?;
+                state.applied_maintenance_policy = Some(policy);
+                state_dirty = true;
+            }
+        }
+
+        if state_dirty {
             write_file_mode(
                 state_path,
                 &serde_json::to_string_pretty(state)?,
@@ -123,6 +145,14 @@ async fn heartbeat_once(
                 &body.wireguard_peers,
                 &state.peer_psks,
             )?;
+        }
+
+        if body.reboot_lease_granted {
+            info!(
+                lock_id = ?body.reboot_lock_id,
+                "received coordinated reboot lease from Cluster 0"
+            );
+            driver.trigger_reboot()?;
         }
         return Ok(());
     }
