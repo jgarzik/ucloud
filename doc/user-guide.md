@@ -41,7 +41,14 @@ If Cluster 0 is behind a local tunnel or non-default endpoint, pass
 clu --endpoint https://127.0.0.1:8443 enroll ./bob.invite
 ```
 
-## Inspect cluster status and your manifest
+## Inspect your identity and cluster status
+
+Check your active local principal, role, namespace, client certificate TTL,
+and WireGuard overlay IP offline:
+
+```bash
+clu whoami
+```
 
 Check Cluster 0 health, active nodes, and Kubernetes status:
 
@@ -61,6 +68,57 @@ Cluster 0:
 ```bash
 clu manifest sync
 ```
+
+## Connect to the private WireGuard fabric
+
+Once enrolled, connect your laptop or desktop to the cluster's private
+WireGuard overlay in one command:
+
+```bash
+clu wg up
+```
+
+What happens under the hood:
+
+1. `clu` generates a local WireGuard X25519 keypair and an ephemeral FIPS 203
+   ML-KEM-1024 keypair on your workstation (private keys never leave your
+   machine).
+2. `clu` registers only the public keys with Cluster 0 over mTLS
+   (`POST /v1/wg/devices`), receives a dedicated overlay IP and ML-KEM-1024
+   preshared key, and writes a split-tunnel `wg-quick` config routing only
+   the cluster's private CIDRs (`wireguard_cidr`, `service_cidr`, `pod_cidr`).
+3. Every Cluster 0 controller reconciles your peer and preshared key onto
+   `wg0` within 5 seconds.
+
+Other WireGuard commands:
+
+```bash
+clu wg config --out ./ucloud.conf   # Write config without running wg-quick
+clu wg status                       # Show overlay IP and live handshake
+clu wg down                         # Disconnect the tunnel
+clu wg list                         # List your registered workstation devices
+clu wg revoke <device-id>           # Revoke a lost laptop immediately
+```
+
+## Access your Kubernetes namespace (`kubectl`)
+
+Every user receives a personal Kubernetes namespace (`u-<username>`) with Pod
+Security `baseline`, `ResourceQuota`, and role-scoped RBAC (`view` for
+viewers, `edit` for developers/operators, `cluster-admin` for admins).
+
+While connected to WireGuard (`clu wg up`), fetch a short-lived (24h)
+`kubeconfig` pinned to your organization's Root CA:
+
+```bash
+clu kubeconfig
+export KUBECONFIG=~/.config/ucloud/contexts/<org>/kubeconfig
+kubectl get pods
+```
+
+Pass `--out ~/.kube/config` to write directly to the default `kubectl`
+location. If your administrator revokes your principal (`clu user revoke`),
+your WireGuard peer and Kubernetes `ServiceAccount` are deleted immediately
+so cached `kubeconfig` tokens stop working at once.
 
 ## Certificate management
 

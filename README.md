@@ -102,18 +102,22 @@ clu node add node2 --role controller --ssh ubuntu@203.0.113.12 \
   --stage-bins target/debug
 ```
 
-### Enroll and issue a service certificate (user)
+### Enroll, connect WireGuard, and deploy (user)
 
 Paste the single-use invite emitted by `clu user add`:
 
 ```bash
 clu enroll 'ucloud-invite-v1:...'
+clu wg up
+clu kubeconfig
 clu cert issue api --dns api.bob.svc.acme.ucloud --out-dir ./certs
 ```
 
-`clu` generates your ECDSA P-384 private key locally (it never leaves your
-workstation) and auto-renews your short-lived client certificate transparently
-over mTLS.
+`clu` generates your ECDSA P-384 and WireGuard private keys locally (they
+never leave your workstation), derives a FIPS 203 ML-KEM-1024 WireGuard
+preshared key with Cluster 0, mints a short-lived Kubernetes `kubeconfig`
+scoped to your namespace (`u-<username>`), and auto-renews your client
+certificate transparently over mTLS.
 
 ## Documentation
 

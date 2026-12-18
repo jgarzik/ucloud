@@ -25,7 +25,9 @@ jobs:
       - name: Run workspace tests (includes shellcheck on emitted scripts)
         run: nice cargo test --workspace
       - name: Validate E2E Python harness syntax
-        run: python3 -m py_compile tests/e2e/run_kvm_e2e.py
+        run: |
+          python3 -m py_compile tests/e2e/run_kvm_e2e.py
+          python3 -m py_compile tests/e2e/run_workstation_e2e.py
       - name: Lint Ansible Stage 2 playbooks
         run: |
           sudo apt-get update -qq

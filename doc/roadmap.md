@@ -10,8 +10,6 @@ bootstrap, HA Raft/k3s controllers, PKI, WireGuard PSKs, and `clu` foundation:
   two or more storage-eligible nodes join.
 - Hardware capability-aware scheduling labels (`clud` GPU and NVMe disk
   discovery mapped onto Kubernetes node labels and taints).
-- Optional workstation WireGuard mode (`clu wg up` / `clu wg down`) for
-  direct private-network access to internal cluster services.
 - Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
   in Global Manifest recovery metadata.
 

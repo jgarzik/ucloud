@@ -186,14 +186,19 @@ What happens under the hood:
    admin CSR locally with `node1`'s `Identity CA`, starts `clud.service`, and
    shreds `/tmp/ucloud-stage/`.
 
-Verify Cluster 0 is active:
+Verify Cluster 0 is active, then connect your admin workstation to WireGuard
+and fetch your `cluster-admin` Kubernetes `kubeconfig`:
 
 ```bash
 clu status
+clu wg up
+clu kubeconfig
 ```
 
-Expected output shows `HA Mode: single-node (1 controller)`, `k3s=ready`, and
-`cert-manager=ready`.
+Expected `clu status` output shows `HA Mode: single-node (1 controller)`,
+`k3s=ready`, and `cert-manager=ready`. Once `clu wg up` is active, `clu` and
+`kubectl` reach Cluster 0 directly over the encrypted WireGuard overlay
+(`10.90.0.1`).
 
 ## Step 4: Add worker nodes (single-node mode)
 
@@ -283,14 +288,30 @@ Built-in roles: `viewer`, `developer`, `maintenance-agent`, `operator`,
 `cluster-admin`, `org-admin`. Only human `org-admin` principals can authorize
 governance updates or run `clu cluster enable-ha`.
 
-List or immediately revoke principals and nodes:
+Re-issue a single-use 24h invite for an existing active user (onboarding a
+second workstation or recovering from an expired client certificate without
+revoking their identity):
+
+```bash
+clu user invite bob --out bob-laptop2.invite
+```
+
+List or immediately revoke principals, workstation WireGuard devices, and
+nodes:
 
 ```bash
 clu user list
 clu user revoke bob
+clu wg list
+clu wg revoke <device-id>
 clu node list
 clu node revoke <node-id>
 ```
+
+Revoking a user cascades immediately across all three layers: mTLS API
+authentication (`401`), all owned workstation WireGuard peers (purged from
+`wg0` on every controller within 5 seconds), and Kubernetes `ServiceAccount`
+bindings (invalidating cached `kubeconfig` tokens immediately).
 
 ## Operations and troubleshooting
 

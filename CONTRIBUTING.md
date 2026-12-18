@@ -34,7 +34,13 @@ verify Raft catch-up and multi-CA recovery):
 
 ```bash
 nice python3 tests/e2e/run_kvm_e2e.py
+nice python3 tests/e2e/run_workstation_e2e.py
 ```
+
+`run_workstation_e2e.py` boots a Cluster 0 controller plus an unjoined Ubuntu
+workstation VM to prove live admin and user `clu wg up` (ML-KEM-1024 PSK),
+`clu kubeconfig` (`kubectl` RBAC isolation over `wg0`), `clu user invite`,
+and triple-layer cascade revocation.
 
 The KVM harness caches the Ubuntu cloud image under `.e2e-cache/` and cleans
 up all temporary disks and QEMU processes on exit or `SIGINT`/`SIGTERM`.

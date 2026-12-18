@@ -427,6 +427,23 @@ async fn enable_ha(
     }))
 }
 
+fn validate_wg_pubkey(pubkey: &str) -> Result<(), CtlError> {
+    if pubkey.contains(char::is_whitespace) {
+        return Err(CtlError::BadRequest(
+            "wireguard_pubkey must not contain whitespace".into(),
+        ));
+    }
+    let decoded = B64.decode(pubkey).map_err(|_| {
+        CtlError::BadRequest("wireguard_pubkey must be valid base64".into())
+    })?;
+    if decoded.len() != 32 {
+        return Err(CtlError::BadRequest(
+            "wireguard_pubkey must decode to 32 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn register_controller(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -435,6 +452,7 @@ async fn register_controller(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::EnableHa)?;
     validate_dns_label(&req.hostname, "hostname")?;
+    validate_wg_pubkey(&req.wireguard_pubkey)?;
 
     let existing_nodes =
         validate_controller_registration(&state, &req).await?;
@@ -886,11 +904,7 @@ async fn register_wg_device(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageOwnWgDevice)?;
     validate_dns_label(&req.device_name, "device_name")?;
-    if req.wireguard_pubkey.trim().is_empty() {
-        return Err(CtlError::BadRequest(
-            "wireguard_pubkey must not be empty".into(),
-        ));
-    }
+    validate_wg_pubkey(&req.wireguard_pubkey)?;
 
     // Reuse an existing active device slot if the same principal re-registers
     // the same device name (e.g. rotating WG keys on the same laptop).
@@ -922,22 +936,12 @@ async fn register_wg_device(
     )
     .await?;
 
-    let pq_psk_ciphertext_b64 = match &req.pq_encapsulation_key_b64 {
-        Some(ek_b64) => {
-            let (ct, psk) = encapsulate_wg_psk(ek_b64)?;
-            let all_nodes: Vec<NodeRecord> =
-                list_json(state.store(), "/ucloud/nodes/").await?;
-            for ctrl in all_nodes.iter().filter(|n| {
-                n.role == NodeRole::Controller && n.state != NodeState::Revoked
-            }) {
-                state
-                    .store_peer_psk(&ctrl.node_id, &device_id, &psk)
-                    .await?;
-            }
-            Some(ct)
-        }
-        None => None,
-    };
+    let pq_psk_ciphertext_b64 = encapsulate_and_store_peer_psk(
+        &state,
+        &device_id,
+        req.pq_encapsulation_key_b64.as_deref(),
+    )
+    .await?;
 
     let manifest = state.refresh_manifest_cache().await?;
     let relay_peers = manifest
@@ -1175,6 +1179,7 @@ async fn join_node(
             "token is not a node join token".into(),
         ));
     };
+    validate_wg_pubkey(&req.wireguard_pubkey)?;
 
     let node_key = format!("/ucloud/nodes/{node_id}");
     let mut node: NodeRecord = get_json(state.store(), &node_key)
@@ -1223,24 +1228,12 @@ async fn join_node(
     )
     .await?;
 
-    let pq_psk_ciphertext_b64 = match &req.pq_encapsulation_key_b64 {
-        Some(ek_b64) => {
-            let (ct, psk) = encapsulate_wg_psk(ek_b64)?;
-            let all_nodes: Vec<NodeRecord> =
-                list_json(state.store(), "/ucloud/nodes/").await?;
-            for ctrl in all_nodes.iter().filter(|n| {
-                n.role == NodeRole::Controller
-                    && n.state != NodeState::Revoked
-                    && n.node_id != node.node_id
-            }) {
-                state
-                    .store_peer_psk(&ctrl.node_id, &node.node_id, &psk)
-                    .await?;
-            }
-            Some(ct)
-        }
-        None => None,
-    };
+    let pq_psk_ciphertext_b64 = encapsulate_and_store_peer_psk(
+        &state,
+        &node.node_id,
+        req.pq_encapsulation_key_b64.as_deref(),
+    )
+    .await?;
 
     let manifest = state.refresh_manifest_cache().await?;
     let k3s_token: String = get_json(state.store(), "/ucloud/k3s_token")
@@ -1427,6 +1420,27 @@ async fn record_issued_cert(
         &rec,
     )
     .await
+}
+
+async fn encapsulate_and_store_peer_psk(
+    state: &AppState,
+    peer_id: &NodeId,
+    ek_b64: Option<&str>,
+) -> Result<Option<String>, CtlError> {
+    let Some(ek_b64) = ek_b64 else {
+        return Ok(None);
+    };
+    let (ct, psk) = encapsulate_wg_psk(ek_b64)?;
+    let all_nodes: Vec<NodeRecord> =
+        list_json(state.store(), "/ucloud/nodes/").await?;
+    for ctrl in all_nodes.iter().filter(|n| {
+        n.role == NodeRole::Controller
+            && n.state != NodeState::Revoked
+            && &n.node_id != peer_id
+    }) {
+        state.store_peer_psk(&ctrl.node_id, peer_id, &psk).await?;
+    }
+    Ok(Some(ct))
 }
 
 #[cfg(test)]
@@ -2284,6 +2298,21 @@ mod tests {
         );
 
         // Revoking bob must immediately purge his WireGuard peer from manifest.
+        let bad_wg = bob
+            .post(format!("{}/v1/wg/devices", srv.base))
+            .json(&RegisterWgDeviceRequest {
+                device_name: "inject".to_string(),
+                wireguard_pubkey: format!(
+                    "{}\nAllowedIPs = 0.0.0.0/0",
+                    WireGuardKeypair::generate().public_key_b64
+                ),
+                pq_encapsulation_key_b64: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_wg.status(), reqwest::StatusCode::BAD_REQUEST);
+
         let rev = srv
             .admin
             .post(format!("{}/v1/users/bob/revoke", srv.base))
