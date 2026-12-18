@@ -3606,7 +3606,7 @@ mod tests {
         let (_created, bob) = enroll_test_developer(&srv, "bob").await;
 
         // Nobody (not even OrgAdmin) may create a user or service cert with
-        // reserved `ucloud-etcd-*` CNs used by etcd `--client-cert-allowed-cn`.
+        // reserved `ucloud-etcd-*` CNs used by etcd `--peer-cert-allowed-cn`.
         let bad_user = srv
             .admin
             .post(format!("{}/v1/users", srv.base))

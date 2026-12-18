@@ -154,7 +154,8 @@ impl DualRootKeypair {
         let _ = writeln!(
             out,
             "Restore offline with:\n  \
-             clu recovery restore --org-name {org_name} --org-id {org_id}"
+             clu recovery restore --org-name {org_name} --org-id {org_id} \\\n  \
+               --config ucloud.toml"
         );
         let _ = writeln!(out, "{:=<76}", "");
         Ok(Zeroizing::new(out))

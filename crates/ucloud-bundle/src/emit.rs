@@ -319,12 +319,16 @@ fn emit_node_join_script_inner(
     let fetch_block = match &source.base_url {
         Some(url) => format!(
             "if [ ! -x /usr/local/bin/clud ]; then\n\
-             \x20 curl -fsSL \"{url}/clud\" -o /usr/local/bin/clud\n\
-             \x20 chmod 0755 /usr/local/bin/clud\n\
+             \x20 tmp_bin=$(mktemp -d)\n\
+             \x20 curl -fsSL \"{url}/clud\" -o \"$tmp_bin/clud\"\n\
+             \x20 curl -fsSL \"{url}/clud.sha256\" -o \"$tmp_bin/clud.sha256\"\n\
+             \x20 (cd \"$tmp_bin\" && sha256sum -c clud.sha256)\n\
+             \x20 install -m 0755 \"$tmp_bin/clud\" /usr/local/bin/clud\n\
+             \x20 rm -rf \"$tmp_bin\"\n\
              fi\n"
         ),
         None => "if [ ! -x /usr/local/bin/clud ]; then\n\
-                  \x20 echo 'ERROR: stage /usr/local/bin/clud first' >&2\n\
+                  \x20 echo 'ERROR: stage /usr/local/bin/clud first (or re-run clu node add with --ssh or --binary-base-url)' >&2\n\
                   \x20 exit 1\n\
                   fi\n"
             .to_string(),
