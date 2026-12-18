@@ -180,7 +180,7 @@ What happens under the hood:
 3. **Stage 2b:** `clu` pushes only public signed certs, the manifest, and
    your admin CSR. `clud apply-controller` configures `nftables` (blocking
    pod access to `169.254.169.254/32`), brings up `wg0` (`10.90.0.1`), starts
-   dedicated `ucloud-etcd` (`2399`/`2400`) and unprivileged `ucloud-ctl`
+   dedicated `ucloud-etcd` (`2479`/`2480`) and unprivileged `ucloud-ctl`
    (`8443`), initializes `k3s` with custom org-chained CAs, deploys
    `cert-manager` wired to `ClusterIssuer/ucloud-ca`, signs your founding
    admin CSR locally with `node1`'s `Identity CA`, starts `clud.service`, and
@@ -260,7 +260,7 @@ clu node add node3 \
 Each secondary controller generates its own per-host `User/Identity CA` and
 `Infrastructure CA` keys locally, has its CSRs signed by your Org Root, joins
 `ucloud-etcd` safely as a Raft learner before automatic promotion to a full
-voting member over `wg0:2399`, joins `k3s server` over `wg0`, and shares
+voting member over `wg0:2479`, joins `k3s server` over `wg0`, and shares
 fresh 256-bit WireGuard preshared keys with peer controllers.
 
 Verify HA quorum:
@@ -367,7 +367,7 @@ Every node runs a persistent deny-by-default `nftables` ruleset
   `8443` (`ucloud-ctl`, controlled by `[network].expose_external_api`),
   optional TCP `80`/`443` (`[network].expose_public_ingress`, default `false`),
   and optional rate-limited break-glass SSH (`22`).
-- **Controller-only overlay ports (`wg0`):** TCP `2399`/`2400` (`ucloud-etcd`,
+- **Controller-only overlay ports (`wg0`):** TCP `2479`/`2480` (`ucloud-etcd`,
   with Raft peer port locked by `--peer-cert-allowed-cn=ucloud-etcd-peer`) and
   TCP `2379`/`2380` (`k3s` etcd) accept traffic strictly from controller
   WireGuard IPs.
@@ -393,7 +393,7 @@ Every node runs a persistent deny-by-default `nftables` ruleset
   in the `cert-manager` namespace) and strict JWS/single-use nonce verification.
 - **Inspect `ucloud-etcd` Raft members:**
   ```bash
-  sudo etcdctl --endpoints=https://127.0.0.1:2399 \
+  sudo etcdctl --endpoints=https://127.0.0.1:2479 \
     --cacert=/var/lib/ucloud/ctl/ca.crt \
     --cert=/var/lib/ucloud/ctl/etcd-client.crt \
     --key=/var/lib/ucloud/ctl/etcd-client.key member list

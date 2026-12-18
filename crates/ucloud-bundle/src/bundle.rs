@@ -164,7 +164,7 @@ pub struct ControllerCsrReport {
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct HaControllerJoinInfo {
     /// Existing `ucloud-etcd` initial-cluster string (e.g.
-    /// `node1=https://10.90.0.1:2400,node2=https://10.90.0.2:2400`).
+    /// `node1=https://10.90.0.1:2480,node2=https://10.90.0.2:2480`).
     pub etcd_initial_cluster: String,
     /// Existing primary `k3s` server URL over `wg0` (e.g. `https://10.90.0.1:6443`).
     pub k3s_server_url: String,

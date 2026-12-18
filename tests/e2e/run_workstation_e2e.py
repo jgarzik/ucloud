@@ -608,10 +608,10 @@ def main() -> int:
         assert deny_wg_rev.returncode != 0, "bob must not revoke alice's WG device"
 
         # Least-privilege wg0 firewall & crypto isolation checks:
-        # Bob's workstation over wg0 MUST be blocked from ucloud-etcd (2399),
+        # Bob's workstation over wg0 MUST be blocked from ucloud-etcd (2479),
         # k3s etcd (2379), kubelet (10250), AND internal ACME (/acme/directory).
         for blocked_port, label in (
-            (2399, "ucloud-etcd"),
+            (2479, "ucloud-etcd"),
             (2379, "k3s-etcd"),
             (10250, "kubelet"),
         ):

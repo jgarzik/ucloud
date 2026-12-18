@@ -64,7 +64,7 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     configure_node0_host(&driver, &bundle)?;
 
     let initial_cluster = format!(
-        "{}=https://{}:2400",
+        "{}=https://{}:2480",
         bundle.config.node0.hostname, bundle.node0_wg_ip
     );
     setup_ucloud_etcd_unit(
@@ -232,10 +232,10 @@ pub fn setup_ucloud_etcd_unit(
          ExecStart=/usr/local/bin/etcd \\\n\
            --name={hostname} \\\n\
            --data-dir=/var/lib/ucloud/etcd/data \\\n\
-           --listen-client-urls=https://127.0.0.1:2399,https://{wg_ip}:2399 \\\n\
-           --advertise-client-urls=https://{wg_ip}:2399 \\\n\
-           --listen-peer-urls=https://{wg_ip}:2400 \\\n\
-           --initial-advertise-peer-urls=https://{wg_ip}:2400 \\\n\
+           --listen-client-urls=https://127.0.0.1:2479,https://{wg_ip}:2479 \\\n\
+           --advertise-client-urls=https://{wg_ip}:2479 \\\n\
+           --listen-peer-urls=https://{wg_ip}:2480 \\\n\
+           --initial-advertise-peer-urls=https://{wg_ip}:2480 \\\n\
            --initial-cluster={cluster} \\\n\
            --initial-cluster-state={state} \\\n\
            --client-cert-auth=true \\\n\
@@ -371,7 +371,7 @@ pub fn install_ucloud_ctl_unit(
          ExecStart=/usr/local/bin/ucloud-ctl serve \\\n\
            --state-dir /var/lib/ucloud/ctl \\\n\
            --listen {bind_addr} \\\n\
-           --etcd-endpoint https://127.0.0.1:2399\n\
+           --etcd-endpoint https://127.0.0.1:2479\n\
          Restart=always\n\
          RestartSec=3\n\
          NoNewPrivileges=yes\n\

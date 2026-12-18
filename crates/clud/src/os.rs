@@ -355,7 +355,7 @@ fn format_port_set(ports: &[u16]) -> String {
 /// Renders a least-privilege, deny-by-default nftables ruleset:
 /// - Public/LAN NICs accept only WireGuard (+ optional external API, public
 ///   ingress 80/443, and rate-limited break-glass SSH).
-/// - On `wg0`, `ucloud-etcd` (2399/2400) and `k3s` etcd (2379/2380) are
+/// - On `wg0`, `ucloud-etcd` (2479/2480) and `k3s` etcd (2379/2380) are
 ///   restricted strictly to controller WireGuard IPs; kubelet (10250) and
 ///   Flannel VXLAN (8472/udp) are restricted strictly to cluster nodes.
 /// - Workstation `wg0` peers can reach only `k3s` (6443), `ucloud-ctl`,
@@ -369,7 +369,7 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
 
     let ctrl_rule = match format_ipv4_set(&spec.controller_wg_ips) {
         Some(set) => format!(
-            "        iifname \"wg0\" ip saddr {set} tcp dport {{ 2379, 2380, 2399, 2400 }} accept\n"
+            "        iifname \"wg0\" ip saddr {set} tcp dport {{ 2379, 2380, 2479, 2480 }} accept\n"
         ),
         None => String::new(),
     };
@@ -657,7 +657,7 @@ mod tests {
         assert!(!rules.contains("iifname \"cni0\" accept"));
         assert!(rules.contains(
             "iifname \"wg0\" ip saddr { 10.90.0.1, 10.90.0.2 } \
-             tcp dport { 2379, 2380, 2399, 2400 } accept"
+             tcp dport { 2379, 2380, 2479, 2480 } accept"
         ));
         assert!(rules.contains(
             "iifname \"wg0\" ip saddr { 10.90.0.1, 10.90.0.2, 10.90.0.3 } \

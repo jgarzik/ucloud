@@ -227,7 +227,7 @@ fn sign_and_write_founding_admin_cert(
 }
 
 async fn wait_for_ha_raft_peer(initial_cluster: &str, self_wg_ip: Ipv4Addr) {
-    let self_marker = format!("{self_wg_ip}:2400");
+    let self_marker = format!("{self_wg_ip}:2480");
     let peer_addrs: Vec<String> = initial_cluster
         .split(',')
         .filter_map(|entry| {
@@ -274,7 +274,7 @@ async fn start_controller_etcd_and_ctl(
         Some(ha) => (ha.etcd_initial_cluster.clone(), "existing"),
         None => (
             format!(
-                "{}=https://{}:2400",
+                "{}=https://{}:2480",
                 payload.hostname, payload.wireguard_ip
             ),
             "new",
@@ -340,7 +340,7 @@ async fn start_controller_etcd_and_ctl(
 }
 
 /// Promotes this controller's newly synced `ucloud-etcd` Raft learner to a full
-/// voting member via any reachable peer over `wg0:2399`.
+/// voting member via any reachable peer over `wg0:2479`.
 async fn promote_etcd_learner(
     initial_cluster: &str,
     self_wg_ip: Ipv4Addr,
@@ -348,7 +348,7 @@ async fn promote_etcd_learner(
     client_cert_pem: &str,
     client_key_pem: &str,
 ) -> Result<()> {
-    let self_peer_url = format!("https://{self_wg_ip}:2400");
+    let self_peer_url = format!("https://{self_wg_ip}:2480");
     let peer_client_eps: Vec<String> = initial_cluster
         .split(',')
         .filter_map(|entry| {
@@ -361,7 +361,7 @@ async fn promote_etcd_learner(
                 .trim_start_matches("http://")
                 .split(':')
                 .next()?;
-            Some(format!("https://{host}:2399"))
+            Some(format!("https://{host}:2479"))
         })
         .collect();
     if peer_client_eps.is_empty() {

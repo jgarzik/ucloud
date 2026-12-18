@@ -638,7 +638,7 @@ async fn register_controller(
         .filter(|n| {
             n.role == NodeRole::Controller && n.state != NodeState::Revoked
         })
-        .map(|n| format!("{}=https://{}:2400", n.hostname, n.wireguard_ip))
+        .map(|n| format!("{}=https://{}:2480", n.hostname, n.wireguard_ip))
         .collect::<Vec<_>>()
         .join(",");
 
@@ -657,7 +657,7 @@ async fn register_controller(
     // Add the new controller to ucloud-etcd as a non-voting Raft learner AFTER
     // all KV writes complete so a 1-node cluster never loses write quorum
     // before the new member starts and syncs its snapshot over wg0.
-    let peer_url = format!("https://{}:2400", new_ctrl.wireguard_ip);
+    let peer_url = format!("https://{}:2480", new_ctrl.wireguard_ip);
     if let Err(err) = state.store().etcd_add_member(&peer_url, true).await {
         let _ = state.store().delete(&node_key).await;
         let _ = state.delete_peer_psks_for_peer(&new_ctrl.node_id).await;
@@ -833,7 +833,7 @@ async fn revoke_controller(
     }
 
     // Remove the controller from ucloud-etcd Raft membership if present.
-    let peer_url = format!("https://{}:2400", node.wireguard_ip);
+    let peer_url = format!("https://{}:2480", node.wireguard_ip);
     if let Ok(members) = state.store().etcd_list_members().await {
         if let Some(m) = members
             .iter()
@@ -3132,7 +3132,7 @@ mod tests {
             .unwrap();
         assert!(reg
             .etcd_initial_cluster
-            .contains("node2=https://10.90.0.2:2400"));
+            .contains("node2=https://10.90.0.2:2480"));
         assert_eq!(reg.peer_psks.len(), 1);
         assert!(reg
             .manifest

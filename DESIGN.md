@@ -15,13 +15,13 @@ host OS ownership from CA and governance authority:
 | Cluster 0 Controller Node(s) (Ubuntu 24.04 LTS, 1 node or 3-node HA)   |
 |                                                                         |
 |  [clud] (root)              OS owner: apt, nftables, wg0, disks, k3s    |
-|  [ucloud-etcd] (unpriv)     Dedicated etcd v3 (2399/2400 mTLS Raft)     |
+|  [ucloud-etcd] (unpriv)     Dedicated etcd v3 (2479/2480 mTLS Raft)     |
 |  [ucloud-ctl]  (unpriv)     mTLS HTTPS/JSON API, per-host CAs, ACME     |
 |  [k3s server]               Isolated embedded etcd + cert-manager       |
 +-------------------------------------------------------------------------+
            ^                                              ^
            | WireGuard wg0 (UDP 51820, ML-KEM-1024 PSK)   | mTLS HTTPS (:8443)
-           | k3s (6443) & ucloud-etcd (2399/2400) on wg0  | pinned to Manifest
+           | k3s (6443) & ucloud-etcd (2479/2480) on wg0  | pinned to Manifest
            v                                              v
 +----------------------------------------+    +---------------------------+
 | Worker Node (Ubuntu 24.04 LTS)         |    | Admin / User Workstation  |
@@ -45,8 +45,8 @@ embedded etcd creates three failure modes:
 3. **Trust boundary:** Separating `ucloud-etcd` isolates org identity and
    revocation state from Kubernetes control-plane compromises.
 
-`ucloud-etcd` runs as an unprivileged systemd unit on ports `2399` (client)
-and `2400` (peer), bound strictly to loopback and `wg0`. `ucloud-ctl` talks to
+`ucloud-etcd` runs as an unprivileged systemd unit on ports `2479` (client)
+and `2480` (peer), bound strictly to loopback and `wg0`. `ucloud-ctl` talks to
 it over mTLS via etcd's native v3 HTTP/JSON gRPC-Gateway (`/v3/kv/*`,
 `/v3/cluster/member/*`), avoiding any `protoc` build dependency.
 
@@ -174,7 +174,7 @@ Once HA is enabled, `clu node add <host> --role controller --ssh ...`:
    new member comes online.
 4. Runs Stage 2b on the new host: brings up `wg0`, starts `ucloud-etcd`
    (`--initial-cluster-state=existing`), promotes the synced Raft learner to a
-   full voting member over `wg0:2399`, starts `ucloud-ctl`, joins `k3s server`
+   full voting member over `wg0:2479`, starts `ucloud-ctl`, joins `k3s server`
    over `wg0`, and enables `clud.service`.
 
 ### User enrollment, renewal, and service certificates
@@ -224,7 +224,7 @@ Once HA is enabled, `clu node add <host> --role controller --ssh ...`:
   (loopback, `wg0`, `pod_cidr`) and reject wildcards and reserved
   control-plane/node hostnames.
 - `nftables` applies a deny-by-default input policy confining `k3s` (`6443`),
-  `ucloud-etcd` (`2399`/`2400`), k3s embedded `etcd` (`2379`/`2380`),
+  `ucloud-etcd` (`2479`/`2480`), k3s embedded `etcd` (`2379`/`2380`),
   `kubelet` (`10250`), and Flannel (`8472/udp`) to `wg0`, and drops pod
   traffic to cloud IMDS (`169.254.169.254/32`) on `cni0` and `flannel.1`.
 - Single-use enrollment and node-join tokens are stored exclusively as

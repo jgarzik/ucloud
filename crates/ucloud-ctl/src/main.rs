@@ -34,7 +34,7 @@ enum Commands {
         listen: SocketAddr,
 
         /// Dedicated `ucloud-etcd` endpoint (omit only with `--in-memory`).
-        #[arg(long, default_value = "https://127.0.0.1:2399")]
+        #[arg(long, default_value = "https://127.0.0.1:2479")]
         etcd_endpoint: String,
 
         /// Optional k3s kubeconfig path for automatic user namespace sync.

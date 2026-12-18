@@ -736,7 +736,7 @@ def main() -> int:
         etcd_members = ssh_exec(
             node1_ssh,
             key_path,
-            "sudo etcdctl --endpoints=https://127.0.0.1:2399 "
+            "sudo etcdctl --endpoints=https://127.0.0.1:2479 "
             "--cacert=/var/lib/ucloud/ctl/ca.crt "
             "--cert=/var/lib/ucloud/ctl/etcd-client.crt "
             "--key=/var/lib/ucloud/ctl/etcd-client.key member list",
