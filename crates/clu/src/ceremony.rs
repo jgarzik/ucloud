@@ -74,7 +74,9 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
 
     let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
         &root_kp,
-        &org_root,
+        &org_root.root_ca_cert_pem,
+        &org_root.org_id,
+        cfg.pki.intermediate_ca_ttl_days,
         &cfg.node0.hostname,
         &csrs.identity_ca_csr_pem,
         &csrs.infra_ca_csr_pem,
@@ -170,26 +172,27 @@ fn resolve_bootstrap_config(
 
 fn sign_controller_sub_cas(
     root_kp: &DualRootKeypair,
-    org_root: &LocalOrgRoot,
+    root_ca_cert_pem: &str,
+    org_id: &OrgId,
+    ttl: u32,
     hostname: &str,
     id_csr_pem: &str,
     infra_csr_pem: &str,
 ) -> Result<(String, String)> {
-    let ttl = org_root.config.pki.intermediate_ca_ttl_days;
     let id_cert = sign_sub_ca_csr(
         root_kp,
-        &org_root.root_ca_cert_pem,
+        root_ca_cert_pem,
         id_csr_pem,
-        &org_root.org_id,
+        org_id,
         &format!("{hostname} User Identity CA"),
         SubCaBranch::Identity,
         ttl,
     )?;
     let infra_cert = sign_sub_ca_csr(
         root_kp,
-        &org_root.root_ca_cert_pem,
+        root_ca_cert_pem,
         infra_csr_pem,
-        &org_root.org_id,
+        org_id,
         &format!("{hostname} Infrastructure CA"),
         SubCaBranch::Infrastructure,
         ttl,
@@ -313,7 +316,8 @@ pub async fn cmd_cluster_enable_ha(
     next_auth.revision += 1;
     next_auth.governance.ha_mode = HaMode::Ha;
 
-    let signers = [(&root_kp, org_root.root_ca_cert_pem.as_str())];
+    let live_root_pem = current.authoritative.root_ca_cert_pem.clone();
+    let signers = [(&root_kp, live_root_pem.as_str())];
     let updated = current.update_authoritative(next_auth, &signers)?;
 
     let resp: EnableHaResponse = client
@@ -398,10 +402,14 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         &opts.hostname,
     )?;
 
+    let live_root_pem = &current.authoritative.root_ca_cert_pem;
+    let live_org_id = &current.authoritative.org_id;
     let node_id = NodeId::new();
     let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
         &root_kp,
-        &org_root,
+        live_root_pem,
+        live_org_id,
+        org_root.config.pki.intermediate_ca_ttl_days,
         &opts.hostname,
         &csrs.identity_ca_csr_pem,
         &csrs.infra_ca_csr_pem,
@@ -409,7 +417,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
     let signed_manifest = append_controller_cas_and_sign(
         &current,
         &root_kp,
-        &org_root.root_ca_cert_pem,
+        live_root_pem,
         &node_id,
         &opts.hostname,
         &id_ca_cert,

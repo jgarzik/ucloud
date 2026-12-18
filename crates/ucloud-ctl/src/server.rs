@@ -523,9 +523,7 @@ async fn assign_controller_psks(
 ) -> Result<BTreeMap<NodeId, String>, CtlError> {
     let mut peer_psks = BTreeMap::new();
     for peer in existing_nodes {
-        if peer.role == NodeRole::Controller
-            && peer.state != NodeState::Revoked
-        {
+        if peer.state != NodeState::Revoked {
             let raw: [u8; 32] = rand::rng().random();
             let psk = B64.encode(raw);
             state

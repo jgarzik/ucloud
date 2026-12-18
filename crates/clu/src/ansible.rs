@@ -65,6 +65,7 @@ pub fn run_stage2_controller_prep(
     org_id: &OrgId,
     hostname: &str,
 ) -> Result<ControllerCsrReport> {
+    ucloud_core::validate_dns_label(hostname, "hostname")?;
     let clud_path = bins_dir.join("clud");
     let ctl_path = bins_dir.join("ucloud-ctl");
     let clud_sha = sha256_file_hex(&clud_path)?;
@@ -91,10 +92,10 @@ pub fn run_stage2_controller_prep(
     let cmd = format!(
         "sudo ansible-playbook -c local -i localhost, \
          {REMOTE_STAGE_DIR}/stage2-controller-prep.yml \
-         -e clud_sha256={clud_sha} \
-         -e ucloud_ctl_sha256={ctl_sha} \
-         -e org_id={org_id} \
-         -e hostname={hostname}"
+         -e clud_sha256='{clud_sha}' \
+         -e ucloud_ctl_sha256='{ctl_sha}' \
+         -e org_id='{org_id}' \
+         -e hostname='{hostname}'"
     );
     ssh_run(ssh, &cmd)?;
 

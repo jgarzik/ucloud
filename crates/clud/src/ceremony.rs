@@ -15,6 +15,7 @@ use ucloud_pki::{
     sign_user_csr, CaMaterial, InfraCertRequest, PqPskKeypair,
     UserCertRequest, WireGuardKeypair,
 };
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::bootstrap::{
     deploy_cert_manager_with_org_ca, ensure_system_user, install_clud_service,
@@ -28,8 +29,9 @@ use crate::os::{
 
 const PENDING_KEYS_PATH: &str = "/var/lib/ucloud/ctl/pending-keys.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct PendingControllerKeys {
+    #[zeroize(skip)]
     org_id: OrgId,
     hostname: String,
     identity_ca_key_pem: String,
