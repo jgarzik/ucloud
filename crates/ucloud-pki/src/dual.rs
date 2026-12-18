@@ -1,5 +1,8 @@
+use std::fmt::Write as _;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use bip39::{Language, Mnemonic};
 use cms::cert::CertificateChoices;
 use cms::content_info::{CmsVersion, ContentInfo};
 use cms::signed_data::{
@@ -8,9 +11,9 @@ use cms::signed_data::{
 use const_oid::db::rfc5911::{ID_DATA, ID_SIGNED_DATA};
 use const_oid::db::rfc5912::{ECDSA_WITH_SHA_384, ID_SHA_384};
 use der::{pem::LineEnding, Decode, DecodePem, Encode, EncodePem};
+use hkdf::Hkdf;
 use ml_dsa::{
-    Generate, KeyInit, Keypair, MlDsa87, Signature as MlDsaSig, SigningKey,
-    B32,
+    KeyInit, Keypair, MlDsa87, Signature as MlDsaSig, SigningKey, B32,
 };
 use p384::ecdsa::{
     DerSignature, SigningKey as P384SigningKey,
@@ -25,11 +28,12 @@ use sha2::{Digest, Sha384};
 use signature::{Signer, Verifier};
 use spki::AlgorithmIdentifierOwned;
 use x509_cert::Certificate;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::PkiError;
 
 const MLDSA_CONTEXT: &[u8] = b"ucloud-cms-mldsa87-v1";
+const HKDF_SALT: &[u8] = b"ucloud-org-root-hkdf-v1";
 
 /// Dual-algorithm public key for the Org Root and governance signers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,38 +45,122 @@ pub struct DualRootPublicKey {
 }
 
 /// Dual-algorithm signing keypair: ECDSA P-384 + FIPS 204 ML-DSA-87.
+///
+/// Deterministically derived via HKDF-SHA384 from a single 32-byte master
+/// seed so one 24-word BIP-39 phrase recovers both classical and post-quantum
+/// Org Root keys offline.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DualRootKeypair {
+    master_seed: [u8; 32],
     p384_pkcs8_pem: String,
     mldsa87_seed: [u8; 32],
 }
 
 impl DualRootKeypair {
     pub fn generate() -> Result<Self, PkiError> {
-        let p384_sk = P384SigningKey::generate();
+        let master_seed: [u8; 32] = rand::rng().random();
+        Self::from_master_seed(master_seed)
+    }
+
+    /// Deterministically derives both P-384 and ML-DSA-87 Org Root keys from
+    /// a 32-byte master seed using HKDF-SHA384.
+    pub fn from_master_seed(master_seed: [u8; 32]) -> Result<Self, PkiError> {
+        let hk = Hkdf::<Sha384>::new(Some(HKDF_SALT), &master_seed);
+
+        let p384_secret = derive_p384_secret(&hk)?;
+        let p384_sk = P384SigningKey::from(p384_secret);
         let p384_pkcs8_pem = p384_sk
             .to_pkcs8_pem(LineEnding::LF)
             .map_err(|e| PkiError::Key(e.to_string()))?
             .to_string();
 
-        let mldsa87_seed: [u8; 32] = rand::rng().random();
+        let mut mldsa87_seed = [0u8; 32];
+        hk.expand(b"ml-dsa-87-seed", &mut mldsa87_seed)
+            .map_err(|e| PkiError::Key(format!("HKDF ML-DSA expand: {e}")))?;
 
         Ok(Self {
+            master_seed,
             p384_pkcs8_pem,
             mldsa87_seed,
         })
     }
 
-    pub fn from_parts(
-        p384_pkcs8_pem: String,
-        mldsa87_seed: [u8; 32],
-    ) -> Result<Self, PkiError> {
-        let _ = P384SigningKey::from_pkcs8_pem(&p384_pkcs8_pem)
-            .map_err(|e| PkiError::Key(e.to_string()))?;
-        Ok(Self {
-            p384_pkcs8_pem,
-            mldsa87_seed,
-        })
+    /// Recovers the exact dual Org Root keypair from a 24-word BIP-39 phrase.
+    pub fn from_mnemonic(phrase: &str) -> Result<Self, PkiError> {
+        let mnemonic =
+            Mnemonic::parse_in_normalized(Language::English, phrase).map_err(
+                |e| PkiError::Key(format!("invalid BIP-39 phrase: {e}")),
+            )?;
+        let entropy = Zeroizing::new(mnemonic.to_entropy());
+        let seed: [u8; 32] = entropy.as_slice().try_into().map_err(|_| {
+            PkiError::Key(
+                "BIP-39 phrase must be 24 words (256-bit seed)".into(),
+            )
+        })?;
+        Self::from_master_seed(seed)
+    }
+
+    /// Encodes the 32-byte master seed as a 24-word BIP-39 English phrase.
+    pub fn to_mnemonic(&self) -> Result<Zeroizing<String>, PkiError> {
+        let mnemonic =
+            Mnemonic::from_entropy_in(Language::English, &self.master_seed)
+                .map_err(|e| PkiError::Key(e.to_string()))?;
+        Ok(Zeroizing::new(mnemonic.to_string()))
+    }
+
+    /// Renders an 80-column printable paper recovery sheet for offline storage.
+    pub fn format_paper_backup(
+        &self,
+        org_name: &str,
+        org_id: &str,
+    ) -> Result<Zeroizing<String>, PkiError> {
+        let phrase = self.to_mnemonic()?;
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        let pub_key = self.public_key()?;
+
+        let mut out = String::new();
+        let _ = writeln!(out, "{:=<76}", "");
+        let _ = writeln!(
+            out,
+            "ULTI-CLOUD ORG ROOT PAPER RECOVERY SHEET (KEEP OFFLINE)"
+        );
+        let _ = writeln!(out, "{:=<76}", "");
+        let _ = writeln!(out, "Organization:  {org_name} ({org_id})");
+        let _ = writeln!(out, "Crypto Suite:  {}", pub_key.suite);
+        let _ = writeln!(
+            out,
+            "Fingerprint:   {}",
+            &pub_key.fingerprint_sha384[..32]
+        );
+        let _ = writeln!(out, "{:-<76}", "");
+        let _ = writeln!(
+            out,
+            "24-Word Recovery Phrase (recovers BOTH P-384 and ML-DSA-87):"
+        );
+        let _ = writeln!(out);
+        for row in 0..12 {
+            let left = words.get(row).copied().unwrap_or("");
+            let right = words.get(row + 12).copied().unwrap_or("");
+            let _ = writeln!(
+                out,
+                "  {:>2}. {:<24}  {:>2}. {}",
+                row + 1,
+                left,
+                row + 13,
+                right
+            );
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Restore offline with: clu recovery restore --org {org_name}"
+        );
+        let _ = writeln!(out, "{:=<76}", "");
+        Ok(Zeroizing::new(out))
+    }
+
+    pub fn master_seed(&self) -> &[u8; 32] {
+        &self.master_seed
     }
 
     pub fn p384_private_key_pem(&self) -> &str {
@@ -449,6 +537,19 @@ pub fn verify_dual_public_key_fingerprint(
     Ok(())
 }
 
+fn derive_p384_secret(hk: &Hkdf<Sha384>) -> Result<p384::SecretKey, PkiError> {
+    let mut scalar_bytes = Zeroizing::new([0u8; 48]);
+    for counter in 0u8..=255 {
+        let info = [b"ecdsa-p384-scalar:".as_slice(), &[counter]].concat();
+        hk.expand(&info, &mut *scalar_bytes)
+            .map_err(|e| PkiError::Key(format!("HKDF P-384 expand: {e}")))?;
+        if let Ok(sk) = p384::SecretKey::from_slice(&*scalar_bytes) {
+            return Ok(sk);
+        }
+    }
+    Err(PkiError::Key("failed to derive valid P-384 scalar".into()))
+}
+
 fn compute_dual_fingerprint(p384_spki_pem: &str, mldsa_vk: &[u8]) -> String {
     let mut hasher = Sha384::new();
     hasher.update(b"ucloud-dual-root-v1:");
@@ -506,5 +607,22 @@ mod tests {
             sign_dual_cms(payload, &[(&k1, &c1), (&k2, &c2), (&k3, &c3)])
                 .unwrap();
         assert_eq!(verify_dual_cms(payload, &sig3, &trusted, 3).unwrap(), 3);
+    }
+
+    #[test]
+    fn bip39_mnemonic_deterministically_recovers_p384_and_mldsa87() {
+        let kp = DualRootKeypair::generate().unwrap();
+        let pub_orig = kp.public_key().unwrap();
+        let phrase = kp.to_mnemonic().unwrap();
+        assert_eq!(phrase.split_whitespace().count(), 24);
+
+        let restored = DualRootKeypair::from_mnemonic(&phrase).unwrap();
+        assert_eq!(restored.public_key().unwrap(), pub_orig);
+        assert_eq!(restored.p384_private_key_pem(), kp.p384_private_key_pem());
+        assert_eq!(restored.mldsa87_seed(), kp.mldsa87_seed());
+
+        let sheet = kp.format_paper_backup("acme", "org_test").unwrap();
+        assert!(sheet.contains("24-Word Recovery Phrase"));
+        assert!(sheet.contains("24."));
     }
 }

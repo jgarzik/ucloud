@@ -6,5 +6,6 @@ pub use canonical::to_canonical_json;
 pub use error::ManifestError;
 pub use manifest::{
     AuthoritativeSection, BootstrapCacheSection, ClusterDirectoryEntry,
-    GlobalManifest, GovernancePolicy, MANIFEST_SCHEMA_VERSION,
+    ControllerCaEntry, GlobalManifest, GovernancePolicy,
+    MANIFEST_SCHEMA_VERSION,
 };

@@ -6,10 +6,12 @@ pub mod recovery;
 pub mod shamir;
 
 pub use ca::{
-    cert_spki_pem, generate_org_pki, generate_p384_csr, issue_infra_cert,
-    issue_user_cert, parse_cert_info, sign_infra_csr, sign_user_csr,
-    verify_cert_signed_by, CaMaterial, InfraCertRequest, IssuedCertBundle,
-    K3sCaBundle, OrgPkiBootstrap, UserCertRequest, VerifiedCertInfo,
+    cert_spki_pem, generate_k3s_cas_from_infra, generate_org_pki,
+    generate_p384_csr, generate_self_signed_root_ca, generate_sub_ca_csr,
+    issue_infra_cert, issue_user_cert, parse_cert_info, sign_infra_csr,
+    sign_sub_ca_csr, sign_user_csr, verify_cert_signed_by, CaMaterial,
+    InfraCertRequest, IssuedCertBundle, K3sCaBundle, OrgPkiBootstrap,
+    SubCaBranch, UserCertRequest, VerifiedCertInfo,
 };
 pub use dual::{
     sign_dual_cms, sign_p384_cms, verify_dual_cms,

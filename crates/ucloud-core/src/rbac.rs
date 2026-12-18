@@ -113,6 +113,7 @@ pub enum Action {
     ManageNodes,
     ApplyMaintenance { target_node_count: u16 },
     UpdateManifestCache,
+    EnableHa,
     UpdateGovernance,
 }
 
@@ -168,14 +169,14 @@ pub fn authorize(
             Role::ClusterAdmin,
             "update manifest bootstrap cache",
         ),
-        Action::UpdateGovernance => {
+        Action::EnableHa | Action::UpdateGovernance => {
             if caller.role == Role::OrgAdmin
                 && caller.kind == PrincipalKind::Human
             {
                 Ok(())
             } else {
                 Err(CoreError::Unauthorized(
-                    "governance updates require human org-admin approval"
+                    "HA and governance updates require human org-admin approval"
                         .to_string(),
                 ))
             }

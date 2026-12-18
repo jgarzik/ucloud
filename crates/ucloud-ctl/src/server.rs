@@ -298,6 +298,20 @@ async fn get_status(
 
     let ready_nodes =
         nodes.iter().filter(|n| n.state == NodeState::Ready).count();
+    let controller_nodes = nodes
+        .iter()
+        .filter(|n| {
+            n.role == ucloud_core::NodeRole::Controller
+                && n.state != NodeState::Revoked
+        })
+        .count();
+    let ready_controllers = nodes
+        .iter()
+        .filter(|n| {
+            n.role == ucloud_core::NodeRole::Controller
+                && n.state == NodeState::Ready
+        })
+        .count();
     let active_certs = certs.iter().filter(|c| c.revoked_at.is_none()).count();
     let (k3s_healthy, cert_manager_ready) =
         probe_k8s_health(state.kubeconfig()).await;
@@ -307,6 +321,9 @@ async fn get_status(
         org_name: manifest.authoritative.org_name,
         org_domain: manifest.authoritative.org_domain,
         cluster_id: manifest.authoritative.cluster0_id,
+        ha_mode: manifest.authoritative.governance.ha_mode,
+        controller_nodes,
+        ready_controllers,
         manifest_authoritative_rev: manifest.authoritative.revision,
         manifest_cache_rev: manifest.bootstrap_cache.revision,
         total_nodes: nodes.len(),

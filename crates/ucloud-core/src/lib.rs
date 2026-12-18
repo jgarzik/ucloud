@@ -5,7 +5,7 @@ pub mod model;
 pub mod rbac;
 
 pub use config::{
-    validate_dns_label, BootstrapDelivery, ClusterConfig, HostOs,
+    validate_dns_label, BootstrapDelivery, ClusterConfig, HaMode, HostOs,
     MaintenancePolicy, NetworkConfig, Node0Config, PkiPolicy, StorageConfig,
     UserQuotaDefaults,
 };

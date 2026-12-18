@@ -140,12 +140,39 @@ impl Default for UserQuotaDefaults {
     }
 }
 
+/// Cluster 0 availability mode.
+///
+/// Clusters always bootstrap in `SingleNode` mode. Flipping to `Ha` is a
+/// permanent one-way transition via `clu cluster enable-ha`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum HaMode {
+    #[default]
+    SingleNode,
+    Ha,
+}
+
+impl std::fmt::Display for HaMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SingleNode => f.write_str("single-node"),
+            Self::Ha => f.write_str("ha"),
+        }
+    }
+}
+
 /// Initial Cluster 0 controller node parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node0Config {
     pub hostname: String,
     pub endpoint: String,
     pub ssh_user: String,
+    /// Optional SSH public key to inject in Stage-1 cloud-init. Leave unset
+    /// on OVH/AWS/Hetzner where the vendor injects your SSH key into `ubuntu`.
+    #[serde(default)]
+    pub ssh_pubkey: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub delivery: BootstrapDelivery,
     pub host_os: HostOs,
@@ -154,9 +181,10 @@ pub struct Node0Config {
 impl Default for Node0Config {
     fn default() -> Self {
         Self {
-            hostname: "c0-node0".to_string(),
+            hostname: "node1".to_string(),
             endpoint: "192.168.77.10".to_string(),
             ssh_user: "ubuntu".to_string(),
+            ssh_pubkey: None,
             keep_breakglass_ssh: true,
             delivery: BootstrapDelivery::CloudInit,
             host_os: HostOs::Ubuntu2404Lts,

@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use ucloud_core::{ClusterId, NetworkId, OrgId, WireGuardPeer};
+use ucloud_core::{
+    ClusterId, HaMode, NetworkId, NodeId, OrgId, WireGuardPeer,
+};
 use ucloud_pki::{
     cert_spki_pem, parse_cert_info, sign_dual_cms, sign_p384_cms,
     verify_cert_signed_by, verify_dual_cms,
@@ -20,6 +22,9 @@ pub struct GovernancePolicy {
     pub crypto_suite: String,
     pub allow_agent_governance: bool,
     pub recovery_independent_of_cluster0: bool,
+    /// Cluster 0 availability mode (one-way switch: `SingleNode` -> `Ha`).
+    #[serde(default)]
+    pub ha_mode: HaMode,
 }
 
 impl Default for GovernancePolicy {
@@ -29,8 +34,18 @@ impl Default for GovernancePolicy {
             crypto_suite: "ecdsa-p384+ml-dsa-87".to_string(),
             allow_agent_governance: false,
             recovery_independent_of_cluster0: true,
+            ha_mode: HaMode::SingleNode,
         }
     }
+}
+
+/// Per-controller online issuing CA entry for HA Cluster 0 controllers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerCaEntry {
+    pub controller_node_id: NodeId,
+    pub hostname: String,
+    pub cert_pem: String,
+    pub revoked: bool,
 }
 
 /// Rarely changing authoritative root of trust for the entire organization.
@@ -48,9 +63,39 @@ pub struct AuthoritativeSection {
     pub root_ca_cert_pem: String,
     pub identity_ca_cert_pem: String,
     pub infra_ca_cert_pem: String,
+    /// Additional HA controller User/Identity CAs (surgically revocable).
+    #[serde(default)]
+    pub extra_identity_cas: Vec<ControllerCaEntry>,
+    /// Additional HA controller Infrastructure CAs (surgically revocable).
+    #[serde(default)]
+    pub extra_infra_cas: Vec<ControllerCaEntry>,
     pub founding_admins: Vec<String>,
     pub governance: GovernancePolicy,
     pub issued_at: DateTime<Utc>,
+}
+
+impl AuthoritativeSection {
+    /// Returns all active (non-revoked) User/Identity CA certificates.
+    pub fn active_identity_ca_pems(&self) -> Vec<&str> {
+        let mut out = vec![self.identity_ca_cert_pem.as_str()];
+        for entry in &self.extra_identity_cas {
+            if !entry.revoked {
+                out.push(entry.cert_pem.as_str());
+            }
+        }
+        out
+    }
+
+    /// Returns all active (non-revoked) Infrastructure CA certificates.
+    pub fn active_infra_ca_pems(&self) -> Vec<&str> {
+        let mut out = vec![self.infra_ca_cert_pem.as_str()];
+        for entry in &self.extra_infra_cas {
+            if !entry.revoked {
+                out.push(entry.cert_pem.as_str());
+            }
+        }
+        out
+    }
 }
 
 /// Directory entry for a federated cluster.
@@ -151,6 +196,32 @@ impl GlobalManifest {
         Ok(updated)
     }
 
+    /// Updates and re-signs the Authoritative section using the offline Org
+    /// Root (e.g. enabling HA or enrolling an additional HA controller CA).
+    pub fn update_authoritative(
+        &self,
+        next_auth: AuthoritativeSection,
+        root_signers: &[(&DualRootKeypair, &str)],
+    ) -> Result<Self, ManifestError> {
+        if next_auth.revision <= self.authoritative.revision {
+            return Err(ManifestError::Downgrade(format!(
+                "new authoritative revision {} must exceed {}",
+                next_auth.revision, self.authoritative.revision
+            )));
+        }
+        let auth_bytes = to_canonical_json(&next_auth)?;
+        let authoritative_signature =
+            sign_dual_cms(auth_bytes.as_bytes(), root_signers)?;
+        let updated = Self {
+            authoritative: next_auth,
+            authoritative_signature,
+            bootstrap_cache: self.bootstrap_cache.clone(),
+            bootstrap_cache_signature: self.bootstrap_cache_signature.clone(),
+        };
+        self.verify_update(&updated)?;
+        Ok(updated)
+    }
+
     /// Verifies both sections, CA chains, and cross-section org binding.
     pub fn verify(&self) -> Result<(), ManifestError> {
         if self.authoritative.schema_version != MANIFEST_SCHEMA_VERSION {
@@ -201,32 +272,45 @@ impl GlobalManifest {
                 .max(1),
         )?;
 
-        // 2. Verify functional intermediate CAs chain directly to Org Root CA.
-        verify_cert_signed_by(
-            &self.authoritative.identity_ca_cert_pem,
-            &self.authoritative.root_ca_cert_pem,
-        )?;
-        verify_cert_signed_by(
-            &self.authoritative.infra_ca_cert_pem,
-            &self.authoritative.root_ca_cert_pem,
-        )?;
+        // 2. Verify all active functional intermediate CAs chain directly to
+        //    the Org Root CA.
+        for id_ca in self.authoritative.active_identity_ca_pems() {
+            verify_cert_signed_by(
+                id_ca,
+                &self.authoritative.root_ca_cert_pem,
+            )?;
+        }
+        for infra_ca in self.authoritative.active_infra_ca_pems() {
+            verify_cert_signed_by(
+                infra_ca,
+                &self.authoritative.root_ca_cert_pem,
+            )?;
+        }
 
-        // 3. Verify Bootstrap Cache signer cert chains to Infrastructure CA
-        //    AND specifically identifies Cluster 0's controller.
-        verify_cert_signed_by(
-            &self.bootstrap_cache_signature.signer_cert_pem,
-            &self.authoritative.infra_ca_cert_pem,
-        )?;
-        let signer_info =
-            parse_cert_info(&self.bootstrap_cache_signature.signer_cert_pem)?;
-        let expected_spiffe = format!(
-            "spiffe://{}/controller/cluster-0",
-            self.authoritative.org_id
-        );
-        if signer_info.spiffe_uri.as_deref() != Some(expected_spiffe.as_str())
-        {
+        // 3. Verify Bootstrap Cache signer cert chains to an active
+        //    Infrastructure CA AND identifies a Cluster 0 controller.
+        let signer_pem = &self.bootstrap_cache_signature.signer_cert_pem;
+        let signed_by_active_infra = self
+            .authoritative
+            .active_infra_ca_pems()
+            .into_iter()
+            .any(|ca| verify_cert_signed_by(signer_pem, ca).is_ok());
+        if !signed_by_active_infra {
+            return Err(ManifestError::Verification(
+                "bootstrap cache signer does not chain to an active Infra CA"
+                    .into(),
+            ));
+        }
+        let signer_info = parse_cert_info(signer_pem)?;
+        let spiffe_prefix =
+            format!("spiffe://{}/controller/", self.authoritative.org_id);
+        let valid_controller_spiffe = signer_info
+            .spiffe_uri
+            .as_deref()
+            .is_some_and(|u| u.starts_with(&spiffe_prefix));
+        if !valid_controller_spiffe {
             return Err(ManifestError::Verification(format!(
-                "bootstrap cache must be signed by `{expected_spiffe}`"
+                "bootstrap cache must be signed by `{spiffe_prefix}*`"
             )));
         }
         let cache_bytes = to_canonical_json(&self.bootstrap_cache)?;
@@ -258,6 +342,14 @@ impl GlobalManifest {
                     .into(),
             ));
         }
+        if self.authoritative.governance.ha_mode == HaMode::Ha
+            && candidate.authoritative.governance.ha_mode == HaMode::SingleNode
+        {
+            return Err(ManifestError::Downgrade(
+                "HA mode is a one-way switch and cannot revert to single-node"
+                    .into(),
+            ));
+        }
         if candidate.authoritative.revision < self.authoritative.revision {
             return Err(ManifestError::Downgrade(format!(
                 "authoritative revision regressed from {} to {}",
@@ -274,14 +366,16 @@ impl GlobalManifest {
         Ok(())
     }
 
-    /// Returns the combined PEM trust store (Root CA + Identity CA + Infra CA).
+    /// Returns the combined PEM trust store (Root CA + all active CAs).
     pub fn ca_bundle_pem(&self) -> String {
-        format!(
-            "{}{}{}",
-            self.authoritative.root_ca_cert_pem,
-            self.authoritative.identity_ca_cert_pem,
-            self.authoritative.infra_ca_cert_pem
-        )
+        let mut out = self.authoritative.root_ca_cert_pem.clone();
+        for ca in self.authoritative.active_identity_ca_pems() {
+            out.push_str(ca);
+        }
+        for ca in self.authoritative.active_infra_ca_pems() {
+            out.push_str(ca);
+        }
+        out
     }
 
     pub fn to_pretty_json(&self) -> Result<String, ManifestError> {
@@ -342,6 +436,8 @@ mod tests {
             root_ca_cert_pem: pki.root_ca_cert_pem.clone(),
             identity_ca_cert_pem: pki.identity_ca.cert_pem.clone(),
             infra_ca_cert_pem: pki.infra_ca.cert_pem.clone(),
+            extra_identity_cas: vec![],
+            extra_infra_cas: vec![],
             founding_admins: vec!["alice".to_string()],
             governance: GovernancePolicy::default(),
             issued_at: Utc::now(),
@@ -449,6 +545,8 @@ mod tests {
             root_ca_cert_pem: pki.root_ca_cert_pem.clone(),
             identity_ca_cert_pem: pki.identity_ca.cert_pem.clone(),
             infra_ca_cert_pem: pki.infra_ca.cert_pem.clone(),
+            extra_identity_cas: vec![],
+            extra_infra_cas: vec![],
             founding_admins: vec!["alice".to_string()],
             governance: GovernancePolicy::default(),
             issued_at: Utc::now(),

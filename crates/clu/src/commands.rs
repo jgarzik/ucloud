@@ -263,6 +263,25 @@ pub async fn cmd_status(
     println!("Organization: {} ({})", st.org_name, st.org_domain);
     println!("Org ID:       {}", st.org_id);
     println!("Cluster 0 ID: {}", st.cluster_id);
+    let ha_note = match st.ha_mode {
+        ucloud_core::HaMode::SingleNode => {
+            format!("single-node ({} controller)", st.ready_controllers)
+        }
+        ucloud_core::HaMode::Ha => {
+            let quorum_ok =
+                st.ready_controllers * 2 > st.controller_nodes.max(1);
+            let health = if quorum_ok {
+                "quorum healthy"
+            } else {
+                "DEGRADED"
+            };
+            format!(
+                "ha ({}/{} controllers ready, {health})",
+                st.ready_controllers, st.controller_nodes
+            )
+        }
+    };
+    println!("HA Mode:      {ha_note}");
     println!(
         "Manifest:     authoritative rev {} / bootstrap cache rev {}",
         st.manifest_authoritative_rev, st.manifest_cache_rev

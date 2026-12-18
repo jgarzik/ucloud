@@ -4,8 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ClusterId, NodeId, OrgId, PolicyConstraints, PrincipalId, PrincipalKind,
-    Role,
+    ClusterId, HaMode, NodeId, OrgId, PolicyConstraints, PrincipalId,
+    PrincipalKind, Role,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +136,9 @@ pub struct ClusterStatus {
     pub org_name: String,
     pub org_domain: String,
     pub cluster_id: ClusterId,
+    pub ha_mode: HaMode,
+    pub controller_nodes: usize,
+    pub ready_controllers: usize,
     pub manifest_authoritative_rev: u64,
     pub manifest_cache_rev: u64,
     pub total_nodes: usize,

@@ -157,8 +157,13 @@ pub fn init_organization(
     let node0_wg_ip = config.node0_wireguard_ip()?;
 
     let pki = generate_org_pki(&org_id, &config.org_name, &config.pki)?;
-    let (recovery_kit, shamir_shares) =
-        seal_recovery(config, &pki.root_keypair, recovery_passphrase)?;
+    let (recovery_kit, shamir_shares) = seal_recovery(
+        config,
+        &org_id,
+        &pki.root_ca_cert_pem,
+        &pki.root_keypair,
+        recovery_passphrase,
+    )?;
 
     let wg_kp = WireGuardKeypair::generate();
     let certs =
@@ -358,6 +363,8 @@ fn build_initial_manifest(
         root_ca_cert_pem: pki.root_ca_cert_pem.clone(),
         identity_ca_cert_pem: pki.identity_ca.cert_pem.clone(),
         infra_ca_cert_pem: pki.infra_ca.cert_pem.clone(),
+        extra_identity_cas: vec![],
+        extra_infra_cas: vec![],
         founding_admins: vec![config.admin_username.clone()],
         governance: GovernancePolicy::default(),
         issued_at: Utc::now(),
@@ -405,14 +412,22 @@ fn build_initial_manifest(
 
 fn seal_recovery(
     config: &ClusterConfig,
+    org_id: &OrgId,
+    root_ca_cert_pem: &str,
     root: &ucloud_pki::DualRootKeypair,
     passphrase: Option<&str>,
 ) -> Result<(RecoveryKit, Vec<String>), BundleError> {
     if let (Some(t), Some(n)) =
         (config.pki.shamir_threshold, config.pki.shamir_shares)
     {
-        let (kit, shares) =
-            RecoveryKit::seal_with_shamir(&config.org_name, root, t, n)?;
+        let (kit, shares) = RecoveryKit::seal_with_shamir(
+            org_id,
+            &config.org_name,
+            root_ca_cert_pem,
+            root,
+            t,
+            n,
+        )?;
         return Ok((kit, shares));
     }
     let pass = passphrase.ok_or_else(|| {
@@ -421,6 +436,12 @@ fn seal_recovery(
                 .into(),
         )
     })?;
-    let kit = RecoveryKit::seal_with_passphrase(&config.org_name, root, pass)?;
+    let kit = RecoveryKit::seal_with_passphrase(
+        org_id,
+        &config.org_name,
+        root_ca_cert_pem,
+        root,
+        pass,
+    )?;
     Ok((kit, Vec::new()))
 }

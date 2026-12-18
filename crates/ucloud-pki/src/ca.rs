@@ -73,6 +73,111 @@ pub struct VerifiedCertInfo {
     pub serial_hex: String,
 }
 
+/// Generates the self-signed offline Org Root X.509 CA certificate from a
+/// deterministic `DualRootKeypair` during Wave 1 (`clu init`).
+pub fn generate_self_signed_root_ca(
+    root_keypair: &DualRootKeypair,
+    org_id: &OrgId,
+    org_name: &str,
+    ttl_days: u32,
+) -> Result<String, PkiError> {
+    let root_rcgen_key =
+        KeyPair::from_pem(root_keypair.p384_private_key_pem())
+            .map_err(|e| PkiError::Key(e.to_string()))?;
+    let mut root_params =
+        ca_params(&format!("{org_name} Org Root CA"), org_id, 2, ttl_days);
+    root_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let root_cert = root_params
+        .self_signed(&root_rcgen_key)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    Ok(root_cert.pem())
+}
+
+/// Functional branch for a server-generated online intermediate CA CSR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubCaBranch {
+    Identity,
+    Infrastructure,
+}
+
+/// Generates a P-384 sub-CA private key and PKCS#10 CSR locally on a
+/// controller node (private key NEVER leaves the server).
+pub fn generate_sub_ca_csr(
+    common_name: &str,
+    org_id: &OrgId,
+) -> Result<(String, String), PkiError> {
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name);
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, format!("ucloud:org:{org_id}"));
+    let csr = params
+        .serialize_request(&key_pair)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let csr_pem = csr
+        .pem()
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    Ok((csr_pem, key_pair.serialize_pem()))
+}
+
+/// Signs a controller-generated Identity or Infrastructure CA CSR using the
+/// offline Org Root keypair on the admin's workstation.
+pub fn sign_sub_ca_csr(
+    root_keypair: &DualRootKeypair,
+    root_ca_cert_pem: &str,
+    csr_pem: &str,
+    org_id: &OrgId,
+    common_name: &str,
+    branch: SubCaBranch,
+    ttl_days: u32,
+) -> Result<String, PkiError> {
+    let root_kp = KeyPair::from_pem(root_keypair.p384_private_key_pem())
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let issuer = Issuer::from_ca_cert_pem(root_ca_cert_pem, root_kp)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+    let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let (path_len, ekus) = match branch {
+        SubCaBranch::Identity => {
+            (0, vec![ExtendedKeyUsagePurpose::ClientAuth])
+        }
+        SubCaBranch::Infrastructure => (
+            1,
+            vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+        ),
+    };
+    csr.params = ca_params(common_name, org_id, path_len, ttl_days);
+    csr.params.extended_key_usages = ekus;
+    let cert = csr
+        .signed_by(&issuer)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    Ok(cert.pem())
+}
+
+/// Generates k3s's 5 internal CAs + SEC1 `service.key` locally on a controller
+/// node chained under its server-generated Infrastructure CA.
+pub fn generate_k3s_cas_from_infra(
+    infra_ca: &CaMaterial,
+    org_id: &OrgId,
+    org_name: &str,
+    ttl_days: u32,
+) -> Result<K3sCaBundle, PkiError> {
+    let infra_issuer = issuer_from_material(infra_ca)?;
+    generate_k3s_cas(&infra_issuer, org_id, org_name, ttl_days)
+}
+
 /// Generates the full 2-branch functional PKI hierarchy for a new organization.
 pub fn generate_org_pki(
     org_id: &OrgId,
