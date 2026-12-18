@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::Ipv4Addr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use rand::RngExt;
@@ -13,7 +15,10 @@ use ucloud_core::{
     PrincipalRecord, Role, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
-use ucloud_pki::{CaMaterial, IssuedCertBundle};
+use ucloud_pki::{
+    cert_needs_renewal, issue_infra_cert, parse_cert_info, CaMaterial,
+    InfraCertRequest, IssuedCertBundle,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::store::{
@@ -38,7 +43,11 @@ pub struct AppState {
 
 struct AppStateInner {
     store: Arc<dyn StateStore>,
-    keys: ControllerKeys,
+    identity_ca: CaMaterial,
+    infra_ca: CaMaterial,
+    root_ca_cert_pem: String,
+    controller_cert: RwLock<IssuedCertBundle>,
+    keys_path: RwLock<Option<PathBuf>>,
     config: ClusterConfig,
     org_id: OrgId,
     cluster0_id: ClusterId,
@@ -65,21 +74,18 @@ impl AppState {
             seed_initial_store(store.as_ref(), bundle, &cluster0_id).await?;
         }
 
-        let keys = ControllerKeys {
-            identity_ca: bundle.identity_ca.clone(),
-            infra_ca: bundle.infra_ca.clone(),
-            controller_cert: bundle.controller_cert.clone(),
-            root_ca_cert_pem: bundle
-                .manifest
-                .authoritative
-                .root_ca_cert_pem
-                .clone(),
-        };
-
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 store,
-                keys,
+                identity_ca: bundle.identity_ca.clone(),
+                infra_ca: bundle.infra_ca.clone(),
+                root_ca_cert_pem: bundle
+                    .manifest
+                    .authoritative
+                    .root_ca_cert_pem
+                    .clone(),
+                controller_cert: RwLock::new(bundle.controller_cert.clone()),
+                keys_path: RwLock::new(None),
                 config: bundle.config.clone(),
                 org_id,
                 cluster0_id,
@@ -131,7 +137,11 @@ impl AppState {
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 store,
-                keys,
+                identity_ca: keys.identity_ca.clone(),
+                infra_ca: keys.infra_ca.clone(),
+                root_ca_cert_pem: keys.root_ca_cert_pem.clone(),
+                controller_cert: RwLock::new(keys.controller_cert.clone()),
+                keys_path: RwLock::new(None),
                 config,
                 org_id,
                 cluster0_id: manifest.authoritative.cluster0_id,
@@ -172,20 +182,92 @@ impl AppState {
         self.inner.local_wg_ip
     }
 
+    pub fn set_keys_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.inner.keys_path.write() {
+            *guard = Some(path);
+        }
+    }
+
     pub fn identity_ca(&self) -> &CaMaterial {
-        &self.inner.keys.identity_ca
+        &self.inner.identity_ca
     }
 
     pub fn infra_ca(&self) -> &CaMaterial {
-        &self.inner.keys.infra_ca
+        &self.inner.infra_ca
     }
 
-    pub fn controller_cert(&self) -> &IssuedCertBundle {
-        &self.inner.keys.controller_cert
+    pub fn controller_cert(&self) -> IssuedCertBundle {
+        self.inner
+            .controller_cert
+            .read()
+            .expect("controller_cert lock poisoned")
+            .clone()
+    }
+
+    /// Proactively rotates this controller's own TLS server certificate at
+    /// half-lifetime using its local Infrastructure CA, persisting the new
+    /// cert/key atomically to `controller-keys.json` if configured.
+    pub fn rotate_controller_cert_if_needed(&self) -> Result<bool, CtlError> {
+        let current = self.controller_cert();
+        if !cert_needs_renewal(&current.cert_pem, Utc::now()) {
+            return Ok(false);
+        }
+        let _ = self.rotate_controller_cert()?;
+        Ok(true)
+    }
+
+    /// Unconditionally rotates the controller's TLS server certificate,
+    /// preserving its CN, SPIFFE URI, DNS SANs, and IP SANs.
+    pub fn rotate_controller_cert(
+        &self,
+    ) -> Result<IssuedCertBundle, CtlError> {
+        let current = self.controller_cert();
+        let info = parse_cert_info(&current.cert_pem)?;
+        let spiffe_prefix = format!("spiffe://{}/", self.org_id());
+        let spiffe_path = info
+            .spiffe_uri
+            .as_deref()
+            .and_then(|u| u.strip_prefix(&spiffe_prefix))
+            .unwrap_or("controller/cluster-0");
+        let fresh = issue_infra_cert(
+            self.infra_ca(),
+            self.root_ca_cert_pem(),
+            &InfraCertRequest {
+                org_id: self.org_id(),
+                common_name: &info.common_name,
+                spiffe_path,
+                dns_names: &info.dns_names,
+                ip_addrs: &info.ip_addrs,
+                ttl_days: self.config().pki.node_cert_ttl_days,
+                client_auth: true,
+            },
+        )?;
+        {
+            let mut guard = self
+                .inner
+                .controller_cert
+                .write()
+                .expect("controller_cert lock poisoned");
+            *guard = fresh.clone();
+        }
+        if let Some(path) =
+            self.inner.keys_path.read().ok().and_then(|g| g.clone())
+        {
+            let persisted = ControllerKeys {
+                identity_ca: self.identity_ca().clone(),
+                infra_ca: self.infra_ca().clone(),
+                controller_cert: fresh.clone(),
+                root_ca_cert_pem: self.root_ca_cert_pem().to_string(),
+            };
+            let json = serde_json::to_string_pretty(&persisted)
+                .map_err(|e| CtlError::Internal(e.to_string()))?;
+            persist_atomic_0600(&path, &json)?;
+        }
+        Ok(fresh)
     }
 
     pub fn root_ca_cert_pem(&self) -> &str {
-        &self.inner.keys.root_ca_cert_pem
+        &self.inner.root_ca_cert_pem
     }
 
     pub fn kubeconfig(&self) -> Option<&std::path::Path> {
@@ -349,17 +431,17 @@ impl AppState {
     pub async fn refresh_manifest_cache(
         &self,
     ) -> Result<GlobalManifest, CtlError> {
-        let ctl_key =
-            self.controller_cert().key_pem.as_deref().ok_or_else(|| {
-                CtlError::Internal("missing controller key".into())
-            })?;
+        let ctl_cert = self.controller_cert();
+        let ctl_key = ctl_cert.key_pem.as_deref().ok_or_else(|| {
+            CtlError::Internal("missing controller key".into())
+        })?;
         for _ in 0..8 {
             let (current, rev) = self.current_manifest_with_rev().await?;
             let next_cache = self.build_bootstrap_cache(&current).await?;
             let updated = current.refresh_bootstrap_cache(
                 next_cache,
                 ctl_key,
-                &self.controller_cert().cert_pem,
+                &ctl_cert.cert_pem,
             )?;
             if compare_and_put_json(
                 self.store(),
@@ -543,6 +625,41 @@ async fn seed_initial_store(
     // so a partial first-boot failure can safely retry without locking
     // out the founding admin.
     put_json(store, "/ucloud/manifest", &bundle.manifest).await
+}
+
+fn persist_atomic_0600(
+    path: &std::path::Path,
+    content: &str,
+) -> Result<(), CtlError> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("controller-keys.json");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp =
+        parent.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| CtlError::Internal(e.to_string()))?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CtlError::Internal(err.to_string()));
+    }
+    drop(file);
+    let _ =
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    std::fs::rename(&tmp, path)
+        .map_err(|e| CtlError::Internal(e.to_string()))?;
+    Ok(())
 }
 
 fn strip_wg_port(endpoint: &str) -> &str {

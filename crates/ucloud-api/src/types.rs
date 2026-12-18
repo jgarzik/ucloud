@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
     HaMode, MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId,
-    NodeRecord, NodeRole, PolicyConstraints, PrincipalKind, PrincipalRecord,
-    RebootLockRecord, Role, WgDeviceRecord, WireGuardPeer,
+    NodeRecord, NodeRole, OrgId, PolicyConstraints, PrincipalKind,
+    PrincipalRecord, RebootLockRecord, Role, WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
-use ucloud_pki::IssuedCertBundle;
+use ucloud_pki::{DualCmsSignature, IssuedCertBundle};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -55,6 +56,24 @@ pub struct UserEnrollResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CertRenewRequest {
     pub csr_pem: String,
+}
+
+/// Signed payload proving possession of the offline Org Root keypair to mint
+/// a fresh certificate for a human `org-admin` whose 7-day cert expired.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminRecoveryPayload {
+    pub org_id: OrgId,
+    pub username: String,
+    pub csr_pem: String,
+    pub nonce: String,
+    pub issued_at: DateTime<Utc>,
+}
+
+/// Offline Org-Root dual-signed admin certificate recovery request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminRecoveryRequest {
+    pub payload_json: String,
+    pub signature: DualCmsSignature,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

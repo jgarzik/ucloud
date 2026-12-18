@@ -70,7 +70,21 @@ pub struct VerifiedCertInfo {
     pub kind: Option<PrincipalKind>,
     pub spiffe_uri: Option<String>,
     pub dns_names: Vec<String>,
+    pub ip_addrs: Vec<IpAddr>,
     pub serial_hex: String,
+    pub not_before: DateTime<Utc>,
+    pub not_after: DateTime<Utc>,
+}
+
+/// Returns `true` when `cert_pem` has reached or passed 50% of its lifetime
+/// (or cannot be parsed) and should be proactively rotated.
+pub fn cert_needs_renewal(cert_pem: &str, now: DateTime<Utc>) -> bool {
+    let Ok(info) = parse_cert_info(cert_pem) else {
+        return true;
+    };
+    let total = (info.not_after - info.not_before).num_seconds().max(1);
+    let remaining = (info.not_after - now).num_seconds();
+    remaining <= total / 2
 }
 
 /// Generates the self-signed offline Org Root X.509 CA certificate from a
@@ -522,10 +536,18 @@ pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
 
     let mut spiffe_uri = None;
     let mut dns_names = Vec::new();
+    let mut ip_addrs = Vec::new();
     if let Ok(Some(san)) = cert.subject_alternative_name() {
         for name in &san.value.general_names {
             match name {
                 GeneralName::DNSName(d) => dns_names.push((*d).to_string()),
+                GeneralName::IPAddress(raw) => {
+                    if let Ok(v4) = <[u8; 4]>::try_from(*raw) {
+                        ip_addrs.push(IpAddr::V4(v4.into()));
+                    } else if let Ok(v6) = <[u8; 16]>::try_from(*raw) {
+                        ip_addrs.push(IpAddr::V6(v6.into()));
+                    }
+                }
                 GeneralName::URI(u) if u.starts_with("spiffe://") => {
                     spiffe_uri = Some((*u).to_string());
                 }
@@ -534,13 +556,23 @@ pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
         }
     }
 
+    let not_before =
+        DateTime::from_timestamp(cert.validity().not_before.timestamp(), 0)
+            .unwrap_or_else(Utc::now);
+    let not_after =
+        DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0)
+            .unwrap_or_else(Utc::now);
+
     Ok(VerifiedCertInfo {
         common_name,
         role,
         kind,
         spiffe_uri,
         dns_names,
+        ip_addrs,
         serial_hex: cert.raw_serial_as_string(),
+        not_before,
+        not_after,
     })
 }
 

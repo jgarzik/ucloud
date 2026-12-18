@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use axum::extract::{Extension, Path, State};
 use axum::routing::{get, post};
@@ -12,21 +14,23 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use rand::RngExt;
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 use tracing::{info, warn};
 use ucloud_api::{
-    build_server_tls_config, AllocateControllerIpRequest,
-    AllocateControllerIpResponse, CertRenewRequest, CreateNodeRequest,
-    CreateNodeResponse, CreateUserRequest, CreateUserResponse,
-    EnableHaResponse, HealthResponse, IssueServiceCertRequest,
-    KubeconfigResponse, MaintenanceStatusResponse, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, NodeJoinRequest, NodeJoinResponse,
-    NodeRebootRequest, NodeRebootResponse, PauseMaintenanceRequest,
-    RegisterControllerRequest, RegisterControllerResponse,
-    RegisterWgDeviceRequest, RegisterWgDeviceResponse,
-    ResumeMaintenanceRequest, RevokeControllerRequest, RevokeResponse,
-    UpdateManifestRequest, UserEnrollRequest, UserEnrollResponse,
+    build_server_tls_config, AdminRecoveryPayload, AdminRecoveryRequest,
+    AllocateControllerIpRequest, AllocateControllerIpResponse,
+    CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
+    CreateUserRequest, CreateUserResponse, EnableHaResponse, HealthResponse,
+    IssueServiceCertRequest, KubeconfigResponse, MaintenanceStatusResponse,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeJoinRequest,
+    NodeJoinResponse, NodeRebootRequest, NodeRebootResponse,
+    PauseMaintenanceRequest, RegisterControllerRequest,
+    RegisterControllerResponse, RegisterWgDeviceRequest,
+    RegisterWgDeviceResponse, ResumeMaintenanceRequest,
+    RevokeControllerRequest, RevokeResponse, UpdateManifestRequest,
+    UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
@@ -41,8 +45,8 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
     encapsulate_wg_psk, parse_cert_info, sign_infra_csr, sign_user_csr,
-    verify_cert_signed_by, InfraCertRequest, IssuedCertBundle,
-    UserCertRequest,
+    verify_cert_signed_by, verify_dual_cms, InfraCertRequest,
+    IssuedCertBundle, UserCertRequest,
 };
 use uuid::Uuid;
 
@@ -82,6 +86,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/controllers/register", post(register_controller))
         .route("/v1/controllers/{node_id}/revoke", post(revoke_controller))
         .route("/v1/enroll/user", post(enroll_user))
+        .route("/v1/recovery/admin-cert", post(recover_admin_cert))
         .route("/v1/certs/renew", post(renew_self_cert))
         .route("/v1/users", get(list_users).post(create_user))
         .route("/v1/users/{username}/invite", post(reinvite_user))
@@ -95,6 +100,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/nodes", get(list_nodes).post(create_node))
         .route("/v1/nodes/join", post(join_node))
         .route("/v1/nodes/{node_id}/heartbeat", post(node_heartbeat))
+        .route("/v1/nodes/{node_id}/renew", post(renew_node_cert))
         .route("/v1/nodes/{node_id}/reboot", post(request_node_reboot))
         .route("/v1/nodes/{node_id}/revoke", post(revoke_node))
         .route("/v1/maintenance", get(get_maintenance_status))
@@ -123,26 +129,83 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+const TLS_HANDSHAKE_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const TLS_RELOAD_POLL_INTERVAL: StdDuration = StdDuration::from_secs(300);
+const ADMIN_RECOVERY_DOMAIN_SEP: &[u8] = b"ucloud-admin-recovery-v1:";
+
+fn build_acceptor_for_state(
+    state: &AppState,
+    ca_bundle: &str,
+) -> Result<TlsAcceptor, CtlError> {
+    let cert = state.controller_cert();
+    let ctl_key = cert
+        .key_pem
+        .as_deref()
+        .ok_or_else(|| CtlError::Internal("missing controller key".into()))?;
+    let tls_cfg = build_server_tls_config(&cert.chain_pem, ctl_key, ca_bundle)
+        .map_err(|e| CtlError::Internal(e.to_string()))?;
+    Ok(TlsAcceptor::from(tls_cfg))
+}
+
+fn spawn_tls_reload_task(
+    state: AppState,
+    acceptor: Arc<RwLock<TlsAcceptor>>,
+    initial_ca: String,
+    initial_serial: String,
+) {
+    tokio::spawn(async move {
+        let mut last_ca = initial_ca;
+        let mut last_serial = initial_serial;
+        loop {
+            tokio::time::sleep(TLS_RELOAD_POLL_INTERVAL).await;
+            if let Err(err) = state.rotate_controller_cert_if_needed() {
+                warn!(error = %err, "controller TLS cert auto-rotation failed");
+            }
+            let cur_serial = state.controller_cert().serial_hex.clone();
+            let cur_ca = match state.current_manifest().await {
+                Ok(m) => m.ca_bundle_pem(),
+                Err(_) => last_ca.clone(),
+            };
+            if cur_serial != last_serial || cur_ca != last_ca {
+                match build_acceptor_for_state(&state, &cur_ca) {
+                    Ok(next) => {
+                        *acceptor.write().await = next;
+                        last_serial = cur_serial;
+                        last_ca = cur_ca;
+                        info!(
+                            serial = %last_serial,
+                            "hot-reloaded ucloud-ctl TLS acceptor"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to hot-reload TLS acceptor");
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Serves `ucloud-ctl` over TLS 1.3 / mTLS on `listener`, extracting each
-/// peer's verified client certificate into `PeerClientCert` request extensions.
+/// peer's verified client certificate into `PeerClientCert` request extensions,
+/// with automatic controller cert rotation, hot `TlsAcceptor` reload, TLS
+/// handshake timeout, and transient `accept()` error resilience.
 pub async fn serve_tls(
     listener: TcpListener,
     state: AppState,
 ) -> Result<(), CtlError> {
     let manifest = state.current_manifest().await?;
-    let ca_bundle = manifest.ca_bundle_pem();
-    let ctl_key =
-        state.controller_cert().key_pem.as_deref().ok_or_else(|| {
-            CtlError::Internal("missing controller key".into())
-        })?;
-    let tls_cfg = build_server_tls_config(
-        &state.controller_cert().chain_pem,
-        ctl_key,
-        &ca_bundle,
-    )
-    .map_err(|e| CtlError::Internal(e.to_string()))?;
+    let initial_ca = manifest.ca_bundle_pem();
+    let initial_serial = state.controller_cert().serial_hex.clone();
+    let acceptor =
+        Arc::new(RwLock::new(build_acceptor_for_state(&state, &initial_ca)?));
+    spawn_tls_reload_task(
+        state.clone(),
+        Arc::clone(&acceptor),
+        initial_ca,
+        initial_serial,
+    );
 
-    let acceptor = TlsAcceptor::from(tls_cfg);
     let router = build_router(state);
     let addr = listener
         .local_addr()
@@ -150,18 +213,34 @@ pub async fn serve_tls(
     info!(listen = %addr, "ucloud-ctl mTLS API listening");
 
     loop {
-        let (tcp, peer_addr) = listener
-            .accept()
-            .await
-            .map_err(|e| CtlError::Internal(e.to_string()))?;
-        let acceptor = acceptor.clone();
+        let (tcp, peer_addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "transient TCP accept error; backing off 50ms"
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let acceptor = acceptor.read().await.clone();
         let router = router.clone();
 
         tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(tcp).await {
-                Ok(s) => s,
-                Err(err) => {
+            let tls_stream = match tokio::time::timeout(
+                TLS_HANDSHAKE_TIMEOUT,
+                acceptor.accept(tcp),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
                     warn!(error = %err, "TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!(peer = %peer_addr, "TLS handshake timed out");
                     return;
                 }
             };
@@ -965,6 +1044,117 @@ async fn enroll_user(
     }))
 }
 
+/// Recovers an expired human `org-admin` certificate using a fresh,
+/// single-use, dual-signed (ECDSA P-384 + ML-DSA-87) proof from the offline
+/// Org Root keypair.
+async fn recover_admin_cert(
+    State(state): State<AppState>,
+    Json(req): Json<AdminRecoveryRequest>,
+) -> Result<Json<UserEnrollResponse>, CtlError> {
+    let manifest = state.current_manifest().await?;
+    let mut signed_bytes = Vec::with_capacity(
+        ADMIN_RECOVERY_DOMAIN_SEP.len() + req.payload_json.len(),
+    );
+    signed_bytes.extend_from_slice(ADMIN_RECOVERY_DOMAIN_SEP);
+    signed_bytes.extend_from_slice(req.payload_json.as_bytes());
+
+    verify_dual_cms(
+        &signed_bytes,
+        &req.signature,
+        std::slice::from_ref(&manifest.authoritative.root_public_key),
+        1,
+    )
+    .map_err(|e| {
+        CtlError::Unauthenticated(format!(
+            "invalid Org Root recovery signature: {e}"
+        ))
+    })?;
+
+    let payload: AdminRecoveryPayload =
+        serde_json::from_str(&req.payload_json).map_err(|e| {
+            CtlError::BadRequest(format!("invalid recovery payload JSON: {e}"))
+        })?;
+    if payload.org_id != *state.org_id() {
+        return Err(CtlError::BadRequest(
+            "recovery payload org_id mismatch".into(),
+        ));
+    }
+    let now = Utc::now();
+    if (now - payload.issued_at).num_seconds().abs() > 300 {
+        return Err(CtlError::Unauthenticated(
+            "recovery payload timestamp outside 5-minute replay window".into(),
+        ));
+    }
+    if payload.nonce.trim().len() < 16 {
+        return Err(CtlError::BadRequest(
+            "recovery nonce must be at least 16 characters".into(),
+        ));
+    }
+
+    let principal: PrincipalRecord = get_json(
+        state.store(),
+        &format!("/ucloud/principals/{}", payload.username),
+    )
+    .await?
+    .ok_or_else(|| {
+        CtlError::NotFound(format!("principal `{}`", payload.username))
+    })?;
+    if principal.revoked {
+        return Err(CtlError::Forbidden("principal is revoked".into()));
+    }
+    if principal.role != Role::OrgAdmin
+        || principal.kind != PrincipalKind::Human
+    {
+        return Err(CtlError::Forbidden(
+            "Org Root offline recovery is restricted to active human org-admin \
+             principals"
+                .into(),
+        ));
+    }
+
+    let nonce_hash = hash_token_sha384(&payload.nonce);
+    let nonce_key = format!("/ucloud/recovery-nonces/{nonce_hash}");
+    if !create_json_if_absent(state.store(), &nonce_key, &now).await? {
+        return Err(CtlError::Unauthenticated(
+            "recovery nonce has already been consumed".into(),
+        ));
+    }
+
+    let cert = sign_user_csr(
+        state.identity_ca(),
+        state.root_ca_cert_pem(),
+        &payload.csr_pem,
+        &UserCertRequest {
+            org_id: state.org_id(),
+            principal_id: &principal.principal_id,
+            username: &principal.username,
+            kind: principal.kind,
+            role: principal.role,
+            ttl_days: state.config().pki.user_cert_ttl_days,
+        },
+    )?;
+    record_issued_cert(
+        &state,
+        &cert,
+        &principal.username,
+        &principal.username,
+        Some(principal.principal_id),
+        vec![],
+    )
+    .await?;
+
+    info!(
+        username = %principal.username,
+        serial = %cert.serial_hex,
+        "recovered human org-admin certificate via offline Org Root proof"
+    );
+    Ok(Json(UserEnrollResponse {
+        cert,
+        manifest,
+        k8s_namespace: principal.k8s_namespace,
+    }))
+}
+
 async fn renew_self_cert(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -1645,6 +1835,64 @@ async fn node_heartbeat(
         reboot_lock_id: decision.lock_id,
         maintenance_policy: Some(state.config().maintenance.clone()),
     }))
+}
+
+async fn renew_node_cert(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(node_id): Path<String>,
+    Json(req): Json<CertRenewRequest>,
+) -> Result<Json<IssuedCertBundle>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(
+        &caller,
+        &Action::RenewNodeCert {
+            node_id: node_id.clone(),
+        },
+    )?;
+
+    let key = format!("/ucloud/nodes/{node_id}");
+    let node: NodeRecord = get_json(state.store(), &key)
+        .await?
+        .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
+    if node.state == NodeState::Revoked {
+        return Err(CtlError::Forbidden("node is revoked".into()));
+    }
+
+    let dns_names = vec![
+        node.hostname.clone(),
+        format!("{}.nodes.{}", node.hostname, state.config().org_domain),
+    ];
+    let ip_addrs = vec![std::net::IpAddr::V4(node.wireguard_ip)];
+    let cert = sign_infra_csr(
+        state.infra_ca(),
+        state.root_ca_cert_pem(),
+        &req.csr_pem,
+        &InfraCertRequest {
+            org_id: state.org_id(),
+            common_name: &node.hostname,
+            spiffe_path: &format!("node/{node_id}"),
+            dns_names: &dns_names,
+            ip_addrs: &ip_addrs,
+            ttl_days: state.config().pki.node_cert_ttl_days,
+            client_auth: true,
+        },
+    )?;
+    record_issued_cert(
+        &state,
+        &cert,
+        &node.hostname,
+        "system:nodes",
+        None,
+        dns_names,
+    )
+    .await?;
+    info!(
+        node = %node.hostname,
+        serial = %cert.serial_hex,
+        "rotated node mTLS certificate"
+    );
+    Ok(Json(cert))
 }
 
 async fn request_node_reboot(
@@ -3535,5 +3783,179 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alloc.wireguard_ip, std::net::Ipv4Addr::new(10, 90, 0, 3));
+    }
+
+    #[tokio::test]
+    async fn node_auto_renewal_rotates_cert_and_rejects_other_nodes() {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-rot".to_string(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let wg = WireGuardKeypair::generate();
+        let (csr1, key1) = generate_p384_csr("worker-rot", &[], &[]).unwrap();
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                csr_pem: csr1,
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                endpoint: None,
+                pq_encapsulation_key_b64: None,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker1 =
+            build_mtls_client(&ca, &joined.node_cert.chain_pem, &key1)
+                .unwrap();
+
+        // Worker cannot renew another node's cert (403).
+        let (csr2, key2) = generate_p384_csr("worker-rot", &[], &[]).unwrap();
+        let forbidden = worker1
+            .post(format!(
+                "{}/v1/nodes/{}/renew",
+                srv.base, srv.init.bootstrap_bundle.node0_id
+            ))
+            .json(&CertRenewRequest {
+                csr_pem: csr2.clone(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Worker renews its own cert and authenticates cleanly with the new one.
+        let renewed: IssuedCertBundle = worker1
+            .post(format!(
+                "{}/v1/nodes/{}/renew",
+                srv.base, joined.node.node_id
+            ))
+            .json(&CertRenewRequest { csr_pem: csr2 })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(renewed.serial_hex, joined.node_cert.serial_hex);
+
+        let worker2 =
+            build_mtls_client(&ca, &renewed.chain_pem, &key2).unwrap();
+        assert_eq!(
+            worker2
+                .get(format!("{}/v1/manifest", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_org_root_admin_recovery_mints_fresh_cert_and_blocks_replay(
+    ) {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+        let root_kp = srv
+            .init
+            .recovery_kit
+            .unseal_with_passphrase("very-secure-passphrase")
+            .unwrap();
+        let root_pem = &srv.init.manifest.authoritative.root_ca_cert_pem;
+
+        let (csr, key) = generate_p384_csr("alice", &[], &[]).unwrap();
+        let payload = AdminRecoveryPayload {
+            org_id: srv.init.manifest.authoritative.org_id.clone(),
+            username: "alice".to_string(),
+            csr_pem: csr,
+            nonce: Uuid::now_v7().to_string(),
+            issued_at: Utc::now(),
+        };
+        let payload_json = serde_json::to_string(&payload).unwrap();
+        let mut msg = ADMIN_RECOVERY_DOMAIN_SEP.to_vec();
+        msg.extend_from_slice(payload_json.as_bytes());
+        let signature =
+            ucloud_pki::sign_dual_cms(&msg, &[(&root_kp, root_pem.as_str())])
+                .unwrap();
+        let req = AdminRecoveryRequest {
+            payload_json,
+            signature,
+        };
+
+        // Unauthenticated CA-pinned client recovers fresh org-admin cert.
+        let resp: UserEnrollResponse = srv
+            .pinned
+            .post(format!("{}/v1/recovery/admin-cert", srv.base))
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let recovered_admin =
+            build_mtls_client(&ca, &resp.cert.chain_pem, &key).unwrap();
+        assert_eq!(
+            recovered_admin
+                .get(format!("{}/v1/status", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // Replaying the exact same recovery request MUST be rejected (401).
+        let replay = srv
+            .pinned
+            .post(format!("{}/v1/recovery/admin-cert", srv.base))
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn controller_cert_rotation_preserves_sans_and_rotates_serial() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let state = AppState::seed_from_bundle(
+            Arc::new(MemoryStore::default()),
+            &init.bootstrap_bundle,
+            None,
+        )
+        .await
+        .unwrap();
+        let before =
+            parse_cert_info(&state.controller_cert().cert_pem).unwrap();
+        let rotated = state.rotate_controller_cert().unwrap();
+        let after = parse_cert_info(&rotated.cert_pem).unwrap();
+        assert_ne!(before.serial_hex, after.serial_hex);
+        assert_eq!(before.common_name, after.common_name);
+        assert_eq!(before.spiffe_uri, after.spiffe_uri);
+        assert_eq!(before.dns_names, after.dns_names);
+        assert_eq!(before.ip_addrs, after.ip_addrs);
     }
 }

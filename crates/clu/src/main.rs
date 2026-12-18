@@ -242,6 +242,17 @@ enum RecoveryCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Mint a fresh org-admin client certificate using the offline Org Root
+    /// (break-glass recovery when your 7-day admin cert has expired).
+    AdminCert {
+        /// Target org-admin username (defaults to the founding admin).
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -517,7 +528,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Manifest { action } => {
             dispatch_manifest(action, cli.org.as_deref(), cli.endpoint).await
         }
-        Command::Recovery { action } => dispatch_recovery(action),
+        Command::Recovery { action } => {
+            dispatch_recovery(action, cli.org.as_deref(), cli.endpoint).await
+        }
         Command::User { action } => {
             dispatch_user(action, cli.org.as_deref(), cli.endpoint).await
         }
@@ -572,7 +585,11 @@ async fn dispatch_manifest(
     }
 }
 
-fn dispatch_recovery(action: RecoveryCmd) -> Result<()> {
+async fn dispatch_recovery(
+    action: RecoveryCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
     match action {
         RecoveryCmd::Verify {
             kit,
@@ -598,6 +615,20 @@ fn dispatch_recovery(action: RecoveryCmd) -> Result<()> {
             out.as_ref(),
             force,
         ),
+        RecoveryCmd::AdminCert {
+            username,
+            passphrase,
+            shares,
+        } => {
+            ceremony::cmd_recovery_admin_cert(
+                org,
+                username.as_deref(),
+                endpoint,
+                passphrase,
+                &shares,
+            )
+            .await
+        }
     }
 }
 

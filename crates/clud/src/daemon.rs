@@ -4,13 +4,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use ucloud_api::{
-    build_mtls_client, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    build_mtls_client, CertRenewRequest, NodeHeartbeatRequest,
+    NodeHeartbeatResponse,
 };
 use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_manifest::GlobalManifest;
+use ucloud_pki::{cert_needs_renewal, generate_p384_csr, IssuedCertBundle};
 
 use crate::os::{
     firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
@@ -122,8 +125,49 @@ async fn heartbeat_once(
             state,
             body,
         )?;
+        if cert_needs_renewal(&cert_pem, Utc::now()) {
+            if let Err(err) =
+                renew_node_cert(&client, ep, state_dir, state).await
+            {
+                warn!(error = %err, "automatic node certificate renewal failed");
+            }
+        }
         return Ok(());
     }
+    Ok(())
+}
+
+async fn renew_node_cert(
+    client: &reqwest::Client,
+    endpoint: &str,
+    state_dir: &Path,
+    state: &NodeStateFile,
+) -> Result<()> {
+    let (csr_pem, new_key_pem) = generate_p384_csr(&state.hostname, &[], &[])?;
+    let url = format!(
+        "{}/v1/nodes/{}/renew",
+        endpoint.trim_end_matches('/'),
+        state.node_id
+    );
+    let resp = client
+        .post(&url)
+        .json(&CertRenewRequest { csr_pem })
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("{url} returned {status}: {body}");
+    }
+    let renewed: IssuedCertBundle = resp.json().await?;
+    write_file_mode(&state_dir.join("node.crt"), &renewed.chain_pem, 0o644)?;
+    write_file_mode(&state_dir.join("node.key"), &new_key_pem, 0o600)?;
+    info!(
+        node_id = %state.node_id,
+        serial = %renewed.serial_hex,
+        expires = %renewed.expires_at,
+        "automatically rotated node mTLS certificate"
+    );
     Ok(())
 }
 
@@ -135,8 +179,9 @@ fn apply_heartbeat_response(
     state: &mut NodeStateFile,
     body: NodeHeartbeatResponse,
 ) -> Result<()> {
-    let psks_changed =
-        body.peer_psks != state.peer_psks && !body.peer_psks.is_empty();
+    // Authoritative replacement (not insert-only merge) so revoked peer PSKs
+    // are pruned immediately and never cause endless wg0 rewrites.
+    let psks_changed = body.peer_psks != state.peer_psks;
     let manifest_advanced = body.manifest.bootstrap_cache.revision
         > current_manifest.bootstrap_cache.revision
         || body.manifest.authoritative.revision
@@ -144,9 +189,7 @@ fn apply_heartbeat_response(
 
     let mut state_dirty = false;
     if psks_changed {
-        for (peer_id, psk) in body.peer_psks {
-            state.peer_psks.insert(peer_id, psk);
-        }
+        state.peer_psks = body.peer_psks;
         state_dirty = true;
     }
 
@@ -203,4 +246,132 @@ fn apply_heartbeat_response(
         driver.trigger_reboot()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ucloud_bundle::init_organization;
+    use ucloud_core::{ClusterConfig, NodeCapabilities, WireGuardPeer};
+
+    use super::*;
+
+    struct CountingDriver {
+        wg_calls: AtomicUsize,
+    }
+
+    impl OsDriver for CountingDriver {
+        fn configure_hostname(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn configure_unattended_upgrades(
+            &self,
+            _: &MaintenancePolicy,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn apply_firewall(&self, _: &FirewallSpec) -> Result<()> {
+            Ok(())
+        }
+        fn configure_wireguard(
+            &self,
+            _: Ipv4Addr,
+            _: u8,
+            _: u16,
+            _: &str,
+            _: &[WireGuardPeer],
+            _: &BTreeMap<NodeId, String>,
+        ) -> Result<()> {
+            self.wg_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn install_systemd_unit(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn collect_capabilities(&self) -> NodeCapabilities {
+            NodeCapabilities::default()
+        }
+        fn is_k3s_active(&self, _: NodeRole) -> bool {
+            true
+        }
+        fn read_boot_id(&self) -> Option<String> {
+            None
+        }
+        fn detect_reboot_required(&self) -> (bool, Vec<String>) {
+            (false, Vec::new())
+        }
+        fn trigger_reboot(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deleted_peer_psk_prunes_cleanly_without_endless_wg_rewrites() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-psk-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("manifest.json");
+        let state_path = tmp.join("state.json");
+
+        let peer_id = NodeId::new();
+        let mut initial_psks = BTreeMap::new();
+        initial_psks.insert(peer_id, "OLD_PSK".to_string());
+        let mut state = NodeStateFile {
+            node_id: init.bootstrap_bundle.node0_id.clone(),
+            hostname: "node1".into(),
+            role: NodeRole::Controller,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_prefix_len: 16,
+            wireguard_port: 51820,
+            wireguard_private_key: "PRIV".into(),
+            peer_psks: initial_psks,
+            applied_maintenance_policy: Some(cfg.maintenance),
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: false,
+        };
+        let driver = CountingDriver {
+            wg_calls: AtomicUsize::new(0),
+        };
+        let empty_hb = || NodeHeartbeatResponse {
+            manifest: init.manifest.clone(),
+            wireguard_peers: Vec::new(),
+            peer_psks: BTreeMap::new(),
+            reboot_lease_granted: false,
+            reboot_lock_id: None,
+            maintenance_policy: None,
+        };
+
+        // 1st heartbeat with deleted PSK prunes state.peer_psks and reconciles
+        // wg0 exactly once.
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            empty_hb(),
+        )
+        .unwrap();
+        assert!(state.peer_psks.is_empty());
+        assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 1);
+
+        // 2nd identical heartbeat must NOT rewrite wg0 again!
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            empty_hb(),
+        )
+        .unwrap();
+        assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

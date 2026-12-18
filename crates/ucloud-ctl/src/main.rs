@@ -114,6 +114,7 @@ async fn run_serve(
 
     let kc = Some(kubeconfig.to_path_buf());
     let state = init_state_with_retry(store, keys, &seed_path, kc).await?;
+    state.set_keys_path(keys_path);
 
     let listener = TcpListener::bind(listen)
         .await

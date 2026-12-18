@@ -6,9 +6,11 @@ use chrono::Utc;
 use dialoguer::Confirm;
 use rand::RngExt;
 use ucloud_api::{
+    build_pinned_client, AdminRecoveryPayload, AdminRecoveryRequest,
     AllocateControllerIpRequest, AllocateControllerIpResponse,
     EnableHaResponse, RegisterControllerRequest, RegisterControllerResponse,
     RevokeControllerRequest, RevokeResponse, UpdateManifestRequest,
+    UserEnrollResponse,
 };
 use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
 use ucloud_core::{
@@ -21,8 +23,8 @@ use ucloud_manifest::{
     MANIFEST_SCHEMA_VERSION,
 };
 use ucloud_pki::{
-    generate_p384_csr, generate_self_signed_root_ca, sign_sub_ca_csr,
-    DualRootKeypair, RecoveryKit, SubCaBranch,
+    generate_p384_csr, generate_self_signed_root_ca, sign_dual_cms,
+    sign_sub_ca_csr, DualRootKeypair, RecoveryKit, SubCaBranch,
 };
 
 use crate::ansible::{
@@ -692,6 +694,115 @@ pub fn cmd_recovery_restore(
     println!("  Suite:       {}", pub_key.suite);
     println!("  Fingerprint: {}", pub_key.fingerprint_sha384);
     println!("  Local store: {}", saved_path.display());
+    Ok(())
+}
+
+/// Recovers an expired human `org-admin` client certificate by proving
+/// possession of the offline Org Root keypair to `/v1/recovery/admin-cert`.
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_recovery_admin_cert(
+    org: Option<&str>,
+    username: Option<&str>,
+    endpoint: Option<String>,
+    passphrase: Option<String>,
+    shares: &[String],
+) -> Result<()> {
+    let org_root = load_local_org_root(org)?;
+    let root_kp = unlock_org_root(&org_root.recovery_kit, passphrase, shares)?;
+    let admin_user = username.unwrap_or(&org_root.config.admin_username);
+    let (csr_pem, key_pem) = generate_p384_csr(admin_user, &[], &[])?;
+
+    let nonce_bytes: [u8; 24] = rand::rng().random();
+    let payload = AdminRecoveryPayload {
+        org_id: org_root.org_id.clone(),
+        username: admin_user.to_string(),
+        csr_pem,
+        nonce: hex::encode(nonce_bytes),
+        issued_at: Utc::now(),
+    };
+    let payload_json = serde_json::to_string(&payload)?;
+    let mut msg = b"ucloud-admin-recovery-v1:".to_vec();
+    msg.extend_from_slice(payload_json.as_bytes());
+    let signature = sign_dual_cms(
+        &msg,
+        &[(&root_kp, org_root.root_ca_cert_pem.as_str())],
+    )?;
+    let req = AdminRecoveryRequest {
+        payload_json,
+        signature,
+    };
+
+    let existing_ctx =
+        load_active_context(Some(&org_root.config.org_name)).ok();
+    let ca_pem = existing_ctx.as_ref().map_or_else(
+        || org_root.root_ca_cert_pem.clone(),
+        |c| c.manifest.ca_bundle_pem(),
+    );
+    let mut endpoints = Vec::new();
+    if let Some(ep) = &endpoint {
+        endpoints.push(ep.trim_end_matches('/').to_string());
+    }
+    if let Some(ctx) = &existing_ctx {
+        for ep in &ctx.manifest.bootstrap_cache.cluster0_endpoints {
+            let clean = ep.trim_end_matches('/').to_string();
+            if !endpoints.contains(&clean) {
+                endpoints.push(clean);
+            }
+        }
+    }
+    if endpoints.is_empty() {
+        let wg_ip = org_root.config.node0_wireguard_ip()?;
+        endpoints.push(format!(
+            "https://{wg_ip}:{}",
+            org_root.config.network.api_port
+        ));
+        if org_root.config.network.expose_external_api {
+            endpoints.push(format!(
+                "https://{}:{}",
+                org_root.config.node0.endpoint,
+                org_root.config.network.api_port
+            ));
+        }
+    }
+
+    let client = build_pinned_client(&ca_pem)?;
+    let mut last_err = String::new();
+    let mut recovered: Option<UserEnrollResponse> = None;
+    for ep in &endpoints {
+        let url = format!("{ep}/v1/recovery/admin-cert");
+        match client.post(&url).json(&req).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                recovered = Some(resp.json::<UserEnrollResponse>().await?);
+                break;
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                bail!("{url} returned {status}: {body}");
+            }
+            Err(err) => last_err = format!("{url}: {err}"),
+        }
+    }
+    let resp = recovered.ok_or_else(|| {
+        anyhow::anyhow!("admin recovery failed on all endpoints: {last_err}")
+    })?;
+    resp.manifest.verify()?;
+
+    let ctx_dir = save_context(
+        &resp.manifest,
+        &resp.cert,
+        &key_pem,
+        admin_user,
+        Role::OrgAdmin,
+        &resp.k8s_namespace,
+        endpoint,
+        true,
+    )?;
+    println!(
+        "Recovered org-admin certificate for `{admin_user}` (serial {}, expires {})",
+        resp.cert.serial_hex, resp.cert.expires_at
+    );
+    println!("Updated context: {}", ctx_dir.display());
     Ok(())
 }
 

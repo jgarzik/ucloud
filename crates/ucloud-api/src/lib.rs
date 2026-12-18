@@ -8,7 +8,8 @@ pub use tls::{
     install_crypto_provider,
 };
 pub use types::{
-    AcmeDirectory, AllocateControllerIpRequest, AllocateControllerIpResponse,
+    AcmeDirectory, AdminRecoveryPayload, AdminRecoveryRequest,
+    AllocateControllerIpRequest, AllocateControllerIpResponse,
     CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
     CreateUserRequest, CreateUserResponse, EnableHaResponse, ErrorResponse,
     HealthResponse, IssueServiceCertRequest, KubeconfigResponse,

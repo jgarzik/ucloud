@@ -149,7 +149,7 @@ pub fn run_stage2_controller_finish(
     fetch_admin_cert: bool,
 ) -> Result<Option<IssuedCertBundle>> {
     let local_tmp = temp_stage_dir("finish")?;
-    let _cleanup = StageCleanup {
+    let mut cleanup = StageCleanup {
         local_dir: local_tmp.clone(),
         remote_ssh: Some(ssh.clone()),
     };
@@ -173,23 +173,30 @@ pub fn run_stage2_controller_finish(
         &format!("{REMOTE_STAGE_DIR}/stage2-controller-finish.yml"),
     )?;
 
-    let cmd = format!(
-        "sudo ansible-playbook -c local -i localhost, \
-         {REMOTE_STAGE_DIR}/stage2-controller-finish.yml"
-    );
-    ssh_run(ssh, &cmd)?;
-
+    // Execute Stage 2b, stream admin-cert.json (public cert chain, zero
+    // private keys), and shred `/tmp/ucloud-stage` inside ONE SSH connection
+    // so closing port 22 (`keep_breakglass_ssh = false`) never breaks
+    // retrieval of the founding admin certificate.
     let admin_cert = if fetch_admin_cert {
-        let cert_local = local_tmp.join("admin-cert.json");
-        scp_download(
-            ssh,
-            &format!("{REMOTE_STAGE_DIR}/admin-cert.json"),
-            &cert_local,
-        )?;
-        let cert: IssuedCertBundle =
-            serde_json::from_str(&std::fs::read_to_string(&cert_local)?)?;
+        let cmd = format!(
+            "sudo ansible-playbook -c local -i localhost, \
+             {REMOTE_STAGE_DIR}/stage2-controller-finish.yml >&2 && \
+             sudo cat {REMOTE_STAGE_DIR}/admin-cert.json && \
+             sudo rm -rf {REMOTE_STAGE_DIR}"
+        );
+        let stdout = ssh_run_capture(ssh, &cmd)?;
+        cleanup.remote_ssh = None;
+        let cert: IssuedCertBundle = serde_json::from_str(&stdout)
+            .context("parsing founding admin-cert.json from Stage 2b")?;
         Some(cert)
     } else {
+        let cmd = format!(
+            "sudo ansible-playbook -c local -i localhost, \
+             {REMOTE_STAGE_DIR}/stage2-controller-finish.yml && \
+             sudo rm -rf {REMOTE_STAGE_DIR}"
+        );
+        ssh_run(ssh, &cmd)?;
+        cleanup.remote_ssh = None;
         None
     };
 
@@ -306,6 +313,24 @@ pub fn ssh_run(ssh: &SshTarget, remote_cmd: &str) -> Result<()> {
         bail!("remote SSH command failed on {}", ssh.target);
     }
     Ok(())
+}
+
+pub fn ssh_run_capture(ssh: &SshTarget, remote_cmd: &str) -> Result<String> {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-p", &ssh.port.to_string()]);
+    apply_ssh_host_opts(&mut cmd);
+    if let Some(key) = &ssh.ssh_key {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(&ssh.target)
+        .arg(remote_cmd)
+        .stderr(std::process::Stdio::inherit());
+    let output = cmd.output().context("running ssh command")?;
+    if !output.status.success() {
+        bail!("remote SSH command failed on {}", ssh.target);
+    }
+    String::from_utf8(output.stdout)
+        .context("decoding UTF-8 stdout from remote SSH command")
 }
 
 pub fn apply_ssh_host_opts(cmd: &mut Command) {
