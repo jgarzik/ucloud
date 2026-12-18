@@ -113,6 +113,7 @@ impl OsDriver for UbuntuLtsDriver {
             peer_psks,
         );
         write_file_mode(Path::new("/etc/wireguard/wg0.conf"), &conf, 0o600)?;
+        let _ = run_cmd("sysctl", &["-w", "net.ipv4.ip_forward=1"]);
 
         // Reconcile wg0 idempotently without dropping active tunnels when
         // possible.

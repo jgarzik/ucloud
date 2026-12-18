@@ -10,8 +10,9 @@ pub use tls::{
 pub use types::{
     AcmeDirectory, CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
     CreateUserRequest, CreateUserResponse, EnableHaResponse, ErrorResponse,
-    HealthResponse, IssueServiceCertRequest, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, NodeJoinRequest, NodeJoinResponse,
-    RegisterControllerRequest, RegisterControllerResponse, RevokeResponse,
+    HealthResponse, IssueServiceCertRequest, KubeconfigResponse,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeJoinRequest,
+    NodeJoinResponse, RegisterControllerRequest, RegisterControllerResponse,
+    RegisterWgDeviceRequest, RegisterWgDeviceResponse, RevokeResponse,
     UpdateManifestRequest, UserEnrollRequest, UserEnrollResponse,
 };

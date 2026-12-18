@@ -19,10 +19,11 @@ use ucloud_api::{
     build_server_tls_config, CertRenewRequest, CreateNodeRequest,
     CreateNodeResponse, CreateUserRequest, CreateUserResponse,
     EnableHaResponse, HealthResponse, IssueServiceCertRequest,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeJoinRequest,
-    NodeJoinResponse, RegisterControllerRequest, RegisterControllerResponse,
-    RevokeResponse, UpdateManifestRequest, UserEnrollRequest,
-    UserEnrollResponse,
+    KubeconfigResponse, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    NodeJoinRequest, NodeJoinResponse, RegisterControllerRequest,
+    RegisterControllerResponse, RegisterWgDeviceRequest,
+    RegisterWgDeviceResponse, RevokeResponse, UpdateManifestRequest,
+    UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
@@ -31,7 +32,7 @@ use ucloud_core::{
     authorize, validate_dns_label, Action, CallerIdentity, ClusterStatus,
     EnrollmentTokenRecord, HaMode, IssuedCertRecord, NodeCapabilities, NodeId,
     NodeRecord, NodeRole, NodeState, PolicyConstraints, PrincipalId,
-    PrincipalKind, PrincipalRecord, Role, TokenPurpose,
+    PrincipalKind, PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -42,7 +43,10 @@ use ucloud_pki::{
 use uuid::Uuid;
 
 use crate::acme;
-use crate::k8s::{probe_k8s_health, reconcile_user_namespace};
+use crate::k8s::{
+    issue_user_kubeconfig_token, probe_k8s_health, reconcile_user_namespace,
+    render_kubeconfig_yaml, revoke_user_k8s_access,
+};
 use crate::state::AppState;
 use crate::store::{get_json, list_json, put_json};
 use crate::CtlError;
@@ -66,7 +70,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/enroll/user", post(enroll_user))
         .route("/v1/certs/renew", post(renew_self_cert))
         .route("/v1/users", get(list_users).post(create_user))
+        .route("/v1/users/{username}/invite", post(reinvite_user))
         .route("/v1/users/{username}/revoke", post(revoke_user))
+        .route(
+            "/v1/wg/devices",
+            get(list_wg_devices).post(register_wg_device),
+        )
+        .route("/v1/wg/devices/{device_id}/revoke", post(revoke_wg_device))
+        .route("/v1/kubeconfig", post(issue_kubeconfig))
         .route("/v1/nodes", get(list_nodes).post(create_node))
         .route("/v1/nodes/join", post(join_node))
         .route("/v1/nodes/{node_id}/heartbeat", post(node_heartbeat))
@@ -758,16 +769,274 @@ async fn revoke_user(
     authorize(&caller, &Action::ManageUsers)?;
 
     let key = format!("/ucloud/principals/{username}");
-    let mut principal: PrincipalRecord = get_json(state.store(), &key)
+    let principal: PrincipalRecord = get_json(state.store(), &key)
         .await?
         .ok_or_else(|| CtlError::NotFound(format!("user `{username}`")))?;
+    let mut principal = principal;
     principal.revoked = true;
     principal.revoked_at = Some(Utc::now());
     put_json(state.store(), &key, &principal).await?;
 
+    // Immediately revoke all workstation WireGuard devices owned by this
+    // principal and remove them from the Global Manifest peer cache.
+    let devices: Vec<WgDeviceRecord> =
+        list_json(state.store(), "/ucloud/wg-devices/").await?;
+    let mut wg_changed = false;
+    for mut dev in devices {
+        if dev.owner_username == username && !dev.revoked {
+            dev.revoked = true;
+            dev.revoked_at = Some(Utc::now());
+            put_json(
+                state.store(),
+                &format!("/ucloud/wg-devices/{}", dev.device_id),
+                &dev,
+            )
+            .await?;
+            wg_changed = true;
+        }
+    }
+    if wg_changed {
+        let _ = state.refresh_manifest_cache().await?;
+    }
+
+    // Immediately invalidate any cached Kubernetes kubeconfig tokens.
+    revoke_user_k8s_access(state.kubeconfig(), &principal).await;
+
     Ok(Json(RevokeResponse {
         revoked: true,
         target: username,
+    }))
+}
+
+async fn reinvite_user(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(username): Path<String>,
+) -> Result<Json<CreateUserResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageUsers)?;
+
+    let key = format!("/ucloud/principals/{username}");
+    let principal: PrincipalRecord = get_json(state.store(), &key)
+        .await?
+        .ok_or_else(|| CtlError::NotFound(format!("user `{username}`")))?;
+    if principal.revoked {
+        return Err(CtlError::Forbidden(format!(
+            "principal `{username}` is revoked; create a new principal instead"
+        )));
+    }
+
+    let (token, hash) = generate_secret_token();
+    let token_rec = EnrollmentTokenRecord {
+        token_id: Uuid::now_v7().to_string(),
+        token_sha384_hex: hash.clone(),
+        purpose: TokenPurpose::UserEnroll {
+            principal_id: principal.principal_id.clone(),
+            username: principal.username.clone(),
+        },
+        issued_by: caller.username,
+        issued_at: Utc::now(),
+        expires_at: Utc::now() + Duration::hours(24),
+        consumed_at: None,
+    };
+    put_json(state.store(), &format!("/ucloud/tokens/{hash}"), &token_rec)
+        .await?;
+
+    let manifest = state.current_manifest().await?;
+    let invite = UserInviteBundle {
+        version: 1,
+        manifest,
+        username: principal.username.clone(),
+        role: principal.role,
+        kind: principal.kind,
+        enroll_token: token,
+    };
+    let invite_compact = invite.to_compact_string()?;
+
+    Ok(Json(CreateUserResponse {
+        principal,
+        invite,
+        invite_compact,
+    }))
+}
+
+async fn list_wg_devices(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<Vec<WgDeviceRecord>>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadStatus)?;
+    let all: Vec<WgDeviceRecord> =
+        list_json(state.store(), "/ucloud/wg-devices/").await?;
+    let filtered = if caller.role >= Role::ClusterAdmin {
+        all
+    } else {
+        all.into_iter()
+            .filter(|d| d.owner_username == caller.username)
+            .collect()
+    };
+    Ok(Json(filtered))
+}
+
+async fn register_wg_device(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<RegisterWgDeviceRequest>,
+) -> Result<Json<RegisterWgDeviceResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageOwnWgDevice)?;
+    validate_dns_label(&req.device_name, "device_name")?;
+    if req.wireguard_pubkey.trim().is_empty() {
+        return Err(CtlError::BadRequest(
+            "wireguard_pubkey must not be empty".into(),
+        ));
+    }
+
+    // Reuse an existing active device slot if the same principal re-registers
+    // the same device name (e.g. rotating WG keys on the same laptop).
+    let existing: Vec<WgDeviceRecord> =
+        list_json(state.store(), "/ucloud/wg-devices/").await?;
+    let (device_id, wg_ip) = match existing.into_iter().find(|d| {
+        d.owner_username == caller.username
+            && d.device_name == req.device_name
+            && !d.revoked
+    }) {
+        Some(prev) => (prev.device_id, prev.wireguard_ip),
+        None => (NodeId::new(), state.allocate_wireguard_ip().await?),
+    };
+
+    let device = WgDeviceRecord {
+        device_id: device_id.clone(),
+        owner_username: caller.username.clone(),
+        device_name: req.device_name,
+        wireguard_ip: wg_ip,
+        wireguard_pubkey: req.wireguard_pubkey,
+        revoked: false,
+        created_at: Utc::now(),
+        revoked_at: None,
+    };
+    put_json(
+        state.store(),
+        &format!("/ucloud/wg-devices/{device_id}"),
+        &device,
+    )
+    .await?;
+
+    let pq_psk_ciphertext_b64 = match &req.pq_encapsulation_key_b64 {
+        Some(ek_b64) => {
+            let (ct, psk) = encapsulate_wg_psk(ek_b64)?;
+            let all_nodes: Vec<NodeRecord> =
+                list_json(state.store(), "/ucloud/nodes/").await?;
+            for ctrl in all_nodes.iter().filter(|n| {
+                n.role == NodeRole::Controller && n.state != NodeState::Revoked
+            }) {
+                state
+                    .store_peer_psk(&ctrl.node_id, &device_id, &psk)
+                    .await?;
+            }
+            Some(ct)
+        }
+        None => None,
+    };
+
+    let manifest = state.refresh_manifest_cache().await?;
+    let relay_peers = manifest
+        .bootstrap_cache
+        .wireguard_peers
+        .iter()
+        .filter(|p| p.is_relay)
+        .cloned()
+        .collect();
+    let net = &state.config().network;
+    let routes = vec![
+        net.wireguard_cidr.to_string(),
+        net.service_cidr.to_string(),
+        net.pod_cidr.to_string(),
+    ];
+
+    Ok(Json(RegisterWgDeviceResponse {
+        device,
+        wireguard_prefix_len: net.wireguard_cidr.prefix_len(),
+        routes,
+        relay_peers,
+        pq_psk_ciphertext_b64,
+        manifest,
+    }))
+}
+
+async fn revoke_wg_device(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(device_id): Path<String>,
+) -> Result<Json<RevokeResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    let key = format!("/ucloud/wg-devices/{device_id}");
+    let mut dev: WgDeviceRecord =
+        get_json(state.store(), &key).await?.ok_or_else(|| {
+            CtlError::NotFound(format!("wg device `{device_id}`"))
+        })?;
+    authorize(
+        &caller,
+        &Action::RevokeWgDevice {
+            owner_username: dev.owner_username.clone(),
+        },
+    )?;
+
+    dev.revoked = true;
+    dev.revoked_at = Some(Utc::now());
+    put_json(state.store(), &key, &dev).await?;
+    let _ = state.refresh_manifest_cache().await?;
+
+    Ok(Json(RevokeResponse {
+        revoked: true,
+        target: device_id,
+    }))
+}
+
+async fn issue_kubeconfig(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<KubeconfigResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::RequestKubeconfig)?;
+
+    let principal: PrincipalRecord = get_json(
+        state.store(),
+        &format!("/ucloud/principals/{}", caller.username),
+    )
+    .await?
+    .ok_or_else(|| {
+        CtlError::NotFound(format!("principal `{}`", caller.username))
+    })?;
+    if principal.revoked {
+        return Err(CtlError::Unauthenticated("principal is revoked".into()));
+    }
+
+    let ttl_secs: u64 = 24 * 3600;
+    let token = issue_user_kubeconfig_token(
+        state.kubeconfig(),
+        &principal,
+        &state.config().user_quotas,
+        ttl_secs,
+    )
+    .await
+    .map_err(CtlError::Storage)?;
+
+    let server_url = format!("https://{}:6443", state.local_wg_ip());
+    let kubeconfig_yaml = render_kubeconfig_yaml(
+        &state.config().org_name,
+        &principal.username,
+        &principal.k8s_namespace,
+        &server_url,
+        state.root_ca_cert_pem(),
+        &token,
+    );
+
+    Ok(Json(KubeconfigResponse {
+        kubeconfig_yaml,
+        server_url,
+        namespace: principal.k8s_namespace,
+        expires_in_secs: ttl_secs,
     }))
 }
 
@@ -1877,5 +2146,164 @@ mod tests {
             effective_node_state(&stale, now, Some(&stale.node_id)),
             NodeState::Ready
         );
+    }
+
+    async fn enroll_test_developer(
+        srv: &TestServer,
+        username: &str,
+    ) -> (CreateUserResponse, reqwest::Client) {
+        let ca = srv.init.manifest.ca_bundle_pem();
+        let created: CreateUserResponse = srv
+            .admin
+            .post(format!("{}/v1/users", srv.base))
+            .json(&CreateUserRequest {
+                username: username.to_string(),
+                email: None,
+                kind: PrincipalKind::Human,
+                role: Role::Developer,
+                constraints: PolicyConstraints::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (csr, key) = generate_p384_csr(username, &[], &[]).unwrap();
+        let enrolled: UserEnrollResponse = srv
+            .pinned
+            .post(format!("{}/v1/enroll/user", srv.base))
+            .json(&UserEnrollRequest {
+                enroll_token: created.invite.enroll_token.clone(),
+                csr_pem: csr,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let client =
+            build_mtls_client(&ca, &enrolled.cert.chain_pem, &key).unwrap();
+        (created, client)
+    }
+
+    async fn register_test_wg(
+        base: &str,
+        client: &reqwest::Client,
+        name: &str,
+        ek_b64: Option<String>,
+    ) -> RegisterWgDeviceResponse {
+        let wg = WireGuardKeypair::generate();
+        client
+            .post(format!("{base}/v1/wg/devices"))
+            .json(&RegisterWgDeviceRequest {
+                device_name: name.to_string(),
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                pq_encapsulation_key_b64: ek_b64,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wg_device_registration_reinvite_and_cascade_user_revocation() {
+        let srv = spawn_test_server().await;
+        let (created, bob) = enroll_test_developer(&srv, "bob").await;
+
+        let alice_dev =
+            register_test_wg(&srv.base, &srv.admin, "alice-laptop", None)
+                .await;
+        let bob_pq = PqPskKeypair::generate();
+        let bob_dev = register_test_wg(
+            &srv.base,
+            &bob,
+            "bob-laptop",
+            Some(bob_pq.encapsulation_key_b64()),
+        )
+        .await;
+        assert_ne!(alice_dev.device.wireguard_ip, bob_dev.device.wireguard_ip);
+        let psk = bob_pq
+            .decapsulate_wg_psk(
+                bob_dev.pq_psk_ciphertext_b64.as_deref().unwrap(),
+            )
+            .unwrap();
+
+        // Controller heartbeat receives bob's laptop PSK.
+        let hb: NodeHeartbeatResponse = srv
+            .admin
+            .post(format!(
+                "{}/v1/nodes/{}/heartbeat",
+                srv.base, srv.init.bootstrap_bundle.node0_id
+            ))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            hb.peer_psks
+                .get(&bob_dev.device.device_id)
+                .map(String::as_str),
+            Some(psk.as_str())
+        );
+
+        // Bob cannot revoke alice's WireGuard device.
+        let forbid = bob
+            .post(format!(
+                "{}/v1/wg/devices/{}/revoke",
+                srv.base, alice_dev.device.device_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbid.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Admin can re-invite existing active bob for a second workstation.
+        let reinv: CreateUserResponse = srv
+            .admin
+            .post(format!("{}/v1/users/bob/invite", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            reinv.principal.principal_id,
+            created.principal.principal_id
+        );
+
+        // Revoking bob must immediately purge his WireGuard peer from manifest.
+        let rev = srv
+            .admin
+            .post(format!("{}/v1/users/bob/revoke", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), reqwest::StatusCode::OK);
+        let after_manifest: GlobalManifest = srv
+            .pinned
+            .get(format!("{}/v1/manifest", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!after_manifest
+            .bootstrap_cache
+            .wireguard_peers
+            .iter()
+            .any(|p| p.node_id == bob_dev.device.device_id));
     }
 }

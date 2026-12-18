@@ -5,6 +5,7 @@ mod commands;
 mod context;
 mod interview;
 mod vault;
+mod wg;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -132,6 +133,22 @@ enum Command {
 
     /// Display Cluster 0 health, manifest revisions, and inventory summary.
     Status,
+
+    /// Display active local principal, role, cert expiry, and WireGuard info.
+    Whoami,
+
+    /// Connect this workstation to the private WireGuard cluster fabric.
+    Wg {
+        #[command(subcommand)]
+        action: WgCmd,
+    },
+
+    /// Fetch a short-lived Kubernetes kubeconfig pinned to the org Root CA.
+    Kubeconfig {
+        /// Output path for kubeconfig (defaults to context kubeconfig file).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 
     /// Inspect, verify, and synchronize the Global Manifest.
     Manifest {
@@ -292,8 +309,38 @@ enum UserCmd {
     },
     /// List principals registered in Cluster 0.
     List,
-    /// Immediately revoke a principal.
+    /// Re-issue a single-use 24h enrollment invite for an active user.
+    Invite {
+        username: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Immediately revoke a principal (API, WireGuard, and Kubernetes).
     Revoke { username: String },
+}
+
+#[derive(Subcommand)]
+enum WgCmd {
+    /// Register workstation keys and write a ready-to-use wg-quick config.
+    Config {
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Register workstation keys and bring up the local WireGuard tunnel.
+    Up {
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Tear down the local WireGuard tunnel.
+    Down,
+    /// Show local WireGuard device metadata and tunnel status.
+    Status,
+    /// List registered WireGuard workstation devices on Cluster 0.
+    List,
+    /// Revoke a workstation WireGuard device immediately.
+    Revoke { device_id: String },
 }
 
 #[derive(Subcommand)]
@@ -440,16 +487,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Status => {
             commands::cmd_status(cli.org.as_deref(), cli.endpoint).await
         }
-        Command::Manifest { action } => match action {
-            ManifestCmd::Inspect { file } => commands::cmd_manifest_inspect(
-                file.as_deref(),
-                cli.org.as_deref(),
-            ),
-            ManifestCmd::Sync => {
-                commands::cmd_manifest_sync(cli.org.as_deref(), cli.endpoint)
-                    .await
-            }
-        },
+        Command::Whoami => commands::cmd_whoami(cli.org.as_deref()),
+        Command::Wg { action } => {
+            dispatch_wg(action, cli.org.as_deref(), cli.endpoint).await
+        }
+        Command::Kubeconfig { out } => {
+            wg::cmd_kubeconfig(cli.org.as_deref(), cli.endpoint, out).await
+        }
+        Command::Manifest { action } => {
+            dispatch_manifest(action, cli.org.as_deref(), cli.endpoint).await
+        }
         Command::Recovery { action } => dispatch_recovery(action),
         Command::User { action } => {
             dispatch_user(action, cli.org.as_deref(), cli.endpoint).await
@@ -504,6 +551,19 @@ fn dispatch_bootstrap(
     }
 }
 
+async fn dispatch_manifest(
+    action: ManifestCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        ManifestCmd::Inspect { file } => {
+            commands::cmd_manifest_inspect(file.as_deref(), org)
+        }
+        ManifestCmd::Sync => commands::cmd_manifest_sync(org, endpoint).await,
+    }
+}
+
 fn dispatch_recovery(action: RecoveryCmd) -> Result<()> {
     match action {
         RecoveryCmd::Verify {
@@ -554,8 +614,31 @@ async fn dispatch_user(
             .await
         }
         UserCmd::List => commands::cmd_user_list(org, endpoint).await,
+        UserCmd::Invite { username, out } => {
+            commands::cmd_user_invite(org, endpoint, &username, out).await
+        }
         UserCmd::Revoke { username } => {
             commands::cmd_user_revoke(org, endpoint, &username).await
+        }
+    }
+}
+
+async fn dispatch_wg(
+    action: WgCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        WgCmd::Config { device, out } => {
+            let _ = wg::cmd_wg_config(org, endpoint, device, out).await?;
+            Ok(())
+        }
+        WgCmd::Up { device } => wg::cmd_wg_up(org, endpoint, device).await,
+        WgCmd::Down => wg::cmd_wg_down(org),
+        WgCmd::Status => wg::cmd_wg_status(org),
+        WgCmd::List => wg::cmd_wg_list(org, endpoint).await,
+        WgCmd::Revoke { device_id } => {
+            wg::cmd_wg_revoke(org, endpoint, &device_id).await
         }
     }
 }

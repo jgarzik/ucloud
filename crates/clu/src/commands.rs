@@ -577,6 +577,70 @@ pub async fn cmd_user_revoke(
     Ok(())
 }
 
+pub async fn cmd_user_invite(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    username: &str,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let resp: CreateUserResponse = client
+        .post_empty(&format!("/v1/users/{username}/invite"))
+        .await?;
+
+    println!(
+        "Issued fresh enrollment invite for `{}` (role: {}, namespace: {})",
+        resp.principal.username,
+        resp.principal.role,
+        resp.principal.k8s_namespace
+    );
+    if let Some(path) = out {
+        write_mode(&path, &format!("{}\n", resp.invite_compact), 0o600)?;
+        println!("Wrote single-use invite to {}", path.display());
+    } else {
+        println!("\nSingle-use invite (valid 24h):");
+        println!("  clu enroll '{}'", resp.invite_compact);
+    }
+    Ok(())
+}
+
+pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let remaining = ctx.meta.cert_expires_at - chrono::Utc::now();
+    let hours = remaining.num_hours();
+    let renew_note = if ctx.needs_auto_renewal() {
+        "will auto-renew on next API call"
+    } else {
+        "healthy"
+    };
+    println!(
+        "Organization: {} ({})",
+        ctx.meta.org_name, ctx.manifest.authoritative.org_domain
+    );
+    println!(
+        "Principal:    {} (role: {})",
+        ctx.meta.username, ctx.meta.role
+    );
+    println!("Namespace:    {}", ctx.meta.k8s_namespace);
+    println!(
+        "Client cert:  expires {} ({hours}h remaining, {renew_note})",
+        ctx.meta.cert_expires_at
+    );
+    if let Some(wg) = crate::wg::load_local_wg_state(&ctx.dir) {
+        println!(
+            "WireGuard:    {}/{} (device `{}`, iface `{}`)",
+            wg.wireguard_ip,
+            wg.wireguard_prefix_len,
+            wg.device_name,
+            wg.interface_name
+        );
+    } else {
+        println!("WireGuard:    not configured (run `clu wg up` or `clu wg config`)");
+    }
+    Ok(())
+}
+
 pub struct NodeAddOpts {
     pub org: Option<String>,
     pub endpoint: Option<String>,

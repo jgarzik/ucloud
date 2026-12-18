@@ -9,7 +9,7 @@ use ucloud_bundle::BootstrapBundle;
 use ucloud_core::{
     ClusterConfig, ClusterId, NodeCapabilities, NodeId, NodeRecord, NodeRole,
     NodeState, OrgId, PolicyConstraints, PrincipalId, PrincipalKind,
-    PrincipalRecord, Role,
+    PrincipalRecord, Role, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{CaMaterial, IssuedCertBundle};
@@ -240,12 +240,23 @@ impl AppState {
             })
     }
 
-    /// Allocates the next unused WireGuard IP inside `wireguard_cidr`.
+    /// Allocates the next unused WireGuard IP inside `wireguard_cidr`,
+    /// avoiding collisions across both cluster nodes and workstation devices.
     pub async fn allocate_wireguard_ip(&self) -> Result<Ipv4Addr, CtlError> {
         let nodes: Vec<NodeRecord> =
             list_json(self.store(), "/ucloud/nodes/").await?;
-        let mut used: Vec<Ipv4Addr> =
-            nodes.into_iter().map(|n| n.wireguard_ip).collect();
+        let devices: Vec<WgDeviceRecord> =
+            list_json(self.store(), "/ucloud/wg-devices/").await?;
+        let mut used: Vec<Ipv4Addr> = nodes
+            .into_iter()
+            .filter(|n| n.state != NodeState::Revoked)
+            .map(|n| n.wireguard_ip)
+            .collect();
+        for d in devices {
+            if !d.revoked {
+                used.push(d.wireguard_ip);
+            }
+        }
         used.push(self.node0_wg_ip());
 
         for ip in self.config().network.wireguard_cidr.hosts() {
@@ -338,7 +349,7 @@ impl AppState {
             endpoints = current.bootstrap_cache.cluster0_endpoints.clone();
         }
 
-        let peers = nodes
+        let mut peers: Vec<ucloud_core::WireGuardPeer> = nodes
             .into_iter()
             .filter(|n| {
                 n.state != NodeState::Revoked && !n.wireguard_pubkey.is_empty()
@@ -353,6 +364,25 @@ impl AppState {
                 is_relay: n.role == NodeRole::Controller,
             })
             .collect();
+
+        let devices: Vec<WgDeviceRecord> =
+            list_json(self.store(), "/ucloud/wg-devices/").await?;
+        for d in devices {
+            if !d.revoked && !d.wireguard_pubkey.is_empty() {
+                peers.push(ucloud_core::WireGuardPeer {
+                    node_id: d.device_id,
+                    hostname: format!(
+                        "{}-{}",
+                        d.owner_username, d.device_name
+                    ),
+                    public_key: d.wireguard_pubkey,
+                    preshared_key_id: None,
+                    wireguard_ip: d.wireguard_ip,
+                    endpoint: None,
+                    is_relay: false,
+                });
+            }
+        }
 
         let mut next_cache = current.bootstrap_cache.clone();
         next_cache.revision += 1;

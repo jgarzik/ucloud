@@ -1,6 +1,9 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{info, warn};
@@ -94,6 +97,127 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
     (k3s_ok, cm_ok)
 }
 
+/// Issues a short-lived bound ServiceAccount token inside `k3s` for `principal`.
+///
+/// Reconciles the user's namespace, ServiceAccount, and RBAC bindings first so
+/// founding admins and newly enrolled users work out of the box.
+pub async fn issue_user_kubeconfig_token(
+    kubeconfig: Option<&Path>,
+    principal: &PrincipalRecord,
+    quotas: &UserQuotaDefaults,
+    ttl_secs: u64,
+) -> Result<String, String> {
+    let kc_path = kubeconfig.filter(|p| p.exists()).ok_or_else(|| {
+        "k3s kubeconfig not available on this controller".to_string()
+    })?;
+
+    let manifest = render_user_k8s_yaml(principal, quotas);
+    apply_yaml(kc_path, &manifest).await?;
+
+    let output = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            &principal.k8s_namespace,
+            "create",
+            "token",
+            "ucloud-user",
+            &format!("--duration={ttl_secs}s"),
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_string());
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if token.is_empty() {
+        return Err("kubectl create token returned empty token".to_string());
+    }
+    Ok(token)
+}
+
+/// Immediately invalidates all issued `kubeconfig` tokens for `principal` by
+/// deleting their `ServiceAccount` (and any admin `ClusterRoleBinding`).
+pub async fn revoke_user_k8s_access(
+    kubeconfig: Option<&Path>,
+    principal: &PrincipalRecord,
+) {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return;
+    };
+    let bin = kubectl_bin();
+    let _ = Command::new(bin)
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            &principal.k8s_namespace,
+            "delete",
+            "serviceaccount",
+            "ucloud-user",
+            "--ignore-not-found",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    let _ = Command::new(bin)
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "delete",
+            "clusterrolebinding",
+            &format!("ucloud-admin-{}", principal.username),
+            "--ignore-not-found",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Renders a standalone `kubeconfig` YAML pinned to the organization's Root CA.
+pub fn render_kubeconfig_yaml(
+    org_name: &str,
+    username: &str,
+    namespace: &str,
+    server_url: &str,
+    root_ca_pem: &str,
+    bearer_token: &str,
+) -> String {
+    let ca_b64 = B64.encode(root_ca_pem.as_bytes());
+    let ctx_name = format!("ucloud-{org_name}");
+    format!(
+        concat!(
+            "apiVersion: v1\n",
+            "kind: Config\n",
+            "clusters:\n",
+            "  - name: {ctx_name}\n",
+            "    cluster:\n",
+            "      server: {server_url}\n",
+            "      certificate-authority-data: {ca_b64}\n",
+            "contexts:\n",
+            "  - name: {ctx_name}\n",
+            "    context:\n",
+            "      cluster: {ctx_name}\n",
+            "      namespace: {namespace}\n",
+            "      user: {username}\n",
+            "current-context: {ctx_name}\n",
+            "users:\n",
+            "  - name: {username}\n",
+            "    user:\n",
+            "      token: {bearer_token}\n",
+        ),
+        ctx_name = ctx_name,
+        server_url = server_url,
+        ca_b64 = ca_b64,
+        namespace = namespace,
+        username = username,
+        bearer_token = bearer_token,
+    )
+}
+
 pub fn render_user_k8s_yaml(
     principal: &PrincipalRecord,
     quotas: &UserQuotaDefaults,
@@ -106,7 +230,7 @@ pub fn render_user_k8s_yaml(
         Role::Viewer => "view",
     };
 
-    format!(
+    let mut yaml = format!(
         concat!(
             "apiVersion: v1\n",
             "kind: Namespace\n",
@@ -116,6 +240,12 @@ pub fn render_user_k8s_yaml(
             "    ucloud.io/owner: {user}\n",
             "    pod-security.kubernetes.io/enforce: baseline\n",
             "    pod-security.kubernetes.io/warn: restricted\n",
+            "---\n",
+            "apiVersion: v1\n",
+            "kind: ServiceAccount\n",
+            "metadata:\n",
+            "  name: ucloud-user\n",
+            "  namespace: {ns}\n",
             "---\n",
             "apiVersion: v1\n",
             "kind: ResourceQuota\n",
@@ -139,6 +269,9 @@ pub fn render_user_k8s_yaml(
             "  - kind: User\n",
             "    name: {user}\n",
             "    apiGroup: rbac.authorization.k8s.io\n",
+            "  - kind: ServiceAccount\n",
+            "    name: ucloud-user\n",
+            "    namespace: {ns}\n",
             "roleRef:\n",
             "  kind: ClusterRole\n",
             "  name: {cluster_role}\n",
@@ -152,7 +285,31 @@ pub fn render_user_k8s_yaml(
         mem_req = quotas.memory_requests,
         mem_lim = quotas.memory_limits,
         pods = quotas.max_pods,
-    )
+    );
+
+    if matches!(principal.role, Role::OrgAdmin | Role::ClusterAdmin) {
+        let _ = write!(
+            yaml,
+            concat!(
+                "---\n",
+                "apiVersion: rbac.authorization.k8s.io/v1\n",
+                "kind: ClusterRoleBinding\n",
+                "metadata:\n",
+                "  name: ucloud-admin-{user}\n",
+                "subjects:\n",
+                "  - kind: ServiceAccount\n",
+                "    name: ucloud-user\n",
+                "    namespace: {ns}\n",
+                "roleRef:\n",
+                "  kind: ClusterRole\n",
+                "  name: cluster-admin\n",
+                "  apiGroup: rbac.authorization.k8s.io\n",
+            ),
+            user = user,
+            ns = ns,
+        );
+    }
+    yaml
 }
 
 async fn apply_yaml(kubeconfig: &Path, yaml: &str) -> Result<(), String> {
@@ -202,7 +359,36 @@ mod tests {
         let yaml =
             render_user_k8s_yaml(&principal, &UserQuotaDefaults::default());
         assert!(yaml.contains("metadata:\n  name: u-bob\n"));
+        assert!(yaml.contains(
+            "kind: ServiceAccount\nmetadata:\n  name: ucloud-user\n"
+        ));
         assert!(yaml.contains("spec:\n  hard:\n    requests.cpu:"));
         assert!(yaml.contains("subjects:\n  - kind: User\n    name: bob\n"));
+        assert!(!yaml.contains("kind: ClusterRoleBinding"));
+
+        let mut admin = principal;
+        admin.username = "alice".to_string();
+        admin.k8s_namespace = "u-alice".to_string();
+        admin.role = Role::OrgAdmin;
+        let admin_yaml =
+            render_user_k8s_yaml(&admin, &UserQuotaDefaults::default());
+        assert!(admin_yaml.contains("kind: ClusterRoleBinding\n"));
+        assert!(admin_yaml.contains("  name: ucloud-admin-alice\n"));
+    }
+
+    #[test]
+    fn renders_indented_kubeconfig_yaml() {
+        let kc = render_kubeconfig_yaml(
+            "acme",
+            "bob",
+            "u-bob",
+            "https://10.90.0.1:6443",
+            "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n",
+            "eyJhbGciOi...",
+        );
+        assert!(kc.contains("clusters:\n  - name: ucloud-acme\n"));
+        assert!(kc.contains("      server: https://10.90.0.1:6443\n"));
+        assert!(kc.contains("      namespace: u-bob\n"));
+        assert!(kc.contains("      token: eyJhbGciOi...\n"));
     }
 }

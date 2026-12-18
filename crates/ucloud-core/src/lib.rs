@@ -14,7 +14,7 @@ pub use ids::{ClusterId, NetworkId, NodeId, OrgId, PrincipalId};
 pub use model::{
     ClusterStatus, DiskDevice, EnrollmentTokenRecord, IssuedCertRecord,
     NodeCapabilities, NodeRecord, NodeRole, NodeState, PrincipalRecord,
-    TokenPurpose, WireGuardPeer,
+    TokenPurpose, WgDeviceRecord, WireGuardPeer,
 };
 pub use rbac::{
     authorize, Action, CallerIdentity, PolicyConstraints, PrincipalKind, Role,

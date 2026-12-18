@@ -74,6 +74,19 @@ pub struct NodeRecord {
     pub last_seen: DateTime<Utc>,
 }
 
+/// Registered admin or user workstation WireGuard peer stored in `ucloud-etcd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgDeviceRecord {
+    pub device_id: NodeId,
+    pub owner_username: String,
+    pub device_name: String,
+    pub wireguard_ip: Ipv4Addr,
+    pub wireguard_pubkey: String,
+    pub revoked: bool,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
 /// Registered organizational principal (human, AI agent, or service).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRecord {

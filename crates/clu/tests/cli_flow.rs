@@ -353,6 +353,12 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
         &run_clu(&bob_cfg, &["--endpoint", &endpoint, "cert", "renew"]),
         "clu cert renew",
     );
+    verify_wg_whoami_and_reinvite(
+        work.path(),
+        &admin_cfg,
+        &bob_cfg,
+        &endpoint,
+    );
 
     let node_out = work.path().join("worker-1");
     assert_ok(
@@ -378,4 +384,58 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
         node_out.join("join.sh"),
     ]);
     server.abort();
+}
+
+fn verify_wg_whoami_and_reinvite(
+    work: &Path,
+    admin_cfg: &Path,
+    bob_cfg: &Path,
+    endpoint: &str,
+) {
+    let bob_wg_conf = work.join("bob-wg.conf");
+    assert_ok(
+        &run_clu(
+            bob_cfg,
+            &[
+                "--endpoint",
+                endpoint,
+                "wg",
+                "config",
+                "--device",
+                "laptop",
+                "--out",
+                bob_wg_conf.to_str().unwrap(),
+            ],
+        ),
+        "clu wg config",
+    );
+    let wg_text = std::fs::read_to_string(&bob_wg_conf).unwrap();
+    assert!(wg_text.contains("PresharedKey = "));
+    assert!(wg_text.contains("AllowedIPs = 10.90.0.0/16, 10.92.0.0/16"));
+
+    let who = run_clu(bob_cfg, &["whoami"]);
+    assert_ok(&who, "clu whoami");
+    let who_text = String::from_utf8_lossy(&who.stdout);
+    assert!(who_text.contains("Principal:    bob (role: developer)"));
+    assert!(who_text.contains("WireGuard:    10.90."));
+
+    let reinv_file = work.join("bob-reinv.invite");
+    assert_ok(
+        &run_clu(
+            admin_cfg,
+            &[
+                "--endpoint",
+                endpoint,
+                "user",
+                "invite",
+                "bob",
+                "--out",
+                reinv_file.to_str().unwrap(),
+            ],
+        ),
+        "clu user invite",
+    );
+    assert!(std::fs::read_to_string(&reinv_file)
+        .unwrap()
+        .starts_with("ucloud-invite-v1:"));
 }

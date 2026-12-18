@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
     HaMode, NodeCapabilities, NodeId, NodeRecord, NodeRole, PolicyConstraints,
-    PrincipalKind, PrincipalRecord, Role, WireGuardPeer,
+    PrincipalKind, PrincipalRecord, Role, WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::IssuedCertBundle;
@@ -152,6 +152,31 @@ pub struct IssueServiceCertRequest {
 pub struct RevokeResponse {
     pub revoked: bool,
     pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterWgDeviceRequest {
+    pub device_name: String,
+    pub wireguard_pubkey: String,
+    pub pq_encapsulation_key_b64: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RegisterWgDeviceResponse {
+    pub device: WgDeviceRecord,
+    pub wireguard_prefix_len: u8,
+    pub routes: Vec<String>,
+    pub relay_peers: Vec<WireGuardPeer>,
+    pub pq_psk_ciphertext_b64: Option<String>,
+    pub manifest: GlobalManifest,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KubeconfigResponse {
+    pub kubeconfig_yaml: String,
+    pub server_url: String,
+    pub namespace: String,
+    pub expires_in_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

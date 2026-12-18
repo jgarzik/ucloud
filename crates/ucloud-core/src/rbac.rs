@@ -107,6 +107,9 @@ pub enum Action {
     ReadStatus,
     ReadManifest,
     RenewSelfCert,
+    ManageOwnWgDevice,
+    RevokeWgDevice { owner_username: String },
+    RequestKubeconfig,
     IssueServiceCert { dns_names: Vec<String> },
     RevokeServiceCert { owner_username: String },
     ManageUsers,
@@ -139,6 +142,30 @@ pub fn authorize(
     match action {
         Action::ReadStatus | Action::ReadManifest | Action::RenewSelfCert => {
             Ok(())
+        }
+        Action::ManageOwnWgDevice | Action::RequestKubeconfig => {
+            if caller.kind == PrincipalKind::Service {
+                Err(CoreError::Unauthorized(
+                    "service/node identities cannot register workstation \
+                     WireGuard devices or request user kubeconfigs"
+                        .to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Action::RevokeWgDevice { owner_username } => {
+            if caller.role >= Role::ClusterAdmin
+                || caller.username == *owner_username
+            {
+                Ok(())
+            } else {
+                Err(CoreError::Unauthorized(format!(
+                    "`{}` cannot revoke WireGuard devices owned by \
+                     `{owner_username}`",
+                    caller.username
+                )))
+            }
         }
         Action::IssueServiceCert { dns_names } => {
             authorize_service_cert(caller, dns_names)
