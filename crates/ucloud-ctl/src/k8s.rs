@@ -267,6 +267,32 @@ pub async fn uncordon_k8s_node(
     Ok(())
 }
 
+/// Removes a revoked node object from Kubernetes (`kubectl delete node`).
+pub async fn delete_k8s_node(
+    kubeconfig: Option<&Path>,
+    hostname: &str,
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "delete",
+            "node",
+            hostname,
+            "--ignore-not-found",
+            "--request-timeout=15s",
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 /// Renders a standalone `kubeconfig` YAML pinned to the organization's Root CA.
 pub fn render_kubeconfig_yaml(
     org_name: &str,

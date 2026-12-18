@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use ucloud_bundle::{
     BootstrapBundle, ControllerApplyPayload, ControllerCsrReport,
 };
-use ucloud_core::{NodeRole, OrgId, PrincipalKind, Role};
+use ucloud_core::{NodeRole, OrgId, PrincipalId, PrincipalKind, Role};
 use ucloud_pki::{
     generate_k3s_cas_from_infra, generate_sub_ca_csr, issue_infra_cert,
     sign_user_csr, CaMaterial, InfraCertRequest, PqPskKeypair,
@@ -162,6 +162,8 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
             .await;
     }
 
+    let admin_principal_id =
+        payload.admin_principal_id.clone().unwrap_or_default();
     let certs = issue_local_controller_certs(&payload, &infra_ca)?;
     start_controller_etcd_and_ctl(
         &driver,
@@ -170,30 +172,18 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
         &infra_ca,
         &certs,
         &pending,
+        &admin_principal_id,
     )
     .await?;
     start_controller_k3s(&driver, &payload, &infra_ca)?;
 
     if let Some(admin_csr_pem) = &payload.admin_csr_pem {
-        let admin_cert = sign_user_csr(
+        sign_and_write_founding_admin_cert(
             &identity_ca,
-            &payload.manifest.authoritative.root_ca_cert_pem,
+            &payload,
+            &admin_principal_id,
             admin_csr_pem,
-            &UserCertRequest {
-                org_id: &payload.manifest.authoritative.org_id,
-                username: &payload.config.admin_username,
-                kind: PrincipalKind::Human,
-                role: Role::OrgAdmin,
-                ttl_days: payload.config.pki.user_cert_ttl_days,
-            },
-        )?;
-        let out_dir = payload_path
-            .parent()
-            .unwrap_or_else(|| Path::new("/tmp/ucloud-stage"));
-        write_file_mode(
-            &out_dir.join("admin-cert.json"),
-            &serde_json::to_string_pretty(&admin_cert)?,
-            0o644,
+            payload_path,
         )?;
     }
 
@@ -204,6 +194,36 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
     let _ = std::fs::remove_file(payload_path);
     info!(hostname = %payload.hostname, "controller Stage 2 complete");
     Ok(())
+}
+
+fn sign_and_write_founding_admin_cert(
+    identity_ca: &CaMaterial,
+    payload: &ControllerApplyPayload,
+    admin_principal_id: &PrincipalId,
+    admin_csr_pem: &str,
+    payload_path: &Path,
+) -> Result<()> {
+    let admin_cert = sign_user_csr(
+        identity_ca,
+        &payload.manifest.authoritative.root_ca_cert_pem,
+        admin_csr_pem,
+        &UserCertRequest {
+            org_id: &payload.manifest.authoritative.org_id,
+            principal_id: admin_principal_id,
+            username: &payload.config.admin_username,
+            kind: PrincipalKind::Human,
+            role: Role::OrgAdmin,
+            ttl_days: payload.config.pki.user_cert_ttl_days,
+        },
+    )?;
+    let out_dir = payload_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp/ucloud-stage"));
+    write_file_mode(
+        &out_dir.join("admin-cert.json"),
+        &serde_json::to_string_pretty(&admin_cert)?,
+        0o644,
+    )
 }
 
 async fn wait_for_ha_raft_peer(initial_cluster: &str, self_wg_ip: Ipv4Addr) {
@@ -247,6 +267,7 @@ async fn start_controller_etcd_and_ctl(
     infra_ca: &CaMaterial,
     certs: &LocalControllerCerts,
     pending: &PendingControllerKeys,
+    admin_principal_id: &PrincipalId,
 ) -> Result<()> {
     let ca_bundle = payload.manifest.ca_bundle_pem();
     let (etcd_cluster, etcd_state) = match &payload.ha_join {
@@ -282,7 +303,14 @@ async fn start_controller_etcd_and_ctl(
         },
     )?;
 
-    stage_ctl_files(payload, identity_ca, infra_ca, certs, pending)?;
+    stage_ctl_files(
+        payload,
+        identity_ca,
+        infra_ca,
+        certs,
+        pending,
+        admin_principal_id,
+    )?;
     if let Some(ha) = &payload.ha_join {
         promote_etcd_learner(
             &ha.etcd_initial_cluster,
@@ -582,6 +610,7 @@ fn stage_ctl_files(
     infra_ca: &CaMaterial,
     certs: &LocalControllerCerts,
     pending: &PendingControllerKeys,
+    admin_principal_id: &PrincipalId,
 ) -> Result<()> {
     let ctl_dir = Path::new("/var/lib/ucloud/ctl");
     std::fs::create_dir_all(ctl_dir)?;
@@ -644,6 +673,7 @@ fn stage_ctl_files(
             node0_cert: certs.node.clone(),
             k3s_token: payload.k3s_token.clone(),
             k3s_agent_token: payload.k3s_agent_token.clone(),
+            admin_principal_id: Some(admin_principal_id.clone()),
         };
         write_file_mode(
             &ctl_dir.join("seed-bundle.json"),

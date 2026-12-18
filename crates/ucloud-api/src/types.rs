@@ -162,6 +162,25 @@ pub struct UpdateManifestRequest {
     pub manifest: GlobalManifest,
 }
 
+/// Request to reserve a collision-free WireGuard IP for a new HA controller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AllocateControllerIpRequest {
+    pub hostname: String,
+}
+
+/// Server-allocated WireGuard IP reserved for an incoming HA controller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AllocateControllerIpResponse {
+    pub wireguard_ip: Ipv4Addr,
+}
+
+/// Request to revoke a Cluster 0 controller node along with an
+/// Org-Root-signed Global Manifest marking its Identity/Infra CAs revoked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeControllerRequest {
+    pub updated_manifest: GlobalManifest,
+}
+
 /// Request to register a new HA Cluster 0 controller node after `enable-ha`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterControllerRequest {

@@ -88,6 +88,24 @@ pub struct NodeRecord {
     pub reboot_force: bool,
 }
 
+/// Mutable host heartbeat telemetry stored separately from the authoritative
+/// `NodeRecord` (`/ucloud/node-status/{node_id}`) so high-frequency heartbeats
+/// never race with control-plane revocations or metadata updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatusRecord {
+    pub node_id: NodeId,
+    pub capabilities: NodeCapabilities,
+    pub last_seen: DateTime<Utc>,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    #[serde(default)]
+    pub reboot_required: bool,
+    #[serde(default)]
+    pub reboot_required_pkgs: Vec<String>,
+    #[serde(default)]
+    pub k3s_ready: bool,
+}
+
 /// Lifecycle phase of a cluster-coordinated node reboot lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -181,6 +199,8 @@ pub struct IssuedCertRecord {
     pub serial_hex: String,
     pub subject_cn: String,
     pub owner_username: String,
+    #[serde(default)]
+    pub owner_principal_id: Option<PrincipalId>,
     pub dns_names: Vec<String>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,

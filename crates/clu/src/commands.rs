@@ -811,12 +811,35 @@ pub async fn cmd_maintenance_resume(
 pub async fn cmd_node_revoke(
     org: Option<&str>,
     endpoint: Option<String>,
-    node_id: &str,
+    node_ref: &str,
+    passphrase: Option<String>,
+    shares: &[String],
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
-    let client = CluClient::connect(ctx, endpoint).await?;
+    let client = CluClient::connect(ctx, endpoint.clone()).await?;
+    let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    if let Some(target) = nodes
+        .iter()
+        .find(|n| n.node_id.as_str() == node_ref || n.hostname == node_ref)
+    {
+        if target.role == NodeRole::Controller {
+            return crate::ceremony::cmd_controller_revoke(
+                org,
+                endpoint,
+                &target.node_id,
+                passphrase,
+                shares,
+            )
+            .await;
+        }
+        let resp: RevokeResponse = client
+            .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
+            .await?;
+        println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
+        return Ok(());
+    }
     let resp: RevokeResponse = client
-        .post_empty(&format!("/v1/nodes/{node_id}/revoke"))
+        .post_empty(&format!("/v1/nodes/{node_ref}/revoke"))
         .await?;
     println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
     Ok(())

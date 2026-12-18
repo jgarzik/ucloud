@@ -392,8 +392,14 @@ enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Revoke a node and remove it from the Global Manifest WireGuard cache.
-    Revoke { node_id: String },
+    /// Revoke a node (workers directly; controllers via Org-Root CA revocation).
+    Revoke {
+        node_id: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -704,8 +710,19 @@ async fn dispatch_node(
             )
             .await
         }
-        NodeCmd::Revoke { node_id } => {
-            commands::cmd_node_revoke(org.as_deref(), endpoint, &node_id).await
+        NodeCmd::Revoke {
+            node_id,
+            passphrase,
+            shares,
+        } => {
+            commands::cmd_node_revoke(
+                org.as_deref(),
+                endpoint,
+                &node_id,
+                passphrase,
+                &shares,
+            )
+            .await
         }
     }
 }

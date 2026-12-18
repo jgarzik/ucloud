@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
 use crate::server::effective_node_state;
 use crate::state::AppState;
-use crate::store::{get_json, list_json, put_json};
+use crate::store::{create_json_if_absent, get_json, list_json, put_json};
 use crate::CtlError;
 
 /// Key storing cluster-wide maintenance pause / circuit-breaker state.
@@ -103,8 +103,7 @@ pub async fn evaluate_reboot_for_heartbeat(
     // 4. Enforce concurrency cap and controller HA quorum safety.
     let manifest = state.current_manifest().await?;
     let ha_mode = manifest.authoritative.governance.ha_mode;
-    let all_nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
+    let all_nodes = state.load_merged_nodes().await?;
     let max_concurrent = usize::from(policy.max_concurrent_nodes.max(1));
 
     if !passes_safety_gates(
@@ -323,7 +322,9 @@ async fn try_claim_draining_lock(
     };
 
     let key = lock_key(&node.node_id);
-    put_json(state.store(), &key, &lock).await?;
+    if !create_json_if_absent(state.store(), &key, &lock).await? {
+        return Ok(None);
+    }
 
     // Linearizable multi-controller tie-breaker: re-read all locks and back
     // off if concurrent controllers exceeded concurrency or controller limit.

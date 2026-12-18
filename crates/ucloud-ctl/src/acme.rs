@@ -344,6 +344,7 @@ pub async fn finalize_order(
         serial_hex: issued.serial_hex.clone(),
         subject_cn: cn,
         owner_username: "system:acme".to_string(),
+        owner_principal_id: None,
         dns_names: order.dns_names.clone(),
         issued_at: Utc::now(),
         expires_at: issued.expires_at,

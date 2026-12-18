@@ -9,14 +9,17 @@ use serde::{Deserialize, Serialize};
 use ucloud_bundle::BootstrapBundle;
 use ucloud_core::{
     ClusterConfig, ClusterId, NodeCapabilities, NodeId, NodeRecord, NodeRole,
-    NodeState, OrgId, PolicyConstraints, PrincipalId, PrincipalKind,
+    NodeState, NodeStatusRecord, OrgId, PolicyConstraints, PrincipalKind,
     PrincipalRecord, Role, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{CaMaterial, IssuedCertBundle};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::store::{get_json, list_json, put_json, StateStore};
+use crate::store::{
+    compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
+    list_json, put_json, StateStore,
+};
 use crate::CtlError;
 
 /// Runtime CA and controller key material loaded from disk by `ucloud-ctl`.
@@ -59,71 +62,7 @@ impl AppState {
             .await?
             .is_none()
         {
-            put_json(store.as_ref(), "/ucloud/config", &bundle.config).await?;
-            put_json(store.as_ref(), "/ucloud/k3s_token", &bundle.k3s_token)
-                .await?;
-            let agent_tok = if bundle.k3s_agent_token.is_empty() {
-                let raw: [u8; 32] = rand::rng().random();
-                hex::encode(raw)
-            } else {
-                bundle.k3s_agent_token.clone()
-            };
-            put_json(store.as_ref(), "/ucloud/k3s_agent_token", &agent_tok)
-                .await?;
-
-            let admin = PrincipalRecord {
-                principal_id: PrincipalId::new(),
-                username: bundle.config.admin_username.clone(),
-                email: bundle.config.admin_email.clone(),
-                kind: PrincipalKind::Human,
-                role: Role::OrgAdmin,
-                k8s_namespace: format!("u-{}", bundle.config.admin_username),
-                constraints: PolicyConstraints::default(),
-                revoked: false,
-                created_at: Utc::now(),
-                revoked_at: None,
-            };
-            put_json(
-                store.as_ref(),
-                &format!("/ucloud/principals/{}", admin.username),
-                &admin,
-            )
-            .await?;
-
-            let node0 = NodeRecord {
-                node_id: bundle.node0_id.clone(),
-                cluster_id: cluster0_id.clone(),
-                hostname: bundle.config.node0.hostname.clone(),
-                role: NodeRole::Controller,
-                state: NodeState::Ready,
-                wireguard_ip: bundle.node0_wg_ip,
-                wireguard_pubkey: bundle.node0_wg_public_key.clone(),
-                endpoint: Some(format!(
-                    "{}:{}",
-                    bundle.config.node0.endpoint,
-                    bundle.config.network.wireguard_port
-                )),
-                capabilities: NodeCapabilities::default(),
-                enrolled_at: Utc::now(),
-                last_seen: Utc::now(),
-                boot_id: None,
-                reboot_required: false,
-                reboot_required_pkgs: Vec::new(),
-                cordoned: false,
-                reboot_requested_at: None,
-                reboot_force: false,
-            };
-            put_json(
-                store.as_ref(),
-                &format!("/ucloud/nodes/{}", node0.node_id),
-                &node0,
-            )
-            .await?;
-            // Write `/ucloud/manifest` LAST as the atomic seed-complete marker
-            // so a partial first-boot failure can safely retry without locking
-            // out the founding admin.
-            put_json(store.as_ref(), "/ucloud/manifest", &bundle.manifest)
-                .await?;
+            seed_initial_store(store.as_ref(), bundle, &cluster0_id).await?;
         }
 
         let keys = ControllerKeys {
@@ -265,9 +204,44 @@ impl AppState {
             })
     }
 
-    /// Allocates the next unused WireGuard IP inside `wireguard_cidr`,
-    /// avoiding collisions across both cluster nodes and workstation devices.
-    pub async fn allocate_wireguard_ip(&self) -> Result<Ipv4Addr, CtlError> {
+    pub async fn current_manifest_with_rev(
+        &self,
+    ) -> Result<(GlobalManifest, i64), CtlError> {
+        get_json_with_rev(self.store(), "/ucloud/manifest")
+            .await?
+            .ok_or_else(|| {
+                CtlError::Storage("Global Manifest missing from store".into())
+            })
+    }
+
+    /// Loads all nodes from `/ucloud/nodes/` merged with live telemetry from
+    /// `/ucloud/node-status/` so heartbeats never race with revocations.
+    pub async fn load_merged_nodes(
+        &self,
+    ) -> Result<Vec<NodeRecord>, CtlError> {
+        let mut nodes: Vec<NodeRecord> =
+            list_json(self.store(), "/ucloud/nodes/").await?;
+        let statuses: Vec<NodeStatusRecord> =
+            list_json(self.store(), "/ucloud/node-status/").await?;
+        let by_id: BTreeMap<NodeId, NodeStatusRecord> = statuses
+            .into_iter()
+            .map(|s| (s.node_id.clone(), s))
+            .collect();
+        for node in &mut nodes {
+            if let Some(st) = by_id.get(&node.node_id) {
+                merge_node_status(node, st);
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Atomically allocates and reserves the next unused WireGuard IP inside
+    /// `wireguard_cidr` via `/ucloud/wg-ips/{ip}` CAS so concurrent node,
+    /// controller, and workstation registrations can never collide.
+    pub async fn allocate_wireguard_ip(
+        &self,
+        owner: &str,
+    ) -> Result<Ipv4Addr, CtlError> {
         let nodes: Vec<NodeRecord> =
             list_json(self.store(), "/ucloud/nodes/").await?;
         let devices: Vec<WgDeviceRecord> =
@@ -285,13 +259,27 @@ impl AppState {
         used.push(self.node0_wg_ip());
 
         for ip in self.config().network.wireguard_cidr.hosts() {
-            if !used.contains(&ip) {
+            if used.contains(&ip) {
+                continue;
+            }
+            let key = format!("/ucloud/wg-ips/{ip}");
+            if create_json_if_absent(self.store(), &key, &owner.to_string())
+                .await?
+            {
                 return Ok(ip);
             }
         }
         Err(CtlError::Conflict(
             "wireguard_cidr address pool exhausted".into(),
         ))
+    }
+
+    /// Releases a previously reserved WireGuard IP key on revocation/rollback.
+    pub async fn release_wireguard_ip(
+        &self,
+        ip: Ipv4Addr,
+    ) -> Result<(), CtlError> {
+        self.store().delete(&format!("/ucloud/wg-ips/{ip}")).await
     }
 
     /// Persists a symmetric WireGuard preshared key for both directions of a
@@ -356,11 +344,43 @@ impl AppState {
     }
 
     /// Refreshes and re-signs the Global Manifest Bootstrap Cache with the
-    /// latest active WireGuard peers and controller API endpoints.
+    /// latest active WireGuard peers and controller API endpoints using
+    /// optimistic etcd CAS so concurrent updates never clobber each other.
     pub async fn refresh_manifest_cache(
         &self,
     ) -> Result<GlobalManifest, CtlError> {
-        let current = self.current_manifest().await?;
+        let ctl_key =
+            self.controller_cert().key_pem.as_deref().ok_or_else(|| {
+                CtlError::Internal("missing controller key".into())
+            })?;
+        for _ in 0..8 {
+            let (current, rev) = self.current_manifest_with_rev().await?;
+            let next_cache = self.build_bootstrap_cache(&current).await?;
+            let updated = current.refresh_bootstrap_cache(
+                next_cache,
+                ctl_key,
+                &self.controller_cert().cert_pem,
+            )?;
+            if compare_and_put_json(
+                self.store(),
+                "/ucloud/manifest",
+                rev,
+                &updated,
+            )
+            .await?
+            {
+                return Ok(updated);
+            }
+        }
+        Err(CtlError::Conflict(
+            "concurrent manifest updates exceeded CAS retry budget".into(),
+        ))
+    }
+
+    async fn build_bootstrap_cache(
+        &self,
+        current: &GlobalManifest,
+    ) -> Result<ucloud_manifest::BootstrapCacheSection, CtlError> {
         let nodes: Vec<NodeRecord> =
             list_json(self.store(), "/ucloud/nodes/").await?;
 
@@ -436,19 +456,93 @@ impl AppState {
             ucloud_manifest::BootstrapCacheSection::default_expires_at(now);
         next_cache.cluster0_endpoints = endpoints;
         next_cache.wireguard_peers = peers;
-
-        let ctl_key =
-            self.controller_cert().key_pem.as_deref().ok_or_else(|| {
-                CtlError::Internal("missing controller key".into())
-            })?;
-        let updated = current.refresh_bootstrap_cache(
-            next_cache,
-            ctl_key,
-            &self.controller_cert().cert_pem,
-        )?;
-        put_json(self.store(), "/ucloud/manifest", &updated).await?;
-        Ok(updated)
+        Ok(next_cache)
     }
+}
+
+pub fn merge_node_status(node: &mut NodeRecord, st: &NodeStatusRecord) {
+    node.capabilities.clone_from(&st.capabilities);
+    node.last_seen = st.last_seen;
+    node.boot_id.clone_from(&st.boot_id);
+    node.reboot_required = st.reboot_required;
+    node.reboot_required_pkgs
+        .clone_from(&st.reboot_required_pkgs);
+    if node.state == NodeState::Ready && !st.k3s_ready {
+        node.state = NodeState::Pending;
+    } else if node.state == NodeState::Pending && st.k3s_ready {
+        node.state = NodeState::Ready;
+    }
+}
+
+async fn seed_initial_store(
+    store: &dyn StateStore,
+    bundle: &BootstrapBundle,
+    cluster0_id: &ClusterId,
+) -> Result<(), CtlError> {
+    put_json(store, "/ucloud/config", &bundle.config).await?;
+    put_json(store, "/ucloud/k3s_token", &bundle.k3s_token).await?;
+    let agent_tok = if bundle.k3s_agent_token.is_empty() {
+        let raw: [u8; 32] = rand::rng().random();
+        hex::encode(raw)
+    } else {
+        bundle.k3s_agent_token.clone()
+    };
+    put_json(store, "/ucloud/k3s_agent_token", &agent_tok).await?;
+
+    let admin_pid = bundle.admin_principal_id.clone().unwrap_or_default();
+    let admin = PrincipalRecord {
+        principal_id: admin_pid,
+        username: bundle.config.admin_username.clone(),
+        email: bundle.config.admin_email.clone(),
+        kind: PrincipalKind::Human,
+        role: Role::OrgAdmin,
+        k8s_namespace: format!("u-{}", bundle.config.admin_username),
+        constraints: PolicyConstraints::default(),
+        revoked: false,
+        created_at: Utc::now(),
+        revoked_at: None,
+    };
+    put_json(
+        store,
+        &format!("/ucloud/principals/{}", admin.username),
+        &admin,
+    )
+    .await?;
+
+    let node0 = NodeRecord {
+        node_id: bundle.node0_id.clone(),
+        cluster_id: cluster0_id.clone(),
+        hostname: bundle.config.node0.hostname.clone(),
+        role: NodeRole::Controller,
+        state: NodeState::Ready,
+        wireguard_ip: bundle.node0_wg_ip,
+        wireguard_pubkey: bundle.node0_wg_public_key.clone(),
+        endpoint: Some(format!(
+            "{}:{}",
+            bundle.config.node0.endpoint, bundle.config.network.wireguard_port
+        )),
+        capabilities: NodeCapabilities::default(),
+        enrolled_at: Utc::now(),
+        last_seen: Utc::now(),
+        boot_id: None,
+        reboot_required: false,
+        reboot_required_pkgs: Vec::new(),
+        cordoned: false,
+        reboot_requested_at: None,
+        reboot_force: false,
+    };
+    put_json(store, &format!("/ucloud/nodes/{}", node0.node_id), &node0)
+        .await?;
+    let _ = create_json_if_absent(
+        store,
+        &format!("/ucloud/wg-ips/{}", node0.wireguard_ip),
+        &format!("node:{}", node0.node_id),
+    )
+    .await?;
+    // Write `/ucloud/manifest` LAST as the atomic seed-complete marker
+    // so a partial first-boot failure can safely retry without locking
+    // out the founding admin.
+    put_json(store, "/ucloud/manifest", &bundle.manifest).await
 }
 
 fn strip_wg_port(endpoint: &str) -> &str {

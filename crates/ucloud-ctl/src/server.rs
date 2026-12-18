@@ -16,7 +16,8 @@ use tokio_rustls::TlsAcceptor;
 use tower::Service;
 use tracing::{info, warn};
 use ucloud_api::{
-    build_server_tls_config, CertRenewRequest, CreateNodeRequest,
+    build_server_tls_config, AllocateControllerIpRequest,
+    AllocateControllerIpResponse, CertRenewRequest, CreateNodeRequest,
     CreateNodeResponse, CreateUserRequest, CreateUserResponse,
     EnableHaResponse, HealthResponse, IssueServiceCertRequest,
     KubeconfigResponse, MaintenanceStatusResponse, NodeHeartbeatRequest,
@@ -24,8 +25,8 @@ use ucloud_api::{
     NodeRebootRequest, NodeRebootResponse, PauseMaintenanceRequest,
     RegisterControllerRequest, RegisterControllerResponse,
     RegisterWgDeviceRequest, RegisterWgDeviceResponse,
-    ResumeMaintenanceRequest, RevokeResponse, UpdateManifestRequest,
-    UserEnrollRequest, UserEnrollResponse,
+    ResumeMaintenanceRequest, RevokeControllerRequest, RevokeResponse,
+    UpdateManifestRequest, UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
@@ -34,8 +35,8 @@ use ucloud_core::{
     authorize, validate_dns_label, validate_wg_endpoint, Action,
     CallerIdentity, ClusterStatus, EnrollmentTokenRecord, HaMode,
     IssuedCertRecord, MaintenanceState, NodeCapabilities, NodeId, NodeRecord,
-    NodeRole, NodeState, PolicyConstraints, PrincipalId, PrincipalKind,
-    PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
+    NodeRole, NodeState, NodeStatusRecord, PolicyConstraints, PrincipalId,
+    PrincipalKind, PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -47,15 +48,19 @@ use uuid::Uuid;
 
 use crate::acme;
 use crate::k8s::{
-    issue_user_kubeconfig_token, probe_k8s_health, reconcile_user_namespace,
-    render_kubeconfig_yaml, revoke_user_k8s_access, uncordon_k8s_node,
+    delete_k8s_node, issue_user_kubeconfig_token, probe_k8s_health,
+    reconcile_user_namespace, render_kubeconfig_yaml, revoke_user_k8s_access,
+    uncordon_k8s_node,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
     lock_key, DEFAULT_REBOOT_TIMEOUT_SECS, MAINTENANCE_STATE_KEY,
 };
-use crate::state::AppState;
-use crate::store::{get_json, list_json, put_json};
+use crate::state::{merge_node_status, AppState};
+use crate::store::{
+    compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
+    list_json, put_json,
+};
 use crate::CtlError;
 
 /// Verified X.509 client certificate PEM extracted from the TLS session.
@@ -73,7 +78,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/manifest", get(get_manifest))
         .route("/v1/status", get(get_status))
         .route("/v1/cluster/enable-ha", post(enable_ha))
+        .route("/v1/controllers/allocate-ip", post(allocate_controller_ip))
         .route("/v1/controllers/register", post(register_controller))
+        .route("/v1/controllers/{node_id}/revoke", post(revoke_controller))
         .route("/v1/enroll/user", post(enroll_user))
         .route("/v1/certs/renew", post(renew_self_cert))
         .route("/v1/users", get(list_users).post(create_user))
@@ -254,14 +261,15 @@ async fn authenticate_caller(
     })?;
 
     let expected_spiffe = format!(
-        "spiffe://{}/principal/{}/{}",
+        "spiffe://{}/principal/{}/{}/{}",
         state.org_id(),
         principal.kind,
+        principal.principal_id,
         principal.username
     );
     if info.spiffe_uri.as_deref() != Some(expected_spiffe.as_str()) {
         return Err(CtlError::Unauthenticated(
-            "principal certificate SPIFFE URI mismatch".into(),
+            "principal certificate SPIFFE URI or principal_id mismatch".into(),
         ));
     }
 
@@ -361,8 +369,7 @@ async fn get_status(
     authorize(&caller, &Action::ReadStatus)?;
 
     let manifest = state.current_manifest().await?;
-    let nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
+    let nodes = state.load_merged_nodes().await?;
     let principals: Vec<PrincipalRecord> =
         list_json(state.store(), "/ucloud/principals/").await?;
     let certs: Vec<IssuedCertRecord> =
@@ -419,7 +426,7 @@ async fn enable_ha(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::EnableHa)?;
 
-    let current = state.current_manifest().await?;
+    let (current, rev) = state.current_manifest_with_rev().await?;
     current
         .verify_update(&req.manifest)
         .map_err(|e| CtlError::BadRequest(e.to_string()))?;
@@ -429,7 +436,18 @@ async fn enable_ha(
         ));
     }
 
-    put_json(state.store(), "/ucloud/manifest", &req.manifest).await?;
+    if !compare_and_put_json(
+        state.store(),
+        "/ucloud/manifest",
+        rev,
+        &req.manifest,
+    )
+    .await?
+    {
+        return Err(CtlError::Conflict(
+            "Global Manifest was updated concurrently; retry".into(),
+        ));
+    }
     info!(
         rev = req.manifest.authoritative.revision,
         by = %caller.username,
@@ -471,6 +489,20 @@ fn validate_wg_pubkey(pubkey: &str) -> Result<(), CtlError> {
     Ok(())
 }
 
+async fn allocate_controller_ip(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<AllocateControllerIpRequest>,
+) -> Result<Json<AllocateControllerIpResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::EnableHa)?;
+    validate_dns_label(&req.hostname, "hostname")?;
+    let ip = state
+        .allocate_wireguard_ip(&format!("controller:{}", req.hostname))
+        .await?;
+    Ok(Json(AllocateControllerIpResponse { wireguard_ip: ip }))
+}
+
 async fn register_controller(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -484,9 +516,21 @@ async fn register_controller(
         validate_wg_endpoint(ep)?;
     }
 
-    let existing_nodes =
+    let (existing_nodes, manifest_rev) =
         validate_controller_registration(&state, &req).await?;
-    put_json(state.store(), "/ucloud/manifest", &req.updated_manifest).await?;
+    reserve_controller_wg_ip(&state, &req.hostname, req.wireguard_ip).await?;
+    if !compare_and_put_json(
+        state.store(),
+        "/ucloud/manifest",
+        manifest_rev,
+        &req.updated_manifest,
+    )
+    .await?
+    {
+        return Err(CtlError::Conflict(
+            "Global Manifest was updated concurrently; retry".into(),
+        ));
+    }
 
     let new_ctrl = NodeRecord {
         node_id: req.node_id.clone(),
@@ -507,12 +551,8 @@ async fn register_controller(
         reboot_requested_at: None,
         reboot_force: false,
     };
-    put_json(
-        state.store(),
-        &format!("/ucloud/nodes/{}", new_ctrl.node_id),
-        &new_ctrl,
-    )
-    .await?;
+    let node_key = format!("/ucloud/nodes/{}", new_ctrl.node_id);
+    put_json(state.store(), &node_key, &new_ctrl).await?;
 
     let peer_psks =
         assign_controller_psks(&state, &existing_nodes, &new_ctrl.node_id)
@@ -544,7 +584,13 @@ async fn register_controller(
     // all KV writes complete so a 1-node cluster never loses write quorum
     // before the new member starts and syncs its snapshot over wg0.
     let peer_url = format!("https://{}:2400", new_ctrl.wireguard_ip);
-    state.store().etcd_add_member(&peer_url, true).await?;
+    if let Err(err) = state.store().etcd_add_member(&peer_url, true).await {
+        let _ = state.store().delete(&node_key).await;
+        let _ = state.delete_peer_psks_for_peer(&new_ctrl.node_id).await;
+        let _ = state.release_wireguard_ip(new_ctrl.wireguard_ip).await;
+        let _ = state.refresh_manifest_cache().await;
+        return Err(err);
+    }
 
     info!(
         hostname = %new_ctrl.hostname,
@@ -561,11 +607,30 @@ async fn register_controller(
     }))
 }
 
+async fn reserve_controller_wg_ip(
+    state: &AppState,
+    hostname: &str,
+    ip: std::net::Ipv4Addr,
+) -> Result<(), CtlError> {
+    let key = format!("/ucloud/wg-ips/{ip}");
+    let owner = format!("controller:{hostname}");
+    if create_json_if_absent(state.store(), &key, &owner).await? {
+        return Ok(());
+    }
+    let existing: Option<String> = get_json(state.store(), &key).await?;
+    if existing.as_deref() == Some(owner.as_str()) {
+        return Ok(());
+    }
+    Err(CtlError::Conflict(format!(
+        "WireGuard IP `{ip}` is already reserved by another node or device"
+    )))
+}
+
 async fn validate_controller_registration(
     state: &AppState,
     req: &RegisterControllerRequest,
-) -> Result<Vec<NodeRecord>, CtlError> {
-    let current = state.current_manifest().await?;
+) -> Result<(Vec<NodeRecord>, i64), CtlError> {
+    let (current, rev) = state.current_manifest_with_rev().await?;
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         return Err(CtlError::BadRequest(
             "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
@@ -609,7 +674,103 @@ async fn validate_controller_registration(
             req.hostname, req.wireguard_ip
         )));
     }
-    Ok(existing_nodes)
+    let existing_devices: Vec<WgDeviceRecord> =
+        list_json(state.store(), "/ucloud/wg-devices/").await?;
+    if existing_devices
+        .iter()
+        .any(|d| !d.revoked && d.wireguard_ip == req.wireguard_ip)
+    {
+        return Err(CtlError::Conflict(format!(
+            "active WireGuard workstation device already uses IP `{}`",
+            req.wireguard_ip
+        )));
+    }
+    Ok((existing_nodes, rev))
+}
+
+async fn revoke_controller(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(node_id): Path<String>,
+    Json(req): Json<RevokeControllerRequest>,
+) -> Result<Json<RevokeResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::UpdateGovernance)?;
+
+    let key = format!("/ucloud/nodes/{node_id}");
+    let mut node: NodeRecord =
+        get_json(state.store(), &key).await?.ok_or_else(|| {
+            CtlError::NotFound(format!("controller `{node_id}`"))
+        })?;
+    if node.role != NodeRole::Controller {
+        return Err(CtlError::BadRequest(format!(
+            "node `{node_id}` is not a controller; use /v1/nodes/{node_id}/revoke"
+        )));
+    }
+
+    let (current, manifest_rev) = state.current_manifest_with_rev().await?;
+    current
+        .verify_update(&req.updated_manifest)
+        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    let still_active_ca = req
+        .updated_manifest
+        .authoritative
+        .identity_cas
+        .iter()
+        .chain(req.updated_manifest.authoritative.infra_cas.iter())
+        .any(|c| c.controller_node_id == node.node_id && !c.revoked);
+    if still_active_ca {
+        return Err(CtlError::BadRequest(
+            "updated Global Manifest must mark both Identity CA and \
+             Infrastructure CA entries for this controller as revoked"
+                .into(),
+        ));
+    }
+    if !compare_and_put_json(
+        state.store(),
+        "/ucloud/manifest",
+        manifest_rev,
+        &req.updated_manifest,
+    )
+    .await?
+    {
+        return Err(CtlError::Conflict(
+            "Global Manifest was updated concurrently; retry".into(),
+        ));
+    }
+
+    // Remove the controller from ucloud-etcd Raft membership if present.
+    let peer_url = format!("https://{}:2400", node.wireguard_ip);
+    if let Ok(members) = state.store().etcd_list_members().await {
+        if let Some(m) = members
+            .iter()
+            .find(|m| m.peer_urls.iter().any(|u| u == &peer_url))
+        {
+            state.store().etcd_remove_member(&m.id).await?;
+        }
+    }
+
+    node.state = NodeState::Revoked;
+    put_json(state.store(), &key, &node).await?;
+    let _ = state
+        .store()
+        .delete(&format!("/ucloud/node-status/{node_id}"))
+        .await;
+    let _ = state.store().delete(&lock_key(&node.node_id)).await;
+    let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
+    let _ = state.release_wireguard_ip(node.wireguard_ip).await;
+    let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
+    let _ = state.refresh_manifest_cache().await?;
+
+    info!(
+        controller = %node.hostname,
+        by = %caller.username,
+        "revoked HA controller, its CAs, etcd Raft member, and WireGuard peer"
+    );
+    Ok(Json(RevokeResponse {
+        revoked: true,
+        target: node_id,
+    }))
 }
 
 async fn assign_controller_psks(
@@ -725,10 +886,12 @@ async fn enroll_user(
 ) -> Result<Json<UserEnrollResponse>, CtlError> {
     let hash = hash_token_sha384(&req.enroll_token);
     let token_key = format!("/ucloud/tokens/{hash}");
-    let mut token_rec: EnrollmentTokenRecord =
-        get_json(state.store(), &token_key).await?.ok_or_else(|| {
-            CtlError::Unauthenticated("invalid enrollment token".into())
-        })?;
+    let (mut token_rec, cas_rev): (EnrollmentTokenRecord, i64) =
+        get_json_with_rev(state.store(), &token_key)
+            .await?
+            .ok_or_else(|| {
+                CtlError::Unauthenticated("invalid enrollment token".into())
+            })?;
 
     if token_rec.consumed_at.is_some() || token_rec.expires_at < Utc::now() {
         return Err(CtlError::Unauthenticated(
@@ -736,7 +899,11 @@ async fn enroll_user(
         ));
     }
 
-    let TokenPurpose::UserEnroll { username, .. } = &token_rec.purpose else {
+    let TokenPurpose::UserEnroll {
+        principal_id,
+        username,
+    } = token_rec.purpose.clone()
+    else {
         return Err(CtlError::BadRequest(
             "token is not a user enrollment token".into(),
         ));
@@ -748,8 +915,22 @@ async fn enroll_user(
             .ok_or_else(|| {
                 CtlError::NotFound(format!("principal `{username}` not found"))
             })?;
-    if principal.revoked {
-        return Err(CtlError::Forbidden("principal is revoked".into()));
+    if principal.revoked || principal.principal_id != principal_id {
+        return Err(CtlError::Unauthenticated(
+            "principal is revoked or invite does not match current principal"
+                .into(),
+        ));
+    }
+
+    // Consume the single-use token atomically via etcd CAS BEFORE signing so
+    // concurrent enrollment replays cannot both succeed.
+    token_rec.consumed_at = Some(Utc::now());
+    if !compare_and_put_json(state.store(), &token_key, cas_rev, &token_rec)
+        .await?
+    {
+        return Err(CtlError::Unauthenticated(
+            "enrollment token was already consumed".into(),
+        ));
     }
 
     let cert = sign_user_csr(
@@ -758,6 +939,7 @@ async fn enroll_user(
         &req.csr_pem,
         &UserCertRequest {
             org_id: state.org_id(),
+            principal_id: &principal.principal_id,
             username: &principal.username,
             kind: principal.kind,
             role: principal.role,
@@ -765,13 +947,12 @@ async fn enroll_user(
         },
     )?;
 
-    token_rec.consumed_at = Some(Utc::now());
-    put_json(state.store(), &token_key, &token_rec).await?;
     record_issued_cert(
         &state,
         &cert,
         &principal.username,
         &principal.username,
+        Some(principal.principal_id.clone()),
         vec![],
     )
     .await?;
@@ -798,23 +979,40 @@ async fn renew_self_cert(
         ));
     }
 
+    let principal: PrincipalRecord = get_json(
+        state.store(),
+        &format!("/ucloud/principals/{}", caller.username),
+    )
+    .await?
+    .ok_or_else(|| {
+        CtlError::Unauthenticated(format!(
+            "unknown principal `{}`",
+            caller.username
+        ))
+    })?;
+    if principal.revoked {
+        return Err(CtlError::Unauthenticated("principal is revoked".into()));
+    }
+
     let cert = sign_user_csr(
         state.identity_ca(),
         state.root_ca_cert_pem(),
         &req.csr_pem,
         &UserCertRequest {
             org_id: state.org_id(),
-            username: &caller.username,
-            kind: caller.kind,
-            role: caller.role,
+            principal_id: &principal.principal_id,
+            username: &principal.username,
+            kind: principal.kind,
+            role: principal.role,
             ttl_days: state.config().pki.user_cert_ttl_days,
         },
     )?;
     record_issued_cert(
         &state,
         &cert,
-        &caller.username,
-        &caller.username,
+        &principal.username,
+        &principal.username,
+        Some(principal.principal_id),
         vec![],
     )
     .await?;
@@ -834,9 +1032,30 @@ async fn revoke_user(
         .await?
         .ok_or_else(|| CtlError::NotFound(format!("user `{username}`")))?;
     let mut principal = principal;
+    let now = Utc::now();
     principal.revoked = true;
-    principal.revoked_at = Some(Utc::now());
+    principal.revoked_at = Some(now);
     put_json(state.store(), &key, &principal).await?;
+
+    // Immediately mark every certificate owned by this principal as revoked so
+    // reusing the username later can never reactivate old client certs.
+    let certs: Vec<IssuedCertRecord> =
+        list_json(state.store(), "/ucloud/certs/").await?;
+    for mut rec in certs {
+        let same_principal = rec.owner_principal_id.as_ref()
+            == Some(&principal.principal_id)
+            || (rec.owner_principal_id.is_none()
+                && rec.owner_username == username);
+        if same_principal && rec.revoked_at.is_none() {
+            rec.revoked_at = Some(now);
+            put_json(
+                state.store(),
+                &format!("/ucloud/certs/{}", rec.serial_hex),
+                &rec,
+            )
+            .await?;
+        }
+    }
 
     // Immediately revoke all workstation WireGuard devices owned by this
     // principal and remove them from the Global Manifest peer cache.
@@ -846,7 +1065,7 @@ async fn revoke_user(
     for mut dev in devices {
         if dev.owner_username == username && !dev.revoked {
             dev.revoked = true;
-            dev.revoked_at = Some(Utc::now());
+            dev.revoked_at = Some(now);
             put_json(
                 state.store(),
                 &format!("/ucloud/wg-devices/{}", dev.device_id),
@@ -854,6 +1073,7 @@ async fn revoke_user(
             )
             .await?;
             let _ = state.delete_peer_psks_for_peer(&dev.device_id).await;
+            let _ = state.release_wireguard_ip(dev.wireguard_ip).await;
             wg_changed = true;
         }
     }
@@ -956,13 +1176,19 @@ async fn register_wg_device(
     // the same device name (e.g. rotating WG keys on the same laptop).
     let existing: Vec<WgDeviceRecord> =
         list_json(state.store(), "/ucloud/wg-devices/").await?;
-    let (device_id, wg_ip) = match existing.into_iter().find(|d| {
-        d.owner_username == caller.username
-            && d.device_name == req.device_name
-            && !d.revoked
-    }) {
-        Some(prev) => (prev.device_id, prev.wireguard_ip),
-        None => (NodeId::new(), state.allocate_wireguard_ip().await?),
+    let (device_id, wg_ip) = if let Some(prev) =
+        existing.into_iter().find(|d| {
+            d.owner_username == caller.username
+                && d.device_name == req.device_name
+                && !d.revoked
+        }) {
+        (prev.device_id, prev.wireguard_ip)
+    } else {
+        let id = NodeId::new();
+        let ip = state
+            .allocate_wireguard_ip(&format!("wg-device:{id}"))
+            .await?;
+        (id, ip)
     };
 
     let device = WgDeviceRecord {
@@ -1036,6 +1262,7 @@ async fn revoke_wg_device(
     dev.revoked_at = Some(Utc::now());
     put_json(state.store(), &key, &dev).await?;
     let _ = state.delete_peer_psks_for_peer(&dev.device_id).await;
+    let _ = state.release_wireguard_ip(dev.wireguard_ip).await;
     let _ = state.refresh_manifest_cache().await?;
 
     Ok(Json(RevokeResponse {
@@ -1097,8 +1324,7 @@ async fn list_nodes(
 ) -> Result<Json<Vec<NodeRecord>>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ReadStatus)?;
-    let mut nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
+    let mut nodes = state.load_merged_nodes().await?;
     let now = Utc::now();
     let self_id = state.local_node_id();
     for n in &mut nodes {
@@ -1144,7 +1370,9 @@ async fn create_node(
     }
 
     let node_id = NodeId::new();
-    let wg_ip = state.allocate_wireguard_ip().await?;
+    let wg_ip = state
+        .allocate_wireguard_ip(&format!("node:{node_id}"))
+        .await?;
     let node = NodeRecord {
         node_id: node_id.clone(),
         cluster_id: state.cluster0_id().clone(),
@@ -1214,10 +1442,12 @@ async fn join_node(
 ) -> Result<Json<NodeJoinResponse>, CtlError> {
     let hash = hash_token_sha384(&req.join_token);
     let token_key = format!("/ucloud/tokens/{hash}");
-    let mut token_rec: EnrollmentTokenRecord =
-        get_json(state.store(), &token_key).await?.ok_or_else(|| {
-            CtlError::Unauthenticated("invalid node join token".into())
-        })?;
+    let (mut token_rec, cas_rev): (EnrollmentTokenRecord, i64) =
+        get_json_with_rev(state.store(), &token_key)
+            .await?
+            .ok_or_else(|| {
+                CtlError::Unauthenticated("invalid node join token".into())
+            })?;
 
     if token_rec.consumed_at.is_some() || token_rec.expires_at < Utc::now() {
         return Err(CtlError::Unauthenticated(
@@ -1249,6 +1479,16 @@ async fn join_node(
         return Err(CtlError::Forbidden("node has been revoked".into()));
     }
 
+    // Consume single-use join token atomically via etcd CAS BEFORE signing.
+    token_rec.consumed_at = Some(Utc::now());
+    if !compare_and_put_json(state.store(), &token_key, cas_rev, &token_rec)
+        .await?
+    {
+        return Err(CtlError::Unauthenticated(
+            "node join token was already consumed".into(),
+        ));
+    }
+
     let dns_names = vec![
         hostname.clone(),
         format!("{hostname}.nodes.{}", state.config().org_domain),
@@ -1278,13 +1518,12 @@ async fn join_node(
     node.last_seen = Utc::now();
     put_json(state.store(), &node_key, &node).await?;
 
-    token_rec.consumed_at = Some(Utc::now());
-    put_json(state.store(), &token_key, &token_rec).await?;
     record_issued_cert(
         &state,
         &node_cert,
         &hostname,
         "system:nodes",
+        None,
         dns_names,
     )
     .await?;
@@ -1297,18 +1536,7 @@ async fn join_node(
     .await?;
 
     let manifest = state.refresh_manifest_cache().await?;
-    // Workers receive ONLY the least-privilege k3s agent token so a
-    // compromised worker cannot join k3s as a control-plane server.
-    let k3s_token: String = if node.role == NodeRole::Worker {
-        get_json(state.store(), "/ucloud/k3s_agent_token")
-            .await?
-            .filter(|s: &String| !s.is_empty())
-            .unwrap_or_default()
-    } else {
-        get_json(state.store(), "/ucloud/k3s_token")
-            .await?
-            .unwrap_or_default()
-    };
+    let k3s_token = load_k3s_join_token(&state, node.role).await?;
     let k3s_server_url = format!("https://{}:6443", state.local_wg_ip());
     let wireguard_peers = manifest.bootstrap_cache.wireguard_peers.clone();
 
@@ -1321,6 +1549,22 @@ async fn join_node(
         k3s_token,
         pq_psk_ciphertext_b64,
     }))
+}
+
+async fn load_k3s_join_token(
+    state: &AppState,
+    role: NodeRole,
+) -> Result<String, CtlError> {
+    if role == NodeRole::Worker {
+        Ok(get_json(state.store(), "/ucloud/k3s_agent_token")
+            .await?
+            .filter(|s: &String| !s.is_empty())
+            .unwrap_or_default())
+    } else {
+        Ok(get_json(state.store(), "/ucloud/k3s_token")
+            .await?
+            .unwrap_or_default())
+    }
 }
 
 async fn node_heartbeat(
@@ -1344,17 +1588,33 @@ async fn node_heartbeat(
     if node.state == NodeState::Revoked {
         return Err(CtlError::Forbidden("node is revoked".into()));
     }
-    node.capabilities = req.capabilities;
-    node.boot_id = req.boot_id;
-    node.reboot_required = req.reboot_required;
-    node.reboot_required_pkgs = req.reboot_required_pkgs;
-    node.state = if req.k3s_ready {
-        NodeState::Ready
-    } else {
-        NodeState::Pending
-    };
+
     let now = Utc::now();
-    node.last_seen = now;
+    let status_rec = NodeStatusRecord {
+        node_id: node.node_id.clone(),
+        capabilities: req.capabilities,
+        last_seen: now,
+        boot_id: req.boot_id,
+        reboot_required: req.reboot_required,
+        reboot_required_pkgs: req.reboot_required_pkgs,
+        k3s_ready: req.k3s_ready,
+    };
+    // Write high-frequency telemetry strictly to `/ucloud/node-status/` so
+    // heartbeats never overwrite concurrent node revocations on `/ucloud/nodes/`.
+    put_json(
+        state.store(),
+        &format!("/ucloud/node-status/{node_id}"),
+        &status_rec,
+    )
+    .await?;
+
+    let orig_ctrl = (
+        node.state,
+        node.cordoned,
+        node.reboot_requested_at,
+        node.reboot_force,
+    );
+    merge_node_status(&mut node, &status_rec);
 
     let decision = evaluate_reboot_for_heartbeat(
         &state,
@@ -1364,7 +1624,15 @@ async fn node_heartbeat(
         DEFAULT_REBOOT_TIMEOUT_SECS,
     )
     .await?;
-    put_json(state.store(), &key, &node).await?;
+    let next_ctrl = (
+        node.state,
+        node.cordoned,
+        node.reboot_requested_at,
+        node.reboot_force,
+    );
+    if next_ctrl != orig_ctrl {
+        update_node_control_fields_cas(&state, &key, next_ctrl).await?;
+    }
 
     let manifest = state.current_manifest().await?;
     let wireguard_peers = manifest.bootstrap_cache.wireguard_peers.clone();
@@ -1429,8 +1697,7 @@ async fn get_maintenance_status(
     let now = Utc::now();
     let maint_state = load_maintenance_state(&state).await?;
     let active_locks = list_reboot_locks(&state).await?;
-    let nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
+    let nodes = state.load_merged_nodes().await?;
     let pending_reboot_nodes = nodes
         .into_iter()
         .filter(|n| {
@@ -1525,10 +1792,23 @@ async fn revoke_node(
     let mut node: NodeRecord = get_json(state.store(), &key)
         .await?
         .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
+    if node.role == NodeRole::Controller {
+        return Err(CtlError::BadRequest(format!(
+            "controller `{node_id}` holds online CAs and etcd Raft membership; \
+             revoke it via the Org-Root-signed `/v1/controllers/{node_id}/revoke` \
+             ceremony (`clu node revoke {node_id}`)"
+        )));
+    }
     node.state = NodeState::Revoked;
     put_json(state.store(), &key, &node).await?;
+    let _ = state
+        .store()
+        .delete(&format!("/ucloud/node-status/{node_id}"))
+        .await;
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
+    let _ = state.release_wireguard_ip(node.wireguard_ip).await;
+    let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
 
     Ok(Json(RevokeResponse {
@@ -1609,6 +1889,7 @@ async fn issue_service_cert(
         &cert,
         &req.common_name,
         &caller.username,
+        None,
         req.dns_names,
     )
     .await?;
@@ -1639,17 +1920,44 @@ async fn revoke_cert(
     }))
 }
 
+async fn update_node_control_fields_cas(
+    state: &AppState,
+    key: &str,
+    fields: (NodeState, bool, Option<chrono::DateTime<Utc>>, bool),
+) -> Result<(), CtlError> {
+    for _ in 0..6 {
+        let Some((mut cur, rev)) =
+            get_json_with_rev::<NodeRecord>(state.store(), key).await?
+        else {
+            return Ok(());
+        };
+        if cur.state == NodeState::Revoked {
+            return Ok(());
+        }
+        cur.state = fields.0;
+        cur.cordoned = fields.1;
+        cur.reboot_requested_at = fields.2;
+        cur.reboot_force = fields.3;
+        if compare_and_put_json(state.store(), key, rev, &cur).await? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 async fn record_issued_cert(
     state: &AppState,
     bundle: &IssuedCertBundle,
     subject_cn: &str,
     owner_username: &str,
+    owner_principal_id: Option<PrincipalId>,
     dns_names: Vec<String>,
 ) -> Result<(), CtlError> {
     let rec = IssuedCertRecord {
         serial_hex: bundle.serial_hex.clone(),
         subject_cn: subject_cn.to_string(),
         owner_username: owner_username.to_string(),
+        owner_principal_id,
         dns_names,
         issued_at: Utc::now(),
         expires_at: bundle.expires_at,
@@ -2336,7 +2644,7 @@ mod tests {
             .admin
             .post(format!("{}/v1/controllers/register", srv.base))
             .json(&RegisterControllerRequest {
-                node_id: node2_id,
+                node_id: node2_id.clone(),
                 hostname: "node2".to_string(),
                 wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
                 wireguard_pubkey: n2_wg.public_key_b64.clone(),
@@ -2362,11 +2670,18 @@ mod tests {
 
         // A user cert signed by node2's local Identity CA must authenticate
         // cleanly against node1.
+        let alice_pid = srv
+            .init
+            .bootstrap_bundle
+            .admin_principal_id
+            .as_ref()
+            .unwrap();
         let alice_from_n2 = ucloud_pki::issue_user_cert(
             &n2_id_ca,
             &ha_manifest.authoritative.root_ca_cert_pem,
             &UserCertRequest {
                 org_id: &ha_manifest.authoritative.org_id,
+                principal_id: alice_pid,
                 username: "alice",
                 kind: PrincipalKind::Human,
                 role: Role::OrgAdmin,
@@ -2390,6 +2705,77 @@ mod tests {
             .unwrap();
         assert_eq!(status.ha_mode, HaMode::Ha);
         assert_eq!(status.controller_nodes, 2);
+
+        // Plain /v1/nodes/{id}/revoke must refuse a controller node (400).
+        assert_controller_revocation_ceremony(
+            &srv,
+            &root_kp,
+            &node2_id,
+            &reg.manifest,
+            &alice_n2_client,
+        )
+        .await;
+    }
+
+    async fn assert_controller_revocation_ceremony(
+        srv: &TestServer,
+        root_kp: &ucloud_pki::DualRootKeypair,
+        node2_id: &NodeId,
+        current_manifest: &GlobalManifest,
+        alice_n2_client: &reqwest::Client,
+    ) {
+        let plain_revoke = srv
+            .admin
+            .post(format!("{}/v1/nodes/{node2_id}/revoke", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_revoke.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let mut revoke_auth = current_manifest.authoritative.clone();
+        revoke_auth.revision += 1;
+        for c in &mut revoke_auth.identity_cas {
+            if &c.controller_node_id == node2_id {
+                c.revoked = true;
+            }
+        }
+        for c in &mut revoke_auth.infra_cas {
+            if &c.controller_node_id == node2_id {
+                c.revoked = true;
+            }
+        }
+        let root_pem = current_manifest.authoritative.root_ca_cert_pem.clone();
+        let revoked_manifest = current_manifest
+            .update_authoritative(revoke_auth, &[(root_kp, root_pem.as_str())])
+            .unwrap();
+        let rev_resp = srv
+            .admin
+            .post(format!("{}/v1/controllers/{node2_id}/revoke", srv.base))
+            .json(&RevokeControllerRequest {
+                updated_manifest: revoked_manifest,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev_resp.status(), reqwest::StatusCode::OK);
+
+        let rejected = alice_n2_client
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let after_status: ClusterStatus = srv
+            .admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_status.controller_nodes, 1);
     }
 
     #[test]
@@ -3031,5 +3417,123 @@ mod tests {
                 .status(),
             reqwest::StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn revoked_user_cert_and_invite_cannot_hijack_recreated_org_admin() {
+        let srv = spawn_test_server().await;
+        let (_bob1, bob1_client) = enroll_test_developer(&srv, "bob").await;
+
+        // Issue a second unused invite for old bob before revoking him.
+        let old_reinvite: CreateUserResponse = srv
+            .admin
+            .post(format!("{}/v1/users/bob/invite", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Revoke old bob, then re-create username `bob` as a brand-new OrgAdmin.
+        assert_eq!(
+            srv.admin
+                .post(format!("{}/v1/users/bob/revoke", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let bob2: CreateUserResponse = srv
+            .admin
+            .post(format!("{}/v1/users", srv.base))
+            .json(&CreateUserRequest {
+                username: "bob".to_string(),
+                email: Some("bob2@acme.test".to_string()),
+                kind: PrincipalKind::Human,
+                role: Role::OrgAdmin,
+                constraints: PolicyConstraints::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(
+            bob2.principal.principal_id,
+            old_reinvite.principal.principal_id
+        );
+
+        // Old bob's client cert MUST remain rejected (401) — cannot impersonate
+        // new OrgAdmin bob via reused username!
+        assert_eq!(
+            bob1_client
+                .get(format!("{}/v1/status", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // Old bob's unused invite token MUST also fail (401) due to
+        // principal_id mismatch!
+        let (csr, _) = generate_p384_csr("bob", &[], &[]).unwrap();
+        let old_enroll = srv
+            .pinned
+            .post(format!("{}/v1/enroll/user", srv.base))
+            .json(&UserEnrollRequest {
+                enroll_token: old_reinvite.invite.enroll_token.clone(),
+                csr_pem: csr,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old_enroll.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn controller_ip_allocation_avoids_workstation_wg_device_ips() {
+        let srv = spawn_test_server().await;
+        let (_root_kp, _ha_manifest) = enable_ha_on_test_server(&srv).await;
+
+        // Register a workstation WG device first (claims 10.90.0.2).
+        let wg = WireGuardKeypair::generate();
+        let dev: RegisterWgDeviceResponse = srv
+            .admin
+            .post(format!("{}/v1/wg/devices", srv.base))
+            .json(&RegisterWgDeviceRequest {
+                device_name: "laptop".to_string(),
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                pq_encapsulation_key_b64: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            dev.device.wireguard_ip,
+            std::net::Ipv4Addr::new(10, 90, 0, 2)
+        );
+
+        // Server-allocated HA controller IP must skip 10.90.0.2 and assign
+        // 10.90.0.3 (no collision with workstation!).
+        let alloc: AllocateControllerIpResponse = srv
+            .admin
+            .post(format!("{}/v1/controllers/allocate-ip", srv.base))
+            .json(&AllocateControllerIpRequest {
+                hostname: "node2".to_string(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alloc.wireguard_ip, std::net::Ipv4Addr::new(10, 90, 0, 3));
     }
 }

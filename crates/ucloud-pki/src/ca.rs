@@ -11,7 +11,7 @@ use rcgen::{
 };
 use serde::{Deserialize, Serialize};
 use signature::Verifier;
-use ucloud_core::{OrgId, PkiPolicy, PrincipalKind, Role};
+use ucloud_core::{OrgId, PkiPolicy, PrincipalId, PrincipalKind, Role};
 use x509_cert::Certificate as DerCertificate;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -282,6 +282,7 @@ pub fn generate_p384_csr(
 #[derive(Debug, Clone)]
 pub struct UserCertRequest<'a> {
     pub org_id: &'a OrgId,
+    pub principal_id: &'a PrincipalId,
     pub username: &'a str,
     pub kind: PrincipalKind,
     pub role: Role,
@@ -688,8 +689,8 @@ fn configure_user_params(
     params.not_after = to_offset_dt(not_after);
     params.subject_alt_names.clear();
     let spiffe = format!(
-        "spiffe://{}/principal/{}/{}",
-        req.org_id, req.kind, req.username
+        "spiffe://{}/principal/{}/{}/{}",
+        req.org_id, req.kind, req.principal_id, req.username
     );
     let uri = spiffe
         .try_into()
@@ -763,11 +764,13 @@ mod tests {
             .service_account_key_pem
             .contains("BEGIN EC PRIVATE KEY"));
 
+        let pid = PrincipalId::new();
         let user_cert = issue_user_cert(
             &pki.identity_ca,
             &pki.root_ca_cert_pem,
             &UserCertRequest {
                 org_id: &org_id,
+                principal_id: &pid,
                 username: "alice",
                 kind: PrincipalKind::Human,
                 role: Role::OrgAdmin,
@@ -789,7 +792,10 @@ mod tests {
         assert_eq!(info.kind, Some(PrincipalKind::Human));
         assert_eq!(
             info.spiffe_uri.as_deref(),
-            Some(format!("spiffe://{org_id}/principal/human/alice").as_str())
+            Some(
+                format!("spiffe://{org_id}/principal/human/{pid}/alice")
+                    .as_str()
+            )
         );
     }
 
@@ -811,12 +817,14 @@ mod tests {
             .unwrap()
             .pem()
             .unwrap();
+        let weak_pid = PrincipalId::new();
         assert!(sign_user_csr(
             &pki.identity_ca,
             &pki.root_ca_cert_pem,
             &weak_csr,
             &UserCertRequest {
                 org_id: &org_id,
+                principal_id: &weak_pid,
                 username: "weak",
                 kind: PrincipalKind::Human,
                 role: Role::Developer,

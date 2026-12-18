@@ -6,13 +6,14 @@ use chrono::Utc;
 use dialoguer::Confirm;
 use rand::RngExt;
 use ucloud_api::{
+    AllocateControllerIpRequest, AllocateControllerIpResponse,
     EnableHaResponse, RegisterControllerRequest, RegisterControllerResponse,
-    UpdateManifestRequest,
+    RevokeControllerRequest, RevokeResponse, UpdateManifestRequest,
 };
 use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
 use ucloud_core::{
-    ClusterConfig, ClusterId, HaMode, NetworkId, NodeId, NodeRecord,
-    NodeState, OrgId, Role, WireGuardPeer,
+    ClusterConfig, ClusterId, HaMode, NetworkId, NodeId, OrgId, PrincipalId,
+    Role, WireGuardPeer,
 };
 use ucloud_manifest::{
     AuthoritativeSection, BootstrapCacheSection, ClusterDirectoryEntry,
@@ -97,6 +98,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
 
     let (admin_csr_pem, admin_key_pem) =
         generate_p384_csr(&cfg.admin_username, &[], &[])?;
+    let admin_principal_id = PrincipalId::new();
     let k3s_token_bytes: [u8; 32] = rand::rng().random();
     let k3s_agent_token_bytes: [u8; 32] = rand::rng().random();
     let payload = ControllerApplyPayload {
@@ -114,6 +116,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         k3s_agent_token: hex::encode(k3s_agent_token_bytes),
         ha_join: None,
         admin_csr_pem: Some(admin_csr_pem),
+        admin_principal_id: Some(admin_principal_id),
     };
 
     println!(
@@ -386,18 +389,20 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         opts.stage_bins.as_deref(),
         &["clud", "ucloud-ctl"],
     )?;
-
-    let existing_nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-    let assigned_wg_ip = next_free_wg_ip(&org_root.config, &existing_nodes)?;
-    let ext_host = opts
-        .node_endpoint
-        .as_deref()
-        .map(strip_port)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| extract_ssh_host(&opts.ssh.target), str::to_string);
-    let wg_endpoint = opts.node_endpoint.unwrap_or_else(|| {
-        format!("{ext_host}:{}", org_root.config.network.wireguard_port)
-    });
+    let alloc: AllocateControllerIpResponse = client
+        .post_json(
+            "/v1/controllers/allocate-ip",
+            &AllocateControllerIpRequest {
+                hostname: opts.hostname.clone(),
+            },
+        )
+        .await?;
+    let assigned_wg_ip = alloc.wireguard_ip;
+    let (ext_host, wg_endpoint) = resolve_controller_endpoint(
+        opts.node_endpoint.as_deref(),
+        &opts.ssh.target,
+        org_root.config.network.wireguard_port,
+    );
 
     println!(
         "Stage 2a: generating local CA & WireGuard keys on HA controller \
@@ -410,35 +415,69 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         &org_root.org_id,
         &opts.hostname,
     )?;
+    let (node_id, payload) = register_ha_controller_and_build_payload(
+        &mut client,
+        &current,
+        &root_kp,
+        &org_root.config,
+        &opts.hostname,
+        assigned_wg_ip,
+        ext_host,
+        wg_endpoint,
+        csrs,
+    )
+    .await?;
+    println!(
+        "Stage 2b: starting HA controller `{}` (wg_ip={assigned_wg_ip})...",
+        opts.hostname
+    );
+    let _ = run_stage2_controller_finish(&opts.ssh, &payload, false)?;
+    println!(
+        "HA controller `{}` ({node_id}, wg_ip={assigned_wg_ip}) joined \
+         Cluster 0.",
+        opts.hostname
+    );
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn register_ha_controller_and_build_payload(
+    client: &mut CluClient,
+    current: &GlobalManifest,
+    root_kp: &DualRootKeypair,
+    cfg: &ClusterConfig,
+    hostname: &str,
+    assigned_wg_ip: Ipv4Addr,
+    ext_host: String,
+    wg_endpoint: String,
+    csrs: ucloud_bundle::ControllerCsrReport,
+) -> Result<(NodeId, ControllerApplyPayload)> {
     let live_root_pem = &current.authoritative.root_ca_cert_pem;
-    let live_org_id = &current.authoritative.org_id;
     let node_id = NodeId::new();
     let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
-        &root_kp,
+        root_kp,
         live_root_pem,
-        live_org_id,
-        org_root.config.pki.intermediate_ca_ttl_days,
-        &opts.hostname,
+        &current.authoritative.org_id,
+        cfg.pki.intermediate_ca_ttl_days,
+        hostname,
         &csrs.identity_ca_csr_pem,
         &csrs.infra_ca_csr_pem,
     )?;
     let signed_manifest = append_controller_cas_and_sign(
-        &current,
-        &root_kp,
+        current,
+        root_kp,
         live_root_pem,
         &node_id,
-        &opts.hostname,
+        hostname,
         &id_ca_cert,
         &infra_ca_cert,
     )?;
-
     let reg: RegisterControllerResponse = client
         .post_json(
             "/v1/controllers/register",
             &RegisterControllerRequest {
                 node_id: node_id.clone(),
-                hostname: opts.hostname.clone(),
+                hostname: hostname.to_string(),
                 wireguard_ip: assigned_wg_ip,
                 wireguard_pubkey: csrs.wireguard_pubkey,
                 endpoint: Some(wg_endpoint),
@@ -447,30 +486,17 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         )
         .await?;
     client.ctx.update_manifest(reg.manifest.clone())?;
-
     let payload = build_ha_controller_payload(
-        &org_root.config,
+        cfg,
         &node_id,
-        &opts.hostname,
+        hostname,
         assigned_wg_ip,
         ext_host,
         id_ca_cert,
         infra_ca_cert,
         reg,
     );
-
-    println!(
-        "Stage 2b: starting HA controller `{}` (wg_ip={assigned_wg_ip})...",
-        opts.hostname
-    );
-    let _ = run_stage2_controller_finish(&opts.ssh, &payload, false)?;
-
-    println!(
-        "HA controller `{}` ({node_id}, wg_ip={assigned_wg_ip}) joined \
-         Cluster 0.",
-        opts.hostname
-    );
-    Ok(())
+    Ok((node_id, payload))
 }
 
 fn append_controller_cas_and_sign(
@@ -531,7 +557,59 @@ fn build_ha_controller_payload(
             peer_psks: reg.peer_psks,
         }),
         admin_csr_pem: None,
+        admin_principal_id: None,
     }
+}
+
+/// Revokes an HA Cluster 0 controller by signing a Global Manifest revision
+/// with the offline Org Root that marks its Identity and Infrastructure CAs
+/// revoked, removing its `ucloud-etcd` Raft member and `k3s` node.
+pub async fn cmd_controller_revoke(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    node_id: &NodeId,
+    passphrase: Option<String>,
+    shares: &[String],
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let org_name = ctx.meta.org_name.clone();
+    let org_root = load_local_org_root(Some(&org_name))?;
+    let mut client = CluClient::connect(ctx, endpoint).await?;
+
+    let current: GlobalManifest = client.get_json("/v1/manifest").await?;
+    let root_kp = unlock_org_root(&org_root.recovery_kit, passphrase, shares)?;
+    let mut next_auth = current.authoritative.clone();
+    next_auth.revision += 1;
+    for entry in &mut next_auth.identity_cas {
+        if &entry.controller_node_id == node_id {
+            entry.revoked = true;
+        }
+    }
+    for entry in &mut next_auth.infra_cas {
+        if &entry.controller_node_id == node_id {
+            entry.revoked = true;
+        }
+    }
+    let live_root_pem = current.authoritative.root_ca_cert_pem.clone();
+    let updated = current.update_authoritative(
+        next_auth,
+        &[(&root_kp, live_root_pem.as_str())],
+    )?;
+
+    let resp: RevokeResponse = client
+        .post_json(
+            &format!("/v1/controllers/{node_id}/revoke"),
+            &RevokeControllerRequest {
+                updated_manifest: updated.clone(),
+            },
+        )
+        .await?;
+    client.ctx.update_manifest(updated)?;
+    println!(
+        "Revoked HA controller `{}` (revoked={}, CAs marked revoked in manifest)",
+        resp.target, resp.revoked
+    );
+    Ok(())
 }
 
 /// Deterministically restores an Org Root recovery record from a 24-word
@@ -617,21 +695,18 @@ pub fn cmd_recovery_restore(
     Ok(())
 }
 
-fn next_free_wg_ip(
-    cfg: &ClusterConfig,
-    existing: &[NodeRecord],
-) -> Result<Ipv4Addr> {
-    let used: Vec<Ipv4Addr> = existing
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .map(|n| n.wireguard_ip)
-        .collect();
-    for ip in cfg.network.wireguard_cidr.hosts() {
-        if !used.contains(&ip) {
-            return Ok(ip);
-        }
-    }
-    bail!("wireguard_cidr address pool exhausted")
+fn resolve_controller_endpoint(
+    node_endpoint: Option<&str>,
+    ssh_target: &str,
+    wg_port: u16,
+) -> (String, String) {
+    let ext_host = node_endpoint
+        .map(strip_port)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| extract_ssh_host(ssh_target), str::to_string);
+    let wg_endpoint = node_endpoint
+        .map_or_else(|| format!("{ext_host}:{wg_port}"), str::to_string);
+    (ext_host, wg_endpoint)
 }
 
 fn extract_ssh_host(target: &str) -> String {

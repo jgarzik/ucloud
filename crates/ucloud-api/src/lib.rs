@@ -8,13 +8,15 @@ pub use tls::{
     install_crypto_provider,
 };
 pub use types::{
-    AcmeDirectory, CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
+    AcmeDirectory, AllocateControllerIpRequest, AllocateControllerIpResponse,
+    CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
     CreateUserRequest, CreateUserResponse, EnableHaResponse, ErrorResponse,
     HealthResponse, IssueServiceCertRequest, KubeconfigResponse,
     MaintenanceStatusResponse, NodeHeartbeatRequest, NodeHeartbeatResponse,
     NodeJoinRequest, NodeJoinResponse, NodeRebootRequest, NodeRebootResponse,
     PauseMaintenanceRequest, RegisterControllerRequest,
     RegisterControllerResponse, RegisterWgDeviceRequest,
-    RegisterWgDeviceResponse, ResumeMaintenanceRequest, RevokeResponse,
-    UpdateManifestRequest, UserEnrollRequest, UserEnrollResponse,
+    RegisterWgDeviceResponse, ResumeMaintenanceRequest,
+    RevokeControllerRequest, RevokeResponse, UpdateManifestRequest,
+    UserEnrollRequest, UserEnrollResponse,
 };

@@ -8,7 +8,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use ucloud_core::{
-    ClusterConfig, ClusterId, NetworkId, NodeId, NodeRole, OrgId,
+    ClusterConfig, ClusterId, NetworkId, NodeId, NodeRole, OrgId, PrincipalId,
     PrincipalKind, Role, WireGuardPeer,
 };
 use ucloud_manifest::{
@@ -52,6 +52,9 @@ pub struct BootstrapBundle {
     pub k3s_token: String,
     #[serde(default)]
     pub k3s_agent_token: String,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub admin_principal_id: Option<PrincipalId>,
 }
 
 /// Complete output of `init_organization`.
@@ -193,6 +196,10 @@ pub struct ControllerApplyPayload {
     /// `node1`'s `Identity CA` so neither private key ever crosses the wire.
     #[serde(default)]
     pub admin_csr_pem: Option<String>,
+    /// Authoritative `PrincipalId` bound into both the founding admin's X.509
+    /// SPIFFE URI and the seeded `PrincipalRecord` in `ucloud-etcd`.
+    #[serde(default)]
+    pub admin_principal_id: Option<PrincipalId>,
 }
 
 /// Wave 1 ceremony: creates the deterministic 24-word BIP-39 Org Root
@@ -287,11 +294,13 @@ pub fn init_organization(
     let certs =
         issue_node0_certs(config, &org_id, &node0_id, node0_wg_ip, &pki)?;
 
+    let admin_principal_id = PrincipalId::new();
     let admin_cert = issue_user_cert(
         &pki.identity_ca,
         &pki.root_ca_cert_pem,
         &UserCertRequest {
             org_id: &org_id,
+            principal_id: &admin_principal_id,
             username: &config.admin_username,
             kind: PrincipalKind::Human,
             role: Role::OrgAdmin,
@@ -331,6 +340,7 @@ pub fn init_organization(
         node0_cert: certs.node0,
         k3s_token: hex::encode(k3s_token_bytes),
         k3s_agent_token: hex::encode(k3s_agent_bytes),
+        admin_principal_id: Some(admin_principal_id),
     };
 
     Ok(InitArtifacts {

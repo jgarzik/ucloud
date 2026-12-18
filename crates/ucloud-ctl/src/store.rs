@@ -28,11 +28,26 @@ pub struct EtcdMemberInfo {
 #[async_trait]
 pub trait StateStore: Send + Sync {
     async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, CtlError>;
+    async fn get_bytes_with_rev(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, i64)>, CtlError>;
     async fn put_bytes(
         &self,
         key: &str,
         value: Vec<u8>,
     ) -> Result<(), CtlError>;
+    /// Atomic compare-and-swap via etcd `/v3/kv/txn`:
+    /// - `expected_mod_rev == 0`: succeeds ONLY if `key` does not exist
+    ///   (`create_revision == 0`).
+    /// - `expected_mod_rev > 0`: succeeds ONLY if `key`'s `mod_revision`
+    ///   matches `expected_mod_rev`.
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected_mod_rev: i64,
+        value: Vec<u8>,
+    ) -> Result<bool, CtlError>;
     async fn delete(&self, key: &str) -> Result<(), CtlError>;
     async fn list_prefix(
         &self,
@@ -52,6 +67,13 @@ pub trait StateStore: Send + Sync {
     ) -> Result<String, CtlError> {
         Ok(String::new())
     }
+
+    async fn etcd_remove_member(
+        &self,
+        _member_id: &str,
+    ) -> Result<(), CtlError> {
+        Ok(())
+    }
 }
 
 pub async fn get_json<T: DeserializeOwned>(
@@ -66,6 +88,18 @@ pub async fn get_json<T: DeserializeOwned>(
     Ok(Some(value))
 }
 
+pub async fn get_json_with_rev<T: DeserializeOwned>(
+    store: &dyn StateStore,
+    key: &str,
+) -> Result<Option<(T, i64)>, CtlError> {
+    let Some((bytes, rev)) = store.get_bytes_with_rev(key).await? else {
+        return Ok(None);
+    };
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|e| CtlError::Storage(e.to_string()))?;
+    Ok(Some((value, rev)))
+}
+
 pub async fn put_json<T: Serialize + Sync>(
     store: &dyn StateStore,
     key: &str,
@@ -74,6 +108,25 @@ pub async fn put_json<T: Serialize + Sync>(
     let bytes = serde_json::to_vec(value)
         .map_err(|e| CtlError::Storage(e.to_string()))?;
     store.put_bytes(key, bytes).await
+}
+
+pub async fn compare_and_put_json<T: Serialize + Sync>(
+    store: &dyn StateStore,
+    key: &str,
+    expected_mod_rev: i64,
+    value: &T,
+) -> Result<bool, CtlError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| CtlError::Storage(e.to_string()))?;
+    store.compare_and_put(key, expected_mod_rev, bytes).await
+}
+
+pub async fn create_json_if_absent<T: Serialize + Sync>(
+    store: &dyn StateStore,
+    key: &str,
+    value: &T,
+) -> Result<bool, CtlError> {
+    compare_and_put_json(store, key, 0, value).await
 }
 
 pub async fn list_json<T: DeserializeOwned>(
@@ -101,6 +154,24 @@ struct EtcdKv {
     key: String,
     #[serde(default)]
     value: String,
+    #[serde(default)]
+    mod_revision: serde_json::Value,
+}
+
+impl EtcdKv {
+    fn mod_rev_i64(&self) -> i64 {
+        match &self.mod_revision {
+            serde_json::Value::String(s) => s.parse().unwrap_or(0),
+            serde_json::Value::Number(n) => n.as_i64().unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EtcdTxnResp {
+    #[serde(default)]
+    succeeded: bool,
 }
 
 #[derive(Deserialize)]
@@ -188,16 +259,24 @@ impl EtcdStore {
 #[async_trait]
 impl StateStore for EtcdStore {
     async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, CtlError> {
+        Ok(self.get_bytes_with_rev(key).await?.map(|(b, _)| b))
+    }
+
+    async fn get_bytes_with_rev(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, i64)>, CtlError> {
         let resp: EtcdRangeResp = self
             .post_etcd("/v3/kv/range", &json!({ "key": B64.encode(key) }))
             .await?;
         let Some(kv) = resp.kvs.into_iter().next() else {
             return Ok(None);
         };
+        let rev = kv.mod_rev_i64();
         let bytes = B64
             .decode(kv.value)
             .map_err(|e| CtlError::Storage(e.to_string()))?;
-        Ok(Some(bytes))
+        Ok(Some((bytes, rev)))
     }
 
     async fn put_bytes(
@@ -215,6 +294,42 @@ impl StateStore for EtcdStore {
             )
             .await?;
         Ok(())
+    }
+
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected_mod_rev: i64,
+        value: Vec<u8>,
+    ) -> Result<bool, CtlError> {
+        let key_b64 = B64.encode(key);
+        let val_b64 = B64.encode(value);
+        let compare = if expected_mod_rev == 0 {
+            json!({
+                "key": key_b64,
+                "result": "EQUAL",
+                "target": "CREATE",
+                "create_revision": "0",
+            })
+        } else {
+            json!({
+                "key": key_b64,
+                "result": "EQUAL",
+                "target": "MOD",
+                "mod_revision": expected_mod_rev.to_string(),
+            })
+        };
+        let body = json!({
+            "compare": [compare],
+            "success": [{
+                "request_put": {
+                    "key": key_b64,
+                    "value": val_b64,
+                }
+            }],
+        });
+        let resp: EtcdTxnResp = self.post_etcd("/v3/kv/txn", &body).await?;
+        Ok(resp.succeeded)
     }
 
     async fn delete(&self, key: &str) -> Result<(), CtlError> {
@@ -297,6 +412,22 @@ impl StateStore for EtcdStore {
             .await?;
         Ok(resp.member.map(|m| m.id_string()).unwrap_or_default())
     }
+
+    async fn etcd_remove_member(
+        &self,
+        member_id: &str,
+    ) -> Result<(), CtlError> {
+        if member_id.is_empty() {
+            return Ok(());
+        }
+        let _: serde_json::Value = self
+            .post_etcd(
+                "/v3/cluster/member/remove",
+                &json!({ "ID": member_id }),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// Computes etcd's exclusive `range_end` for a prefix scan (`getPrefixRangeEnd`).
@@ -312,16 +443,31 @@ pub fn prefix_range_end(prefix: &[u8]) -> Vec<u8> {
     vec![0]
 }
 
+#[derive(Default)]
+struct MemoryState {
+    rev: i64,
+    kvs: BTreeMap<String, (Vec<u8>, i64)>,
+    members: Vec<EtcdMemberInfo>,
+    next_member_id: u64,
+}
+
 /// In-memory store for fast, deterministic in-process tests.
 #[derive(Default, Clone)]
 pub struct MemoryStore {
-    inner: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
+    inner: Arc<RwLock<MemoryState>>,
 }
 
 #[async_trait]
 impl StateStore for MemoryStore {
     async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, CtlError> {
-        Ok(self.inner.read().await.get(key).cloned())
+        Ok(self.inner.read().await.kvs.get(key).map(|(v, _)| v.clone()))
+    }
+
+    async fn get_bytes_with_rev(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, i64)>, CtlError> {
+        Ok(self.inner.read().await.kvs.get(key).cloned())
     }
 
     async fn put_bytes(
@@ -329,12 +475,35 @@ impl StateStore for MemoryStore {
         key: &str,
         value: Vec<u8>,
     ) -> Result<(), CtlError> {
-        self.inner.write().await.insert(key.to_string(), value);
+        let mut st = self.inner.write().await;
+        st.rev += 1;
+        let rev = st.rev;
+        st.kvs.insert(key.to_string(), (value, rev));
         Ok(())
     }
 
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected_mod_rev: i64,
+        value: Vec<u8>,
+    ) -> Result<bool, CtlError> {
+        let mut st = self.inner.write().await;
+        let matches = match st.kvs.get(key) {
+            None => expected_mod_rev == 0,
+            Some((_, cur_rev)) => *cur_rev == expected_mod_rev,
+        };
+        if !matches {
+            return Ok(false);
+        }
+        st.rev += 1;
+        let rev = st.rev;
+        st.kvs.insert(key.to_string(), (value, rev));
+        Ok(true)
+    }
+
     async fn delete(&self, key: &str) -> Result<(), CtlError> {
-        self.inner.write().await.remove(key);
+        self.inner.write().await.kvs.remove(key);
         Ok(())
     }
 
@@ -344,10 +513,53 @@ impl StateStore for MemoryStore {
     ) -> Result<Vec<(String, Vec<u8>)>, CtlError> {
         let guard = self.inner.read().await;
         Ok(guard
+            .kvs
             .iter()
             .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect())
+    }
+
+    async fn etcd_list_members(
+        &self,
+    ) -> Result<Vec<EtcdMemberInfo>, CtlError> {
+        Ok(self.inner.read().await.members.clone())
+    }
+
+    async fn etcd_add_member(
+        &self,
+        peer_url: &str,
+        is_learner: bool,
+    ) -> Result<String, CtlError> {
+        let mut st = self.inner.write().await;
+        if let Some(m) = st
+            .members
+            .iter()
+            .find(|m| m.peer_urls.iter().any(|u| u == peer_url))
+        {
+            return Ok(m.id.clone());
+        }
+        st.next_member_id += 1;
+        let id = st.next_member_id.to_string();
+        st.members.push(EtcdMemberInfo {
+            id: id.clone(),
+            name: String::new(),
+            peer_urls: vec![peer_url.to_string()],
+            is_learner,
+        });
+        Ok(id)
+    }
+
+    async fn etcd_remove_member(
+        &self,
+        member_id: &str,
+    ) -> Result<(), CtlError> {
+        self.inner
+            .write()
+            .await
+            .members
+            .retain(|m| m.id != member_id);
+        Ok(())
     }
 }
 
@@ -360,5 +572,29 @@ mod tests {
         assert_eq!(prefix_range_end(b"/ucloud/nodes/"), b"/ucloud/nodes0");
         assert_eq!(prefix_range_end(b"abc"), b"abd");
         assert_eq!(prefix_range_end(&[0xff, 0xff]), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn memory_store_compare_and_put_enforces_cas() {
+        let store = MemoryStore::default();
+        assert!(store
+            .compare_and_put("/k", 0, b"v1".to_vec())
+            .await
+            .unwrap());
+        assert!(!store
+            .compare_and_put("/k", 0, b"v2".to_vec())
+            .await
+            .unwrap());
+        let (val, rev) =
+            store.get_bytes_with_rev("/k").await.unwrap().unwrap();
+        assert_eq!(val, b"v1");
+        assert!(store
+            .compare_and_put("/k", rev, b"v2".to_vec())
+            .await
+            .unwrap());
+        assert!(!store
+            .compare_and_put("/k", rev, b"v3".to_vec())
+            .await
+            .unwrap());
     }
 }
