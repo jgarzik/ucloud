@@ -1,0 +1,524 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use ucloud_bundle::{
+    BootstrapBundle, ControllerApplyPayload, ControllerCsrReport,
+};
+use ucloud_core::{NodeRole, OrgId};
+use ucloud_pki::{
+    generate_k3s_cas_from_infra, generate_sub_ca_csr, issue_infra_cert,
+    CaMaterial, InfraCertRequest, PqPskKeypair, WireGuardKeypair,
+};
+
+use crate::bootstrap::{
+    deploy_cert_manager_with_org_ca, ensure_system_user, install_clud_service,
+    install_k3s_primary, install_ucloud_ctl_unit, setup_ucloud_etcd_unit,
+    wait_for_ctl_health, write_k3s_custom_cas, EtcdUnitParams,
+};
+use crate::daemon::NodeStateFile;
+use crate::os::{
+    run_cmd, write_file_mode, FirewallSpec, OsDriver, UbuntuLtsDriver,
+};
+
+const PENDING_KEYS_PATH: &str = "/var/lib/ucloud/ctl/pending-keys.json";
+
+#[derive(Serialize, Deserialize)]
+struct PendingControllerKeys {
+    org_id: OrgId,
+    hostname: String,
+    identity_ca_key_pem: String,
+    infra_ca_key_pem: String,
+    wireguard_private_key: String,
+    wireguard_public_key: String,
+}
+
+/// Stage 2a: generates online CA and WireGuard private keys locally on the
+/// controller server and writes ONLY public CSRs + pubkeys to `output_path`.
+pub fn run_keygen_controller(
+    org_id: &OrgId,
+    hostname: &str,
+    output_path: &Path,
+) -> Result<()> {
+    ensure_system_user("ucloud")?;
+    ensure_system_user("ucloud-etcd")?;
+    std::fs::create_dir_all("/var/lib/ucloud/ctl")?;
+    run_cmd("chmod", &["0755", "/var/lib/ucloud"])?;
+
+    let (identity_csr, identity_key) =
+        generate_sub_ca_csr(&format!("{hostname} User Identity CA"), org_id)?;
+    let (infra_csr, infra_key) =
+        generate_sub_ca_csr(&format!("{hostname} Infrastructure CA"), org_id)?;
+    let wg_kp = WireGuardKeypair::generate();
+    let pq_kp = PqPskKeypair::generate();
+
+    let pending = PendingControllerKeys {
+        org_id: org_id.clone(),
+        hostname: hostname.to_string(),
+        identity_ca_key_pem: identity_key,
+        infra_ca_key_pem: infra_key,
+        wireguard_private_key: wg_kp.private_key_b64.clone(),
+        wireguard_public_key: wg_kp.public_key_b64.clone(),
+    };
+    write_file_mode(
+        Path::new(PENDING_KEYS_PATH),
+        &serde_json::to_string_pretty(&pending)?,
+        0o600,
+    )?;
+
+    let report = ControllerCsrReport {
+        version: 1,
+        org_id: org_id.clone(),
+        hostname: hostname.to_string(),
+        identity_ca_csr_pem: identity_csr,
+        infra_ca_csr_pem: infra_csr,
+        wireguard_pubkey: wg_kp.public_key_b64.clone(),
+        pq_encapsulation_key_b64: pq_kp.encapsulation_key_b64(),
+    };
+    write_file_mode(
+        output_path,
+        &serde_json::to_string_pretty(&report)?,
+        0o644,
+    )?;
+    info!(
+        hostname,
+        "generated controller CA and WireGuard keys locally (CSR-only export)"
+    );
+    Ok(())
+}
+
+/// Stage 2b: combines locally generated private keys with admin-signed public
+/// CA certs + Global Manifest and starts the full Cluster 0 stack (either
+/// primary `node1` or HA Raft secondary controller `node2`/`node3`).
+pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
+    let payload: ControllerApplyPayload = serde_json::from_str(
+        &std::fs::read_to_string(payload_path)
+            .with_context(|| format!("reading {}", payload_path.display()))?,
+    )?;
+    payload
+        .manifest
+        .verify()
+        .context("Global Manifest verification failed in apply-controller")?;
+
+    let pending: PendingControllerKeys = serde_json::from_str(
+        &std::fs::read_to_string(PENDING_KEYS_PATH)
+            .context("reading local pending-keys.json")?,
+    )?;
+
+    let identity_ca = CaMaterial {
+        cert_pem: payload.identity_ca_cert_pem.clone(),
+        key_pem: pending.identity_ca_key_pem.clone(),
+    };
+    let infra_ca = CaMaterial {
+        cert_pem: payload.infra_ca_cert_pem.clone(),
+        key_pem: pending.infra_ca_key_pem.clone(),
+    };
+
+    let driver = UbuntuLtsDriver;
+    driver.configure_hostname(&payload.hostname)?;
+    driver.configure_unattended_upgrades(&payload.config.maintenance)?;
+
+    let peer_psks = payload
+        .ha_join
+        .as_ref()
+        .map_or_else(BTreeMap::new, |h| h.peer_psks.clone());
+
+    driver.configure_wireguard(
+        payload.wireguard_ip,
+        payload.wireguard_prefix_len,
+        payload.config.network.wireguard_port,
+        &pending.wireguard_private_key,
+        &payload.manifest.bootstrap_cache.wireguard_peers,
+        &peer_psks,
+    )?;
+
+    driver.apply_firewall(&FirewallSpec {
+        wireguard_port: payload.config.network.wireguard_port,
+        expose_api_port: payload
+            .config
+            .network
+            .expose_external_api
+            .then_some(payload.config.network.api_port),
+        allow_breakglass_ssh: payload.config.node0.keep_breakglass_ssh,
+    })?;
+
+    let certs = issue_local_controller_certs(&payload, &infra_ca)?;
+    start_controller_etcd_and_ctl(
+        &driver,
+        &payload,
+        &identity_ca,
+        &infra_ca,
+        &certs,
+        &pending,
+    )
+    .await?;
+    start_controller_k3s(&payload, &infra_ca)?;
+
+    persist_controller_node_state(&payload, &certs.node, &pending, peer_psks)?;
+    install_clud_service(&driver)?;
+
+    let _ = std::fs::remove_file(PENDING_KEYS_PATH);
+    let _ = std::fs::remove_file(payload_path);
+    info!(hostname = %payload.hostname, "controller Stage 2 complete");
+    Ok(())
+}
+
+async fn start_controller_etcd_and_ctl(
+    driver: &dyn OsDriver,
+    payload: &ControllerApplyPayload,
+    identity_ca: &CaMaterial,
+    infra_ca: &CaMaterial,
+    certs: &LocalControllerCerts,
+    pending: &PendingControllerKeys,
+) -> Result<()> {
+    let ca_bundle = payload.manifest.ca_bundle_pem();
+    let (etcd_cluster, etcd_state) = match &payload.ha_join {
+        Some(ha) => (ha.etcd_initial_cluster.clone(), "existing"),
+        None => (
+            format!(
+                "{}=https://{}:2400",
+                payload.hostname, payload.wireguard_ip
+            ),
+            "new",
+        ),
+    };
+    setup_ucloud_etcd_unit(
+        driver,
+        &EtcdUnitParams {
+            hostname: &payload.hostname,
+            wg_ip: payload.wireguard_ip,
+            initial_cluster: &etcd_cluster,
+            initial_cluster_state: etcd_state,
+            ca_pem: &ca_bundle,
+            server_cert_pem: &certs.etcd_server.chain_pem,
+            server_key_pem: certs
+                .etcd_server
+                .key_pem
+                .as_deref()
+                .context("missing etcd server key")?,
+            peer_cert_pem: &certs.etcd_peer.chain_pem,
+            peer_key_pem: certs
+                .etcd_peer
+                .key_pem
+                .as_deref()
+                .context("missing etcd peer key")?,
+        },
+    )?;
+
+    stage_ctl_files(payload, identity_ca, infra_ca, certs, pending)?;
+    install_ucloud_ctl_unit(
+        driver,
+        payload.wireguard_ip,
+        payload.config.network.api_port,
+        payload.config.network.expose_external_api,
+    )?;
+    wait_for_ctl_health(&payload.manifest, payload.config.network.api_port)
+        .await
+}
+
+fn start_controller_k3s(
+    payload: &ControllerApplyPayload,
+    infra_ca: &CaMaterial,
+) -> Result<()> {
+    if let Some(ha) = &payload.ha_join {
+        return install_k3s_ha_server(
+            payload.wireguard_ip,
+            &payload.config.org_domain,
+            &ha.k3s_server_url,
+            &ha.k3s_token,
+        );
+    }
+
+    let k3s_cas = generate_k3s_cas_from_infra(
+        infra_ca,
+        &payload.manifest.authoritative.org_id,
+        &payload.config.org_name,
+        payload.config.pki.intermediate_ca_ttl_days,
+    )?;
+    let parent_chain = format!(
+        "{}{}",
+        infra_ca.cert_pem, payload.manifest.authoritative.root_ca_cert_pem
+    );
+    write_k3s_custom_cas(&k3s_cas, &parent_chain)?;
+    install_k3s_primary(
+        payload.wireguard_ip,
+        &payload.config.org_domain,
+        payload.config.network.pod_cidr,
+        payload.config.network.service_cidr,
+        &payload.k3s_token,
+    )?;
+    if payload.config.deploy_cert_manager {
+        if let Err(err) = deploy_cert_manager_with_org_ca(
+            &payload.manifest,
+            payload.wireguard_ip,
+            payload.config.network.api_port,
+        ) {
+            warn!(error = %err, "cert-manager deployment deferred");
+        }
+    }
+    Ok(())
+}
+
+struct LocalControllerCerts {
+    controller: ucloud_pki::IssuedCertBundle,
+    etcd_server: ucloud_pki::IssuedCertBundle,
+    etcd_peer: ucloud_pki::IssuedCertBundle,
+    etcd_client: ucloud_pki::IssuedCertBundle,
+    node: ucloud_pki::IssuedCertBundle,
+}
+
+fn issue_local_controller_certs(
+    payload: &ControllerApplyPayload,
+    infra_ca: &CaMaterial,
+) -> Result<LocalControllerCerts> {
+    let org_id = &payload.manifest.authoritative.org_id;
+    let root_pem = &payload.manifest.authoritative.root_ca_cert_pem;
+    let wg_ip = payload.wireguard_ip;
+
+    let ctl_dns = vec![
+        format!("c0.{}", payload.config.org_domain),
+        format!("ctl.{}", payload.config.org_domain),
+        payload.hostname.clone(),
+        "localhost".to_string(),
+    ];
+    let mut ctl_ips = vec![IpAddr::V4(wg_ip), IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    if let Ok(ip) = payload.external_endpoint.parse::<IpAddr>() {
+        if !ctl_ips.contains(&ip) {
+            ctl_ips.push(ip);
+        }
+    }
+
+    let controller = issue_infra_cert(
+        infra_ca,
+        root_pem,
+        &InfraCertRequest {
+            org_id,
+            common_name: &format!("ucloud-ctl-{}", payload.hostname),
+            spiffe_path: &format!("controller/{}", payload.node_id),
+            dns_names: &ctl_dns,
+            ip_addrs: &ctl_ips,
+            ttl_days: payload.config.pki.node_cert_ttl_days,
+        },
+    )?;
+
+    let etcd_ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(wg_ip)];
+    let etcd_dns = vec![
+        "localhost".to_string(),
+        format!("etcd.{}", payload.config.org_domain),
+        payload.hostname.clone(),
+    ];
+    let etcd_ttl = payload.config.pki.intermediate_ca_ttl_days;
+
+    let etcd_server = issue_infra_cert(
+        infra_ca,
+        root_pem,
+        &InfraCertRequest {
+            org_id,
+            common_name: "ucloud-etcd-server",
+            spiffe_path: &format!("etcd/server/{}", payload.hostname),
+            dns_names: &etcd_dns,
+            ip_addrs: &etcd_ips,
+            ttl_days: etcd_ttl,
+        },
+    )?;
+    let etcd_peer = issue_infra_cert(
+        infra_ca,
+        root_pem,
+        &InfraCertRequest {
+            org_id,
+            common_name: "ucloud-etcd-peer",
+            spiffe_path: &format!("etcd/peer/{}", payload.hostname),
+            dns_names: &etcd_dns,
+            ip_addrs: &etcd_ips,
+            ttl_days: etcd_ttl,
+        },
+    )?;
+    let etcd_client = issue_infra_cert(
+        infra_ca,
+        root_pem,
+        &InfraCertRequest {
+            org_id,
+            common_name: "ucloud-etcd-client",
+            spiffe_path: &format!("etcd/client/{}", payload.hostname),
+            dns_names: &etcd_dns,
+            ip_addrs: &etcd_ips,
+            ttl_days: etcd_ttl,
+        },
+    )?;
+
+    let node_dns = vec![
+        payload.hostname.clone(),
+        format!("{}.nodes.{}", payload.hostname, payload.config.org_domain),
+    ];
+    let node = issue_infra_cert(
+        infra_ca,
+        root_pem,
+        &InfraCertRequest {
+            org_id,
+            common_name: &payload.hostname,
+            spiffe_path: &format!("node/{}", payload.node_id),
+            dns_names: &node_dns,
+            ip_addrs: &ctl_ips,
+            ttl_days: payload.config.pki.node_cert_ttl_days,
+        },
+    )?;
+
+    Ok(LocalControllerCerts {
+        controller,
+        etcd_server,
+        etcd_peer,
+        etcd_client,
+        node,
+    })
+}
+
+fn stage_ctl_files(
+    payload: &ControllerApplyPayload,
+    identity_ca: &CaMaterial,
+    infra_ca: &CaMaterial,
+    certs: &LocalControllerCerts,
+    pending: &PendingControllerKeys,
+) -> Result<()> {
+    let ctl_dir = Path::new("/var/lib/ucloud/ctl");
+    std::fs::create_dir_all(ctl_dir)?;
+
+    let keys_json = serde_json::json!({
+        "identity_ca": identity_ca,
+        "infra_ca": infra_ca,
+        "controller_cert": certs.controller,
+        "root_ca_cert_pem": payload.manifest.authoritative.root_ca_cert_pem,
+    });
+    write_file_mode(
+        &ctl_dir.join("controller-keys.json"),
+        &serde_json::to_string_pretty(&keys_json)?,
+        0o600,
+    )?;
+    write_file_mode(
+        &ctl_dir.join("ca.crt"),
+        &payload.manifest.ca_bundle_pem(),
+        0o644,
+    )?;
+    write_file_mode(
+        &ctl_dir.join("etcd-client.crt"),
+        &certs.etcd_client.chain_pem,
+        0o644,
+    )?;
+    write_file_mode(
+        &ctl_dir.join("etcd-client.key"),
+        certs
+            .etcd_client
+            .key_pem
+            .as_deref()
+            .context("missing etcd client key")?,
+        0o600,
+    )?;
+
+    // Only primary node1 seeds ucloud-etcd on initial bootstrap; HA secondary
+    // controllers load shared state directly from the Raft cluster.
+    if payload.ha_join.is_none() {
+        let k3s_cas = generate_k3s_cas_from_infra(
+            infra_ca,
+            &payload.manifest.authoritative.org_id,
+            &payload.config.org_name,
+            payload.config.pki.intermediate_ca_ttl_days,
+        )?;
+        let seed = BootstrapBundle {
+            version: 1,
+            config: payload.config.clone(),
+            manifest: payload.manifest.clone(),
+            node0_id: payload.node_id.clone(),
+            node0_wg_ip: payload.wireguard_ip,
+            node0_wg_private_key: String::new(),
+            node0_wg_public_key: pending.wireguard_public_key.clone(),
+            identity_ca: identity_ca.clone(),
+            infra_ca: infra_ca.clone(),
+            k3s_cas,
+            controller_cert: certs.controller.clone(),
+            etcd_server_cert: certs.etcd_server.clone(),
+            etcd_peer_cert: certs.etcd_peer.clone(),
+            etcd_client_cert: certs.etcd_client.clone(),
+            node0_cert: certs.node.clone(),
+            k3s_token: payload.k3s_token.clone(),
+        };
+        write_file_mode(
+            &ctl_dir.join("seed-bundle.json"),
+            &serde_json::to_string_pretty(&seed)?,
+            0o600,
+        )?;
+    }
+    Ok(())
+}
+
+fn install_k3s_ha_server(
+    wg_ip: Ipv4Addr,
+    org_domain: &str,
+    server_url: &str,
+    k3s_token: &str,
+) -> Result<()> {
+    if Path::new("/usr/local/bin/k3s").exists() {
+        return Ok(());
+    }
+    info!(server_url, "joining secondary HA k3s server over wg0");
+    let cmd = format!(
+        "curl -sfL https://get.k3s.io | \
+         K3S_TOKEN='{k3s_token}' \
+         INSTALL_K3S_EXEC='server --server {server_url} \
+         --node-ip={wg_ip} --advertise-address={wg_ip} \
+         --flannel-iface=wg0 \
+         --tls-san={wg_ip} --tls-san=c0.{org_domain} \
+         --write-kubeconfig-mode=0640' sh -s -"
+    );
+    if let Err(err) = run_cmd("bash", &["-euo", "pipefail", "-c", &cmd]) {
+        let logs =
+            run_cmd("journalctl", &["-u", "k3s", "--no-pager", "-n", "40"])
+                .unwrap_or_default();
+        bail!("{err}\n{logs}");
+    }
+    let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
+    let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
+    Ok(())
+}
+
+fn persist_controller_node_state(
+    payload: &ControllerApplyPayload,
+    node_cert: &ucloud_pki::IssuedCertBundle,
+    pending: &PendingControllerKeys,
+    peer_psks: BTreeMap<ucloud_core::NodeId, String>,
+) -> Result<()> {
+    let node_dir = Path::new("/var/lib/ucloud/node");
+    std::fs::create_dir_all(node_dir)?;
+    write_file_mode(
+        &node_dir.join("manifest.json"),
+        &payload.manifest.to_pretty_json()?,
+        0o644,
+    )?;
+    write_file_mode(&node_dir.join("node.crt"), &node_cert.chain_pem, 0o644)?;
+    write_file_mode(
+        &node_dir.join("node.key"),
+        node_cert
+            .key_pem
+            .as_deref()
+            .context("missing local node key")?,
+        0o600,
+    )?;
+
+    let state = NodeStateFile {
+        node_id: payload.node_id.clone(),
+        hostname: payload.hostname.clone(),
+        role: NodeRole::Controller,
+        wireguard_ip: payload.wireguard_ip,
+        wireguard_prefix_len: payload.wireguard_prefix_len,
+        wireguard_port: payload.config.network.wireguard_port,
+        wireguard_private_key: pending.wireguard_private_key.clone(),
+        peer_psks,
+    };
+    write_file_mode(
+        &node_dir.join("state.json"),
+        &serde_json::to_string_pretty(&state)?,
+        0o600,
+    )?;
+    Ok(())
+}

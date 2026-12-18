@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
@@ -7,7 +8,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use tracing::{info, warn};
 use ucloud_core::{
-    DiskDevice, MaintenancePolicy, NodeCapabilities, WireGuardPeer,
+    DiskDevice, MaintenancePolicy, NodeCapabilities, NodeId, WireGuardPeer,
 };
 
 /// Firewall parameters for rendering the host's deny-by-default nftables rules.
@@ -36,6 +37,7 @@ pub trait OsDriver: Send + Sync {
         listen_port: u16,
         private_key_b64: &str,
         peers: &[WireGuardPeer],
+        peer_psks: &BTreeMap<NodeId, String>,
     ) -> Result<()>;
     fn install_systemd_unit(&self, name: &str, content: &str) -> Result<()>;
     fn collect_capabilities(&self) -> NodeCapabilities;
@@ -99,6 +101,7 @@ impl OsDriver for UbuntuLtsDriver {
         listen_port: u16,
         private_key_b64: &str,
         peers: &[WireGuardPeer],
+        peer_psks: &BTreeMap<NodeId, String>,
     ) -> Result<()> {
         std::fs::create_dir_all("/etc/wireguard")?;
         let conf = render_wg_quick_conf(
@@ -107,6 +110,7 @@ impl OsDriver for UbuntuLtsDriver {
             listen_port,
             private_key_b64,
             peers,
+            peer_psks,
         );
         write_file_mode(Path::new("/etc/wireguard/wg0.conf"), &conf, 0o600)?;
 
@@ -122,6 +126,7 @@ impl OsDriver for UbuntuLtsDriver {
                 listen_port,
                 private_key_b64,
                 peers,
+                peer_psks,
             );
             let tmp = Path::new("/run/ucloud-wg0.syncconf");
             write_file_mode(tmp, &stripped, 0o600)?;
@@ -218,6 +223,7 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
              }}\n\
              chain forward {{\n\
                  type filter hook forward priority 0; policy accept;\n\
+                 iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
              }}\n\
              chain output {{\n\
                  type filter hook output priority 0; policy accept;\n\
@@ -233,6 +239,7 @@ pub fn render_wg_quick_conf(
     listen_port: u16,
     private_key_b64: &str,
     peers: &[WireGuardPeer],
+    peer_psks: &BTreeMap<NodeId, String>,
 ) -> String {
     let mut out = format!(
         "[Interface]\n\
@@ -240,7 +247,7 @@ pub fn render_wg_quick_conf(
          ListenPort = {listen_port}\n\
          PrivateKey = {private_key_b64}\n\n"
     );
-    append_peers(&mut out, local_ip, peers);
+    append_peers(&mut out, local_ip, peers, peer_psks);
     out
 }
 
@@ -249,13 +256,14 @@ pub fn render_wg_syncconf(
     listen_port: u16,
     private_key_b64: &str,
     peers: &[WireGuardPeer],
+    peer_psks: &BTreeMap<NodeId, String>,
 ) -> String {
     let mut out = format!(
         "[Interface]\n\
          ListenPort = {listen_port}\n\
          PrivateKey = {private_key_b64}\n\n"
     );
-    append_peers(&mut out, local_ip, peers);
+    append_peers(&mut out, local_ip, peers, peer_psks);
     out
 }
 
@@ -263,6 +271,7 @@ fn append_peers(
     out: &mut String,
     local_ip: Ipv4Addr,
     peers: &[WireGuardPeer],
+    peer_psks: &BTreeMap<NodeId, String>,
 ) {
     for peer in peers {
         if peer.wireguard_ip == local_ip || peer.public_key.is_empty() {
@@ -270,6 +279,9 @@ fn append_peers(
         }
         out.push_str("[Peer]\n");
         let _ = writeln!(out, "PublicKey = {}", peer.public_key);
+        if let Some(psk) = peer_psks.get(&peer.node_id) {
+            let _ = writeln!(out, "PresharedKey = {psk}");
+        }
         let _ = writeln!(out, "AllowedIPs = {}/32", peer.wireguard_ip);
         if let Some(ep) = &peer.endpoint {
             let _ = writeln!(out, "Endpoint = {ep}");
@@ -385,17 +397,21 @@ mod tests {
             allow_breakglass_ssh: false,
         });
         assert!(rules.contains("policy drop;"));
+        assert!(rules.contains("169.254.169.254 drop"));
         assert!(rules.contains("udp dport 51820 accept"));
         assert!(rules.contains("tcp dport 8443 accept"));
         assert!(!rules.contains("tcp dport 22"));
 
+        let peer_id = NodeId::new();
+        let mut psks = BTreeMap::new();
+        psks.insert(peer_id.clone(), "PQPSK_TEST_BASE64".to_string());
         let wg = render_wg_quick_conf(
             Ipv4Addr::new(10, 90, 0, 1),
             16,
             51820,
             "PRIVKEY",
             &[WireGuardPeer {
-                node_id: NodeId::new(),
+                node_id: peer_id,
                 hostname: "worker-1".to_string(),
                 public_key: "PUBKEY".to_string(),
                 preshared_key_id: None,
@@ -403,8 +419,10 @@ mod tests {
                 endpoint: Some("192.168.77.11:51820".to_string()),
                 is_relay: false,
             }],
+            &psks,
         );
         assert!(wg.contains("Address = 10.90.0.1/16"));
+        assert!(wg.contains("PresharedKey = PQPSK_TEST_BASE64"));
         assert!(wg.contains("AllowedIPs = 10.90.0.2/32"));
     }
 }

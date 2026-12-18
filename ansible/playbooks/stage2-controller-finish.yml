@@ -1,0 +1,22 @@
+---
+- name: Stage 2b — apply signed controller certs and start Cluster 0 services
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+  vars:
+    stage_dir: /tmp/ucloud-stage
+  tasks:
+    - name: Apply signed controller CA certs, manifest, and start stack
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/clud
+          - apply-controller
+          - --payload
+          - "{{ stage_dir }}/controller-apply.json"
+      changed_when: true
+
+    - name: Shred ephemeral Stage 2 staging directory
+      ansible.builtin.file:
+        path: "{{ stage_dir }}"
+        state: absent

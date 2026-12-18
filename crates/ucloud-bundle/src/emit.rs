@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
@@ -9,6 +11,78 @@ use crate::BundleError;
 #[derive(Debug, Clone, Default)]
 pub struct BinarySource {
     pub base_url: Option<String>,
+}
+
+/// Emits a tiny (~600 byte), 100% SECRET-FREE Stage 1 Ubuntu 24.04 LTS
+/// `#cloud-config` user-data YAML suitable for OVH, AWS, Hetzner, or KVM.
+///
+/// Installs only `ansible-core` and core host packages. Preserves vendor-
+/// injected `ubuntu@$host` SSH keys unless `ssh_pubkey` is explicitly passed.
+pub fn emit_stage1_cloud_init(
+    hostname: Option<&str>,
+    ssh_pubkey: Option<&str>,
+) -> String {
+    let mut out = String::from("#cloud-config\n");
+    if let Some(host) = hostname {
+        let _ = writeln!(out, "hostname: {host}");
+    }
+    out.push_str(
+        "manage_etc_hosts: true\n\
+         ssh_pwauth: false\n\
+         package_update: true\n\
+         packages:\n\
+           - ansible-core\n\
+           - curl\n\
+           - ca-certificates\n\
+           - wireguard-tools\n\
+           - nftables\n\
+           - unattended-upgrades\n\
+           - jq\n",
+    );
+    if let Some(key) = ssh_pubkey {
+        let _ = write!(
+            out,
+            "users:\n\
+             \x20 - name: ubuntu\n\
+             \x20   sudo: ALL=(ALL) NOPASSWD:ALL\n\
+             \x20   shell: /bin/bash\n\
+             \x20   ssh_authorized_keys:\n\
+             \x20     - {key}\n"
+        );
+    }
+    out
+}
+
+/// Emits a 100% SECRET-FREE Ubuntu Subiquity `autoinstall` YAML wrapping
+/// Stage 1 `cloud-init`.
+pub fn emit_stage1_autoinstall(
+    hostname: &str,
+    ssh_user: &str,
+    ssh_pubkey: Option<&str>,
+) -> String {
+    let stage1 = emit_stage1_cloud_init(Some(hostname), ssh_pubkey);
+    let indented = stage1
+        .lines()
+        .map(|l| format!("    {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "#cloud-config\n\
+         autoinstall:\n\
+           version: 1\n\
+           identity:\n\
+             hostname: {hostname}\n\
+             username: {ssh_user}\n\
+             password: '!'\n\
+           ssh:\n\
+             install-server: true\n\
+             allow-pw: false\n\
+           storage:\n\
+             layout:\n\
+               name: lvm\n\
+           user-data:\n\
+         {indented}\n"
+    )
 }
 
 /// Renders an Ubuntu 24.04 LTS `#cloud-config` user-data YAML that installs
@@ -298,6 +372,22 @@ mod tests {
         .unwrap();
         assert!(script.starts_with("#!/usr/bin/env bash"));
         assert!(script.contains("clud bootstrap"));
+    }
+
+    #[test]
+    fn stage1_cloud_init_is_tiny_and_secret_free() {
+        let yaml = emit_stage1_cloud_init(None, None);
+        assert!(yaml.len() < 1024, "Stage 1 cloud-init must stay tiny");
+        assert!(yaml.contains("ansible-core"));
+        assert!(!yaml.contains("PRIVATE KEY"));
+        assert!(!yaml.contains("users:"));
+
+        let with_key = emit_stage1_cloud_init(
+            Some("node1"),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
+        );
+        assert!(with_key.contains("hostname: node1"));
+        assert!(with_key.contains("ssh_authorized_keys:"));
     }
 
     #[test]

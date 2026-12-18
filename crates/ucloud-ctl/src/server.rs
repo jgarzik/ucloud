@@ -773,6 +773,7 @@ async fn node_heartbeat(
     Ok(Json(NodeHeartbeatResponse {
         manifest,
         wireguard_peers,
+        peer_psks: std::collections::BTreeMap::new(),
     }))
 }
 

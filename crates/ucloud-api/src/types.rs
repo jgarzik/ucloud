@@ -1,9 +1,10 @@
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
-    NodeCapabilities, NodeId, NodeRecord, NodeRole, PolicyConstraints,
+    HaMode, NodeCapabilities, NodeId, NodeRecord, NodeRole, PolicyConstraints,
     PrincipalKind, PrincipalRecord, Role, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
@@ -100,6 +101,42 @@ pub struct NodeHeartbeatRequest {
 pub struct NodeHeartbeatResponse {
     pub manifest: GlobalManifest,
     pub wireguard_peers: Vec<WireGuardPeer>,
+    #[serde(default)]
+    pub peer_psks: BTreeMap<NodeId, String>,
+}
+
+/// Request to commit an Org-Root-signed authoritative Global Manifest update
+/// (used by `clu cluster enable-ha` and HA controller promotion).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateManifestRequest {
+    pub manifest: GlobalManifest,
+}
+
+/// Request to register a new HA Cluster 0 controller node after `enable-ha`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterControllerRequest {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub wireguard_ip: Ipv4Addr,
+    pub wireguard_pubkey: String,
+    pub endpoint: Option<String>,
+    pub updated_manifest: GlobalManifest,
+}
+
+/// Response with Raft and k3s join material for a newly promoted HA controller.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RegisterControllerResponse {
+    pub etcd_initial_cluster: String,
+    pub k3s_server_url: String,
+    pub k3s_token: String,
+    pub manifest: GlobalManifest,
+    pub peer_psks: BTreeMap<NodeId, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnableHaResponse {
+    pub ha_mode: HaMode,
+    pub authoritative_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

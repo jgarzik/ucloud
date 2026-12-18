@@ -1,0 +1,65 @@
+---
+- name: Stage 2a — verify binaries and generate controller keys locally
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+  vars:
+    stage_dir: /tmp/ucloud-stage
+  tasks:
+    - name: Verify SHA-256 of staged clud binary
+      ansible.builtin.stat:
+        path: "{{ stage_dir }}/clud"
+        checksum_algorithm: sha256
+      register: clud_stat
+
+    - name: Assert clud SHA-256 matches expected digest
+      ansible.builtin.assert:
+        that:
+          - clud_stat.stat.exists
+          - clud_stat.stat.checksum == clud_sha256
+        fail_msg: "SHA-256 mismatch for staged clud binary"
+
+    - name: Verify SHA-256 of staged ucloud-ctl binary
+      ansible.builtin.stat:
+        path: "{{ stage_dir }}/ucloud-ctl"
+        checksum_algorithm: sha256
+      register: ctl_stat
+
+    - name: Assert ucloud-ctl SHA-256 matches expected digest
+      ansible.builtin.assert:
+        that:
+          - ctl_stat.stat.exists
+          - ctl_stat.stat.checksum == ucloud_ctl_sha256
+        fail_msg: "SHA-256 mismatch for staged ucloud-ctl binary"
+
+    - name: Install verified clud binary
+      ansible.builtin.copy:
+        src: "{{ stage_dir }}/clud"
+        dest: /usr/local/bin/clud
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install verified ucloud-ctl binary
+      ansible.builtin.copy:
+        src: "{{ stage_dir }}/ucloud-ctl"
+        dest: /usr/local/bin/ucloud-ctl
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Generate controller CA and WireGuard keys locally (CSR only)
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/clud
+          - keygen-controller
+          - --org-id
+          - "{{ org_id }}"
+          - --hostname
+          - "{{ hostname }}"
+          - --output
+          - "{{ stage_dir }}/controller-csrs.json"
+      changed_when: true

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
@@ -22,14 +23,17 @@ pub struct NodeStateFile {
     pub wireguard_prefix_len: u8,
     pub wireguard_port: u16,
     pub wireguard_private_key: String,
+    #[serde(default)]
+    pub peer_psks: BTreeMap<NodeId, String>,
 }
 
 /// Runs the continuous node reconciliation and heartbeat loop.
 pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     let driver = UbuntuLtsDriver;
-    let state_raw = std::fs::read_to_string(state_dir.join("state.json"))
-        .context("reading node state.json")?;
-    let state: NodeStateFile = serde_json::from_str(&state_raw)?;
+    let state_path = state_dir.join("state.json");
+    let state_raw =
+        std::fs::read_to_string(&state_path).context("reading state.json")?;
+    let mut state: NodeStateFile = serde_json::from_str(&state_raw)?;
 
     info!(
         node_id = %state.node_id,
@@ -38,7 +42,9 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     );
 
     loop {
-        if let Err(err) = heartbeat_once(&driver, state_dir, &state).await {
+        if let Err(err) =
+            heartbeat_once(&driver, state_dir, &state_path, &mut state).await
+        {
             warn!(error = %err, "heartbeat reconciliation failed; will retry");
         }
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
@@ -48,7 +54,8 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
 async fn heartbeat_once(
     driver: &dyn OsDriver,
     state_dir: &Path,
-    state: &NodeStateFile,
+    state_path: &Path,
+    state: &mut NodeStateFile,
 ) -> Result<()> {
     let manifest_path = state_dir.join("manifest.json");
     let current_manifest =
@@ -84,9 +91,25 @@ async fn heartbeat_once(
         let body: NodeHeartbeatResponse = resp.json().await?;
         current_manifest.verify_update(&body.manifest)?;
 
-        if body.manifest.bootstrap_cache.revision
+        let psks_changed =
+            body.peer_psks != state.peer_psks && !body.peer_psks.is_empty();
+        let manifest_advanced = body.manifest.bootstrap_cache.revision
             > current_manifest.bootstrap_cache.revision
-        {
+            || body.manifest.authoritative.revision
+                > current_manifest.authoritative.revision;
+
+        if psks_changed {
+            for (peer_id, psk) in body.peer_psks {
+                state.peer_psks.insert(peer_id, psk);
+            }
+            write_file_mode(
+                state_path,
+                &serde_json::to_string_pretty(state)?,
+                0o600,
+            )?;
+        }
+
+        if manifest_advanced || psks_changed {
             write_file_mode(
                 &manifest_path,
                 &body.manifest.to_pretty_json()?,
@@ -98,6 +121,7 @@ async fn heartbeat_once(
                 state.wireguard_port,
                 &state.wireguard_private_key,
                 &body.wireguard_peers,
+                &state.peer_psks,
             )?;
         }
         return Ok(());

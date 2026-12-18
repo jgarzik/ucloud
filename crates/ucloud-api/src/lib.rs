@@ -9,8 +9,9 @@ pub use tls::{
 };
 pub use types::{
     AcmeDirectory, CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
-    CreateUserRequest, CreateUserResponse, ErrorResponse, HealthResponse,
-    IssueServiceCertRequest, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    NodeJoinRequest, NodeJoinResponse, RevokeResponse, UserEnrollRequest,
-    UserEnrollResponse,
+    CreateUserRequest, CreateUserResponse, EnableHaResponse, ErrorResponse,
+    HealthResponse, IssueServiceCertRequest, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, NodeJoinRequest, NodeJoinResponse,
+    RegisterControllerRequest, RegisterControllerResponse, RevokeResponse,
+    UpdateManifestRequest, UserEnrollRequest, UserEnrollResponse,
 };

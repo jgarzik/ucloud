@@ -69,6 +69,7 @@ pub fn build_pinned_client(
         .with_no_client_auth();
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_cfg)
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| ApiError::Http(e.to_string()))
@@ -93,6 +94,7 @@ pub fn build_mtls_client(
         .map_err(|e| ApiError::Tls(e.to_string()))?;
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_cfg)
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| ApiError::Http(e.to_string()))

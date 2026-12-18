@@ -1,4 +1,5 @@
 mod bootstrap;
+mod ceremony;
 mod daemon;
 mod join;
 mod os;
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use ucloud_core::OrgId;
 
 use crate::os::{OsDriver, UbuntuLtsDriver};
 
@@ -22,12 +24,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Bootstrap Cluster 0 Node 0 from a signed BootstrapBundle.
+    /// Bootstrap Cluster 0 Node 0 from a one-shot BootstrapBundle.
     Bootstrap {
         #[arg(long)]
         bundle: PathBuf,
     },
-    /// Join a worker or secondary controller node using a NodeJoinBundle.
+    /// Stage 2a: generate controller CA and WireGuard keys locally (CSR only).
+    KeygenController {
+        #[arg(long)]
+        org_id: OrgId,
+        #[arg(long)]
+        hostname: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Stage 2b: apply admin-signed controller certs and start Cluster 0 stack.
+    ApplyController {
+        #[arg(long)]
+        payload: PathBuf,
+    },
+    /// Join a worker node using a NodeJoinBundle.
     Join {
         #[arg(long)]
         bundle: PathBuf,
@@ -56,6 +72,14 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Bootstrap { bundle } => {
             bootstrap::run_bootstrap(&bundle).await
+        }
+        Commands::KeygenController {
+            org_id,
+            hostname,
+            output,
+        } => ceremony::run_keygen_controller(&org_id, &hostname, &output),
+        Commands::ApplyController { payload } => {
+            ceremony::run_apply_controller(&payload).await
         }
         Commands::Join { bundle } => join::run_join(&bundle).await,
         Commands::Run {

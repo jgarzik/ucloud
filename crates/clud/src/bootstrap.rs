@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -6,6 +8,7 @@ use tracing::{info, warn};
 use ucloud_api::build_pinned_client;
 use ucloud_bundle::BootstrapBundle;
 use ucloud_core::NodeRole;
+use ucloud_manifest::GlobalManifest;
 use ucloud_pki::K3sCaBundle;
 
 use crate::daemon::NodeStateFile;
@@ -14,9 +17,26 @@ use crate::os::{
 };
 
 const ETCD_VERSION: &str = "v3.5.17";
+const ETCD_SHA256_AMD64: &str =
+    "eff6ac621d41711085d0f38fab17d8fa3705f6326c3ff11301a1f5a71fc94edd";
+const ETCD_SHA256_ARM64: &str =
+    "7d717a62520bf39fa1115dfbb1df79479ff74b5eda0914f4132bfa60a48b9549";
 const CERT_MANAGER_VERSION: &str = "v1.17.1";
 
-/// Executes full zero-to-one Cluster 0 Node 0 bootstrap on Ubuntu 24.04 LTS.
+/// Parameters for configuring `ucloud-etcd` (single-node or HA Raft member).
+pub struct EtcdUnitParams<'a> {
+    pub hostname: &'a str,
+    pub wg_ip: Ipv4Addr,
+    pub initial_cluster: &'a str,
+    pub initial_cluster_state: &'a str,
+    pub ca_pem: &'a str,
+    pub server_cert_pem: &'a str,
+    pub server_key_pem: &'a str,
+    pub peer_cert_pem: &'a str,
+    pub peer_key_pem: &'a str,
+}
+
+/// Executes one-shot Cluster 0 Node 0 bootstrap from a `BootstrapBundle`.
 pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(bundle_path)
         .with_context(|| format!("reading {}", bundle_path.display()))?;
@@ -43,12 +63,14 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     run_cmd("chmod", &["0755", "/var/lib/ucloud"])?;
 
     let prefix = bundle.config.network.wireguard_cidr.prefix_len();
+    let empty_psks = BTreeMap::new();
     driver.configure_wireguard(
         bundle.node0_wg_ip,
         prefix,
         bundle.config.network.wireguard_port,
         &bundle.node0_wg_private_key,
         &bundle.manifest.bootstrap_cache.wireguard_peers,
+        &empty_psks,
     )?;
 
     driver.apply_firewall(&FirewallSpec {
@@ -61,13 +83,57 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
         allow_breakglass_ssh: bundle.config.node0.keep_breakglass_ssh,
     })?;
 
-    setup_ucloud_etcd(&driver, &bundle)?;
+    let initial_cluster = format!(
+        "{}=https://{}:2400",
+        bundle.config.node0.hostname, bundle.node0_wg_ip
+    );
+    setup_ucloud_etcd_unit(
+        &driver,
+        &EtcdUnitParams {
+            hostname: &bundle.config.node0.hostname,
+            wg_ip: bundle.node0_wg_ip,
+            initial_cluster: &initial_cluster,
+            initial_cluster_state: "new",
+            ca_pem: &bundle.manifest.ca_bundle_pem(),
+            server_cert_pem: &bundle.etcd_server_cert.chain_pem,
+            server_key_pem: bundle
+                .etcd_server_cert
+                .key_pem
+                .as_deref()
+                .context("missing etcd server key")?,
+            peer_cert_pem: &bundle.etcd_peer_cert.chain_pem,
+            peer_key_pem: bundle
+                .etcd_peer_cert
+                .key_pem
+                .as_deref()
+                .context("missing etcd peer key")?,
+        },
+    )?;
+
     setup_ucloud_ctl(&driver, &bundle)?;
-    wait_for_ctl_health(&bundle).await?;
-    setup_k3s_server(&bundle)?;
+    wait_for_ctl_health(&bundle.manifest, bundle.config.network.api_port)
+        .await?;
+
+    let k3s_parent_chain = format!(
+        "{}{}",
+        bundle.infra_ca.cert_pem,
+        bundle.manifest.authoritative.root_ca_cert_pem
+    );
+    write_k3s_custom_cas(&bundle.k3s_cas, &k3s_parent_chain)?;
+    install_k3s_primary(
+        bundle.node0_wg_ip,
+        &bundle.config.org_domain,
+        bundle.config.network.pod_cidr,
+        bundle.config.network.service_cidr,
+        &bundle.k3s_token,
+    )?;
 
     if bundle.config.deploy_cert_manager {
-        if let Err(err) = deploy_cert_manager(&bundle) {
+        if let Err(err) = deploy_cert_manager_with_org_ca(
+            &bundle.manifest,
+            bundle.node0_wg_ip,
+            bundle.config.network.api_port,
+        ) {
             warn!(error = %err, "cert-manager deployment deferred");
         }
     }
@@ -75,13 +141,12 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     persist_node_state(&bundle)?;
     install_clud_service(&driver)?;
 
-    // Shred bootstrap bundle now that secrets are installed in locked-down dirs.
     let _ = std::fs::remove_file(bundle_path);
     info!("Cluster 0 Node 0 bootstrap complete");
     Ok(())
 }
 
-fn ensure_system_user(name: &str) -> Result<()> {
+pub fn ensure_system_user(name: &str) -> Result<()> {
     let exists = std::process::Command::new("id")
         .arg(name)
         .status()
@@ -101,9 +166,9 @@ fn ensure_system_user(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn setup_ucloud_etcd(
+pub fn setup_ucloud_etcd_unit(
     driver: &dyn OsDriver,
-    bundle: &BootstrapBundle,
+    p: &EtcdUnitParams<'_>,
 ) -> Result<()> {
     ensure_etcd_binary()?;
     let etcd_dir = Path::new("/var/lib/ucloud/etcd");
@@ -112,36 +177,11 @@ fn setup_ucloud_etcd(
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&cert_dir)?;
 
-    let ca_bundle = bundle.manifest.ca_bundle_pem();
-    write_file_mode(&cert_dir.join("ca.crt"), &ca_bundle, 0o644)?;
-    write_file_mode(
-        &cert_dir.join("server.crt"),
-        &bundle.etcd_server_cert.chain_pem,
-        0o644,
-    )?;
-    write_file_mode(
-        &cert_dir.join("server.key"),
-        bundle
-            .etcd_server_cert
-            .key_pem
-            .as_deref()
-            .context("missing etcd server key")?,
-        0o600,
-    )?;
-    write_file_mode(
-        &cert_dir.join("peer.crt"),
-        &bundle.etcd_peer_cert.chain_pem,
-        0o644,
-    )?;
-    write_file_mode(
-        &cert_dir.join("peer.key"),
-        bundle
-            .etcd_peer_cert
-            .key_pem
-            .as_deref()
-            .context("missing etcd peer key")?,
-        0o600,
-    )?;
+    write_file_mode(&cert_dir.join("ca.crt"), p.ca_pem, 0o644)?;
+    write_file_mode(&cert_dir.join("server.crt"), p.server_cert_pem, 0o644)?;
+    write_file_mode(&cert_dir.join("server.key"), p.server_key_pem, 0o600)?;
+    write_file_mode(&cert_dir.join("peer.crt"), p.peer_cert_pem, 0o644)?;
+    write_file_mode(&cert_dir.join("peer.key"), p.peer_key_pem, 0o600)?;
     run_cmd(
         "chown",
         &["-R", "ucloud-etcd:ucloud-etcd", "/var/lib/ucloud/etcd"],
@@ -151,7 +191,7 @@ fn setup_ucloud_etcd(
         &["0700", "/var/lib/ucloud/etcd", "/var/lib/ucloud/etcd/data"],
     )?;
 
-    let wg_ip = bundle.node0_wg_ip;
+    let wg_ip = p.wg_ip;
     let unit = format!(
         "[Unit]\n\
          Description=Ulti-cloud dedicated Cluster 0 etcd\n\
@@ -168,8 +208,8 @@ fn setup_ucloud_etcd(
            --advertise-client-urls=https://{wg_ip}:2399 \\\n\
            --listen-peer-urls=https://{wg_ip}:2400 \\\n\
            --initial-advertise-peer-urls=https://{wg_ip}:2400 \\\n\
-           --initial-cluster={hostname}=https://{wg_ip}:2400 \\\n\
-           --initial-cluster-state=new \\\n\
+           --initial-cluster={cluster} \\\n\
+           --initial-cluster-state={state} \\\n\
            --client-cert-auth=true \\\n\
            --trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
            --cert-file=/var/lib/ucloud/etcd/tls/server.crt \\\n\
@@ -185,25 +225,28 @@ fn setup_ucloud_etcd(
          ReadWritePaths=/var/lib/ucloud/etcd\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
-        hostname = bundle.config.node0.hostname,
+        hostname = p.hostname,
+        cluster = p.initial_cluster,
+        state = p.initial_cluster_state,
     );
     driver.install_systemd_unit("ucloud-etcd.service", &unit)?;
     Ok(())
 }
 
-fn ensure_etcd_binary() -> Result<()> {
+/// Downloads upstream `etcd` and verifies its pinned SHA-256 digest.
+pub fn ensure_etcd_binary() -> Result<()> {
     if Path::new("/usr/local/bin/etcd").exists() {
         return Ok(());
     }
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        _ => "amd64",
+    let (arch, expected_sha) = match std::env::consts::ARCH {
+        "aarch64" => ("arm64", ETCD_SHA256_ARM64),
+        _ => ("amd64", ETCD_SHA256_AMD64),
     };
     let url = format!(
         "https://github.com/etcd-io/etcd/releases/download/\
          {ETCD_VERSION}/etcd-{ETCD_VERSION}-linux-{arch}.tar.gz"
     );
-    info!(url = %url, "downloading upstream etcd binary");
+    info!(url = %url, "downloading and verifying SHA-256 of upstream etcd");
     run_cmd(
         "bash",
         &[
@@ -213,6 +256,7 @@ fn ensure_etcd_binary() -> Result<()> {
             &format!(
                 "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
                  curl -fsSL '{url}' -o \"$tmp/etcd.tgz\"; \
+                 echo '{expected_sha}  '$tmp'/etcd.tgz' | sha256sum -c -; \
                  tar -xzf \"$tmp/etcd.tgz\" -C \"$tmp\"; \
                  install -m 0755 \"$tmp\"/etcd-*/etcd /usr/local/bin/etcd; \
                  install -m 0755 \"$tmp\"/etcd-*/etcdctl /usr/local/bin/etcdctl"
@@ -264,14 +308,27 @@ fn setup_ucloud_ctl(
             .context("missing etcd client key")?,
         0o600,
     )?;
+    install_ucloud_ctl_unit(
+        driver,
+        bundle.node0_wg_ip,
+        bundle.config.network.api_port,
+        bundle.config.network.expose_external_api,
+    )
+}
+
+pub fn install_ucloud_ctl_unit(
+    driver: &dyn OsDriver,
+    wg_ip: Ipv4Addr,
+    api_port: u16,
+    expose_external_api: bool,
+) -> Result<()> {
     run_cmd("chown", &["-R", "ucloud:ucloud", "/var/lib/ucloud/ctl"])?;
     run_cmd("chmod", &["0700", "/var/lib/ucloud/ctl"])?;
 
-    let api_port = bundle.config.network.api_port;
-    let bind_addr = if bundle.config.network.expose_external_api {
+    let bind_addr = if expose_external_api {
         format!("0.0.0.0:{api_port}")
     } else {
-        format!("{}:{api_port}", bundle.node0_wg_ip)
+        format!("{wg_ip}:{api_port}")
     };
     let unit = format!(
         "[Unit]\n\
@@ -298,12 +355,12 @@ fn setup_ucloud_ctl(
     Ok(())
 }
 
-async fn wait_for_ctl_health(bundle: &BootstrapBundle) -> Result<()> {
-    let client = build_pinned_client(&bundle.manifest.ca_bundle_pem())?;
-    let url = format!(
-        "https://127.0.0.1:{}/v1/health",
-        bundle.config.network.api_port
-    );
+pub async fn wait_for_ctl_health(
+    manifest: &GlobalManifest,
+    api_port: u16,
+) -> Result<()> {
+    let client = build_pinned_client(&manifest.ca_bundle_pem())?;
+    let url = format!("https://127.0.0.1:{api_port}/v1/health");
     let mut last_err = String::new();
     for _ in 0..40 {
         match client.get(&url).send().await {
@@ -333,21 +390,18 @@ async fn wait_for_ctl_health(bundle: &BootstrapBundle) -> Result<()> {
         ],
     )
     .unwrap_or_default();
-    bail!("timed out waiting for ucloud-ctl health at {url} ({last_err})\n{logs}");
+    bail!(
+        "timed out waiting for ucloud-ctl health at {url} ({last_err})\n{logs}"
+    );
 }
 
-fn setup_k3s_server(bundle: &BootstrapBundle) -> Result<()> {
-    let k3s_parent_chain = format!(
-        "{}{}",
-        bundle.infra_ca.cert_pem,
-        bundle.manifest.authoritative.root_ca_cert_pem
-    );
-    write_k3s_custom_cas(&bundle.k3s_cas, &k3s_parent_chain)?;
-    let wg_ip = bundle.node0_wg_ip;
-    let pod_cidr = bundle.config.network.pod_cidr;
-    let svc_cidr = bundle.config.network.service_cidr;
-    let token = &bundle.k3s_token;
-
+pub fn install_k3s_primary(
+    wg_ip: Ipv4Addr,
+    org_domain: &str,
+    pod_cidr: ipnet::Ipv4Net,
+    svc_cidr: ipnet::Ipv4Net,
+    token: &str,
+) -> Result<()> {
     if !Path::new("/usr/local/bin/k3s").exists() {
         info!("installing k3s server with chained custom org CAs");
         let cmd = format!(
@@ -356,10 +410,9 @@ fn setup_k3s_server(bundle: &BootstrapBundle) -> Result<()> {
              --node-ip={wg_ip} --advertise-address={wg_ip} \
              --flannel-iface=wg0 \
              --cluster-cidr={pod_cidr} --service-cidr={svc_cidr} \
-             --tls-san={wg_ip} --tls-san=c0.{domain} \
+             --tls-san={wg_ip} --tls-san=c0.{org_domain} \
              --write-kubeconfig-mode=0640' \
-             K3S_TOKEN='{token}' sh -s -",
-            domain = bundle.config.org_domain,
+             K3S_TOKEN='{token}' sh -s -"
         );
         if let Err(err) = run_cmd("bash", &["-euo", "pipefail", "-c", &cmd]) {
             let logs = run_cmd(
@@ -370,13 +423,12 @@ fn setup_k3s_server(bundle: &BootstrapBundle) -> Result<()> {
             bail!("{err}\n{logs}");
         }
     }
-    // Allow unprivileged `ucloud-ctl` to reconcile user namespaces.
     let _ = run_cmd("chmod", &["0755", "/etc/rancher", "/etc/rancher/k3s"]);
     let _ = run_cmd("chgrp", &["ucloud", "/etc/rancher/k3s/k3s.yaml"]);
     Ok(())
 }
 
-fn write_k3s_custom_cas(cas: &K3sCaBundle, org_chain: &str) -> Result<()> {
+pub fn write_k3s_custom_cas(cas: &K3sCaBundle, org_chain: &str) -> Result<()> {
     let tls_dir = Path::new("/var/lib/rancher/k3s/server/tls");
     let etcd_dir = tls_dir.join("etcd");
     std::fs::create_dir_all(&etcd_dir)?;
@@ -427,33 +479,104 @@ fn write_k3s_custom_cas(cas: &K3sCaBundle, org_chain: &str) -> Result<()> {
     Ok(())
 }
 
-fn deploy_cert_manager(bundle: &BootstrapBundle) -> Result<()> {
+/// Deploys `cert-manager`, injects our Org Root CA into `cert-manager`'s
+/// trust store (`SSL_CERT_FILE`), and configures the `ucloud-ca` ClusterIssuer.
+pub fn deploy_cert_manager_with_org_ca(
+    manifest: &GlobalManifest,
+    node0_wg_ip: Ipv4Addr,
+    api_port: u16,
+) -> Result<()> {
     info!(
         version = CERT_MANAGER_VERSION,
-        "deploying cert-manager on k3s"
+        "deploying cert-manager with Org Root CA trust"
     );
     let manifest_url = format!(
         "https://github.com/cert-manager/cert-manager/releases/download/\
          {CERT_MANAGER_VERSION}/cert-manager.yaml"
     );
     run_cmd("k3s", &["kubectl", "apply", "-f", &manifest_url])?;
+    patch_cert_manager_org_ca(manifest)?;
+    apply_ucloud_cluster_issuer(node0_wg_ip, api_port)
+}
+
+fn patch_cert_manager_org_ca(manifest: &GlobalManifest) -> Result<()> {
+    let ca_file = Path::new("/etc/ucloud/org-ca-bundle.crt");
+    write_file_mode(ca_file, &manifest.ca_bundle_pem(), 0o644)?;
     let _ = run_cmd(
+        "bash",
+        &[
+            "-euo",
+            "pipefail",
+            "-c",
+            "k3s kubectl -n cert-manager create configmap ucloud-root-ca \
+             --from-file=root-ca.crt=/etc/ucloud/org-ca-bundle.crt \
+             --dry-run=client -o yaml | k3s kubectl apply -f -",
+        ],
+    )?;
+
+    let patch = serde_json::json!({
+        "spec": {
+            "template": {
+                "spec": {
+                    "volumes": [{
+                        "name": "ucloud-root-ca",
+                        "configMap": { "name": "ucloud-root-ca" }
+                    }],
+                    "containers": [{
+                        "name": "cert-manager-controller",
+                        "env": [{
+                            "name": "SSL_CERT_FILE",
+                            "value": "/etc/ssl/ucloud/root-ca.crt"
+                        }],
+                        "volumeMounts": [{
+                            "name": "ucloud-root-ca",
+                            "mountPath": "/etc/ssl/ucloud",
+                            "readOnly": true
+                        }]
+                    }]
+                }
+            }
+        }
+    });
+    run_cmd(
         "k3s",
         &[
             "kubectl",
             "-n",
             "cert-manager",
-            "rollout",
-            "status",
-            "deployment/cert-manager-webhook",
-            "--timeout=180s",
+            "patch",
+            "deployment",
+            "cert-manager",
+            "--type=strategic",
+            "-p",
+            &patch.to_string(),
         ],
-    );
+    )?;
 
-    let acme_url = format!(
-        "https://{}:{}/acme/directory",
-        bundle.node0_wg_ip, bundle.config.network.api_port
-    );
+    for deploy in
+        ["deployment/cert-manager", "deployment/cert-manager-webhook"]
+    {
+        let _ = run_cmd(
+            "k3s",
+            &[
+                "kubectl",
+                "-n",
+                "cert-manager",
+                "rollout",
+                "status",
+                deploy,
+                "--timeout=180s",
+            ],
+        );
+    }
+    Ok(())
+}
+
+fn apply_ucloud_cluster_issuer(
+    node0_wg_ip: Ipv4Addr,
+    api_port: u16,
+) -> Result<()> {
+    let acme_url = format!("https://{node0_wg_ip}:{api_port}/acme/directory");
     let issuer_yaml = format!(
         "apiVersion: cert-manager.io/v1\n\
          kind: ClusterIssuer\n\
@@ -518,6 +641,7 @@ fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
             .prefix_len(),
         wireguard_port: bundle.config.network.wireguard_port,
         wireguard_private_key: bundle.node0_wg_private_key.clone(),
+        peer_psks: BTreeMap::new(),
     };
     write_file_mode(
         &node_dir.join("state.json"),

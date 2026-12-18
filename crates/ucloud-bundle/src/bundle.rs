@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -117,6 +118,113 @@ impl UserInviteBundle {
         bundle.manifest.verify()?;
         Ok(bundle)
     }
+}
+
+/// Wave 1 output of `init_org_wallet` (offline Org Root ceremony only).
+///
+/// Online CA private keys are NOT generated here — each Cluster 0 controller
+/// generates its own CA keys locally during Wave 2 and submits only CSRs.
+pub struct OrgWalletArtifacts {
+    pub org_id: OrgId,
+    pub network_id: NetworkId,
+    pub cluster0_id: ClusterId,
+    pub config: ClusterConfig,
+    pub root_ca_cert_pem: String,
+    pub recovery_kit: RecoveryKit,
+    pub shamir_shares: Vec<String>,
+    pub mnemonic_24_words: zeroize::Zeroizing<String>,
+    pub paper_backup_sheet: zeroize::Zeroizing<String>,
+}
+
+/// Public CSRs + WireGuard pubkey emitted by `clud keygen-controller` on the
+/// server during Stage 2a. Contains ZERO private keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerCsrReport {
+    pub version: u32,
+    pub org_id: OrgId,
+    pub hostname: String,
+    pub identity_ca_csr_pem: String,
+    pub infra_ca_csr_pem: String,
+    pub wireguard_pubkey: String,
+    pub pq_encapsulation_key_b64: String,
+}
+
+/// Optional HA Cluster 0 join parameters for secondary controllers (`node2`,
+/// `node3`) after `clu cluster enable-ha` has been flipped.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct HaControllerJoinInfo {
+    /// Existing `ucloud-etcd` initial-cluster string (e.g.
+    /// `node1=https://10.90.0.1:2400,node2=https://10.90.0.2:2400`).
+    pub etcd_initial_cluster: String,
+    /// Existing primary `k3s` server URL over `wg0` (e.g. `https://10.90.0.1:6443`).
+    pub k3s_server_url: String,
+    /// Cluster `k3s` join token.
+    pub k3s_token: String,
+    /// Per-peer ML-KEM-derived WireGuard PSKs keyed by peer `NodeId`.
+    #[zeroize(skip)]
+    pub peer_psks: BTreeMap<NodeId, String>,
+}
+
+/// Signed public certs + manifest pushed to a controller during Stage 2b.
+///
+/// Contains NO Org Root private key and NO controller CA private keys (those
+/// stay locally on the server where `clud keygen-controller` generated them).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ControllerApplyPayload {
+    pub version: u32,
+    pub config: ClusterConfig,
+    pub manifest: GlobalManifest,
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub wireguard_ip: Ipv4Addr,
+    pub wireguard_prefix_len: u8,
+    pub external_endpoint: String,
+    pub identity_ca_cert_pem: String,
+    pub infra_ca_cert_pem: String,
+    pub k3s_token: String,
+    pub ha_join: Option<HaControllerJoinInfo>,
+}
+
+/// Wave 1 wallet ceremony: creates the deterministic 24-word BIP-39 Org Root
+/// (ECDSA P-384 + ML-DSA-87), offline Root CA cert, and encrypted RecoveryKit.
+pub fn init_org_wallet(
+    config: &ClusterConfig,
+    recovery_passphrase: Option<&str>,
+) -> Result<OrgWalletArtifacts, BundleError> {
+    config.validate()?;
+    let org_id = OrgId::new();
+    let network_id = NetworkId::new();
+    let cluster0_id = ClusterId::new();
+
+    let root_kp = ucloud_pki::DualRootKeypair::generate()?;
+    let root_ca_cert_pem = ucloud_pki::generate_self_signed_root_ca(
+        &root_kp,
+        &org_id,
+        &config.org_name,
+        config.pki.root_ca_ttl_days,
+    )?;
+    let (recovery_kit, shamir_shares) = seal_recovery(
+        config,
+        &org_id,
+        &root_ca_cert_pem,
+        &root_kp,
+        recovery_passphrase,
+    )?;
+    let mnemonic_24_words = root_kp.to_mnemonic()?;
+    let paper_backup_sheet =
+        root_kp.format_paper_backup(&config.org_name, org_id.as_str())?;
+
+    Ok(OrgWalletArtifacts {
+        org_id,
+        network_id,
+        cluster0_id,
+        config: config.clone(),
+        root_ca_cert_pem,
+        recovery_kit,
+        shamir_shares,
+        mnemonic_24_words,
+        paper_backup_sheet,
+    })
 }
 
 /// Generates a random 32-byte enrollment token and its SHA-384 hex digest.
