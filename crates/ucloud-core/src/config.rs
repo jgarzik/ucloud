@@ -1,0 +1,364 @@
+use std::net::IpAddr;
+
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+
+/// Delivery method for emitting the signed Cluster 0 bootstrap bundle.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootstrapDelivery {
+    #[default]
+    CloudInit,
+    Autoinstall,
+    Script,
+    Ssh,
+}
+
+/// Host operating system target owned by `clud`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostOs {
+    #[default]
+    Ubuntu2404Lts,
+}
+
+/// Opinionated storage engine configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageConfig {
+    pub phase1_local_path: bool,
+    pub distributed_block_engine: String,
+    pub object_storage_engine: String,
+    pub auto_enable_distributed_min_nodes: u16,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            phase1_local_path: true,
+            distributed_block_engine: "longhorn".to_string(),
+            object_storage_engine: "garage".to_string(),
+            auto_enable_distributed_min_nodes: 2,
+        }
+    }
+}
+
+/// Network CIDR allocations for WireGuard and k3s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    pub wireguard_cidr: Ipv4Net,
+    pub wireguard_port: u16,
+    pub pod_cidr: Ipv4Net,
+    pub service_cidr: Ipv4Net,
+    pub api_port: u16,
+    pub expose_external_api: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            wireguard_cidr: "10.90.0.0/16".parse().expect("valid CIDR"),
+            wireguard_port: 51820,
+            pod_cidr: "10.91.0.0/16".parse().expect("valid CIDR"),
+            service_cidr: "10.92.0.0/16".parse().expect("valid CIDR"),
+            api_port: 8443,
+            expose_external_api: true,
+        }
+    }
+}
+
+/// PKI and certificate lifetime policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkiPolicy {
+    pub root_ca_ttl_days: u32,
+    pub intermediate_ca_ttl_days: u32,
+    pub user_cert_ttl_days: u32,
+    pub node_cert_ttl_days: u32,
+    pub service_cert_ttl_days: u32,
+    pub shamir_threshold: Option<u8>,
+    pub shamir_shares: Option<u8>,
+}
+
+impl Default for PkiPolicy {
+    fn default() -> Self {
+        Self {
+            root_ca_ttl_days: 3650,
+            intermediate_ca_ttl_days: 1095,
+            user_cert_ttl_days: 7,
+            node_cert_ttl_days: 30,
+            service_cert_ttl_days: 14,
+            shamir_threshold: None,
+            shamir_shares: None,
+        }
+    }
+}
+
+/// Autonomous OS and cluster maintenance window policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenancePolicy {
+    pub unattended_upgrades: bool,
+    pub auto_reboot: bool,
+    pub window_utc: String,
+    pub max_concurrent_nodes: u16,
+}
+
+impl Default for MaintenancePolicy {
+    fn default() -> Self {
+        Self {
+            unattended_upgrades: true,
+            auto_reboot: true,
+            window_utc: "03:00-05:00".to_string(),
+            max_concurrent_nodes: 1,
+        }
+    }
+}
+
+/// Default per-user Kubernetes resource quota applied to user namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuotaDefaults {
+    pub cpu_requests: String,
+    pub cpu_limits: String,
+    pub memory_requests: String,
+    pub memory_limits: String,
+    pub max_pods: u32,
+}
+
+impl Default for UserQuotaDefaults {
+    fn default() -> Self {
+        Self {
+            cpu_requests: "4".to_string(),
+            cpu_limits: "8".to_string(),
+            memory_requests: "8Gi".to_string(),
+            memory_limits: "16Gi".to_string(),
+            max_pods: 32,
+        }
+    }
+}
+
+/// Initial Cluster 0 controller node parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node0Config {
+    pub hostname: String,
+    pub endpoint: String,
+    pub ssh_user: String,
+    pub keep_breakglass_ssh: bool,
+    pub delivery: BootstrapDelivery,
+    pub host_os: HostOs,
+}
+
+impl Default for Node0Config {
+    fn default() -> Self {
+        Self {
+            hostname: "c0-node0".to_string(),
+            endpoint: "192.168.77.10".to_string(),
+            ssh_user: "ubuntu".to_string(),
+            keep_breakglass_ssh: true,
+            delivery: BootstrapDelivery::CloudInit,
+            host_os: HostOs::Ubuntu2404Lts,
+        }
+    }
+}
+
+/// Top-level TOML configuration / `--config` preseed for `clu init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    pub org_name: String,
+    pub org_domain: String,
+    pub admin_username: String,
+    pub admin_email: Option<String>,
+    pub node0: Node0Config,
+    pub network: NetworkConfig,
+    pub pki: PkiPolicy,
+    pub maintenance: MaintenancePolicy,
+    pub storage: StorageConfig,
+    pub user_quotas: UserQuotaDefaults,
+    pub deploy_cert_manager: bool,
+}
+
+impl ClusterConfig {
+    pub fn with_defaults(
+        org_name: impl Into<String>,
+        admin_username: impl Into<String>,
+        node0_endpoint: impl Into<String>,
+    ) -> Self {
+        let org = org_name.into();
+        let org_domain = format!("{org}.ucloud");
+        Self {
+            org_name: org,
+            org_domain,
+            admin_username: admin_username.into(),
+            admin_email: None,
+            node0: Node0Config {
+                endpoint: node0_endpoint.into(),
+                ..Node0Config::default()
+            },
+            network: NetworkConfig::default(),
+            pki: PkiPolicy::default(),
+            maintenance: MaintenancePolicy::default(),
+            storage: StorageConfig::default(),
+            user_quotas: UserQuotaDefaults::default(),
+            deploy_cert_manager: true,
+        }
+    }
+
+    pub fn from_toml(raw: &str) -> Result<Self, CoreError> {
+        let cfg: Self = toml::from_str(raw)
+            .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn to_toml(&self) -> Result<String, CoreError> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| CoreError::Serialization(e.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_dns_label(&self.org_name, "org_name")?;
+        validate_dns_label(&self.admin_username, "admin_username")?;
+        validate_dns_label(&self.node0.hostname, "node0.hostname")?;
+        validate_endpoint(&self.node0.endpoint)?;
+        validate_cidrs(&self.network)?;
+        validate_pki_policy(&self.pki)?;
+        Ok(())
+    }
+
+    /// Returns the deterministic WireGuard IPv4 address for Cluster 0 Node 0.
+    pub fn node0_wireguard_ip(&self) -> Result<std::net::Ipv4Addr, CoreError> {
+        self.network.wireguard_cidr.hosts().next().ok_or_else(|| {
+            CoreError::InvalidConfig(
+                "wireguard_cidr has no usable host addresses".to_string(),
+            )
+        })
+    }
+}
+
+pub fn validate_dns_label(value: &str, field: &str) -> Result<(), CoreError> {
+    if value.is_empty() || value.len() > 63 {
+        return Err(CoreError::InvalidConfig(format!(
+            "{field} must be 1..=63 DNS-safe characters"
+        )));
+    }
+    let valid_chars = value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid_chars || value.starts_with('-') || value.ends_with('-') {
+        return Err(CoreError::InvalidConfig(format!(
+            "{field} `{value}` must use lowercase [a-z0-9-] \
+             and not start or end with `-`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(endpoint: &str) -> Result<(), CoreError> {
+    if endpoint.trim().is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "node0.endpoint cannot be empty".to_string(),
+        ));
+    }
+    if endpoint.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let valid_host = endpoint.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !valid_host {
+        return Err(CoreError::InvalidConfig(format!(
+            "node0.endpoint `{endpoint}` must be a valid IP or hostname"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cidrs(net: &NetworkConfig) -> Result<(), CoreError> {
+    if cidrs_overlap(net.wireguard_cidr, net.pod_cidr)
+        || cidrs_overlap(net.wireguard_cidr, net.service_cidr)
+        || cidrs_overlap(net.pod_cidr, net.service_cidr)
+    {
+        return Err(CoreError::InvalidConfig(
+            "wireguard_cidr, pod_cidr, and service_cidr must not overlap"
+                .to_string(),
+        ));
+    }
+    if net.wireguard_cidr.prefix_len() > 28 {
+        return Err(CoreError::InvalidConfig(
+            "wireguard_cidr must be /28 or larger".to_string(),
+        ));
+    }
+    if net.wireguard_port == 0 || net.api_port == 0 {
+        return Err(CoreError::InvalidConfig(
+            "network ports must be non-zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn cidrs_overlap(a: Ipv4Net, b: Ipv4Net) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
+fn validate_pki_policy(pki: &PkiPolicy) -> Result<(), CoreError> {
+    if pki.user_cert_ttl_days == 0
+        || pki.node_cert_ttl_days == 0
+        || pki.service_cert_ttl_days == 0
+        || pki.intermediate_ca_ttl_days == 0
+        || pki.root_ca_ttl_days == 0
+    {
+        return Err(CoreError::InvalidConfig(
+            "PKI TTL values must be >= 1 day".to_string(),
+        ));
+    }
+    match (pki.shamir_threshold, pki.shamir_shares) {
+        (None, None) => Ok(()),
+        (Some(t), Some(n)) if t >= 2 && t <= n => Ok(()),
+        _ => Err(CoreError::InvalidConfig(
+            "Shamir split requires 2 <= threshold <= shares".to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_toml() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
+        let toml_str = cfg.to_toml().unwrap();
+        let parsed = ClusterConfig::from_toml(&toml_str).unwrap();
+        assert_eq!(cfg, parsed);
+        assert_eq!(
+            cfg.node0_wireguard_ip().unwrap(),
+            std::net::Ipv4Addr::new(10, 90, 0, 1)
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_cidrs() {
+        let mut cfg =
+            ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
+        cfg.network.pod_cidr = "10.90.1.0/24".parse().unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("must not overlap"));
+    }
+
+    #[test]
+    fn rejects_invalid_shamir_threshold() {
+        let mut cfg =
+            ClusterConfig::with_defaults("acme", "alice", "10.0.0.10");
+        cfg.pki.shamir_threshold = Some(3);
+        cfg.pki.shamir_shares = Some(2);
+        assert!(cfg.validate().is_err());
+    }
+}

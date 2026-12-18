@@ -1,0 +1,386 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use ucloud_core::{ClusterId, NetworkId, OrgId, WireGuardPeer};
+use ucloud_pki::{
+    sign_dual_cms, sign_p384_cms, verify_cert_signed_by, verify_dual_cms,
+    verify_p384_cms, CmsP384Signature, DualCmsSignature, DualRootKeypair,
+    DualRootPublicKey,
+};
+
+use crate::canonical::to_canonical_json;
+use crate::ManifestError;
+
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Governance and signature threshold policy embedded in the authoritative root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernancePolicy {
+    pub required_root_signatures: usize,
+    pub crypto_suite: String,
+    pub allow_agent_governance: bool,
+    pub recovery_independent_of_cluster0: bool,
+}
+
+impl Default for GovernancePolicy {
+    fn default() -> Self {
+        Self {
+            required_root_signatures: 1,
+            crypto_suite: "ecdsa-p384+ml-dsa-87".to_string(),
+            allow_agent_governance: false,
+            recovery_independent_of_cluster0: true,
+        }
+    }
+}
+
+/// Rarely changing authoritative root of trust for the entire organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthoritativeSection {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub org_id: OrgId,
+    pub org_name: String,
+    pub org_domain: String,
+    pub network_id: NetworkId,
+    pub cluster0_id: ClusterId,
+    pub root_public_key: DualRootPublicKey,
+    pub governance_signers: Vec<DualRootPublicKey>,
+    pub root_ca_cert_pem: String,
+    pub identity_ca_cert_pem: String,
+    pub infra_ca_cert_pem: String,
+    pub founding_admins: Vec<String>,
+    pub governance: GovernancePolicy,
+    pub issued_at: DateTime<Utc>,
+}
+
+/// Directory entry for a federated cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterDirectoryEntry {
+    pub cluster_id: ClusterId,
+    pub name: String,
+    pub is_cluster0: bool,
+    pub endpoints: Vec<String>,
+}
+
+/// Periodically refreshed discovery hints signed by Cluster 0's controller.
+///
+/// Stale cache entries assist discovery but never independently confer
+/// authority or override the Authoritative section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapCacheSection {
+    pub revision: u64,
+    pub org_id: OrgId,
+    pub updated_at: DateTime<Utc>,
+    pub cluster0_endpoints: Vec<String>,
+    pub wireguard_peers: Vec<WireGuardPeer>,
+    pub clusters: Vec<ClusterDirectoryEntry>,
+    pub recovery_snapshot_refs: Vec<String>,
+}
+
+/// Portable, cryptographically authenticated Global Manifest ("cluster Bible").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalManifest {
+    pub authoritative: AuthoritativeSection,
+    pub authoritative_signature: DualCmsSignature,
+    pub bootstrap_cache: BootstrapCacheSection,
+    pub bootstrap_cache_signature: CmsP384Signature,
+}
+
+impl GlobalManifest {
+    /// Signs both sections independently and produces a verified manifest.
+    pub fn build_and_sign(
+        authoritative: AuthoritativeSection,
+        root_signers: &[(&DualRootKeypair, &str)],
+        bootstrap_cache: BootstrapCacheSection,
+        cluster0_key_pem: &str,
+        cluster0_cert_pem: &str,
+    ) -> Result<Self, ManifestError> {
+        let auth_bytes = to_canonical_json(&authoritative)?;
+        let authoritative_signature =
+            sign_dual_cms(auth_bytes.as_bytes(), root_signers)?;
+
+        let cache_bytes = to_canonical_json(&bootstrap_cache)?;
+        let bootstrap_cache_signature = sign_p384_cms(
+            cache_bytes.as_bytes(),
+            cluster0_key_pem,
+            cluster0_cert_pem,
+        )?;
+
+        let manifest = Self {
+            authoritative,
+            authoritative_signature,
+            bootstrap_cache,
+            bootstrap_cache_signature,
+        };
+        manifest.verify()?;
+        Ok(manifest)
+    }
+
+    /// Replaces only the Bootstrap Cache section without touching the offline
+    /// Authoritative Root signature.
+    pub fn refresh_bootstrap_cache(
+        &self,
+        new_cache: BootstrapCacheSection,
+        cluster0_key_pem: &str,
+        cluster0_cert_pem: &str,
+    ) -> Result<Self, ManifestError> {
+        if new_cache.org_id != self.authoritative.org_id {
+            return Err(ManifestError::Verification(
+                "bootstrap cache org_id mismatch".into(),
+            ));
+        }
+        if new_cache.revision <= self.bootstrap_cache.revision {
+            return Err(ManifestError::Downgrade(format!(
+                "new cache revision {} must exceed {}",
+                new_cache.revision, self.bootstrap_cache.revision
+            )));
+        }
+        let cache_bytes = to_canonical_json(&new_cache)?;
+        let sig = sign_p384_cms(
+            cache_bytes.as_bytes(),
+            cluster0_key_pem,
+            cluster0_cert_pem,
+        )?;
+        let updated = Self {
+            authoritative: self.authoritative.clone(),
+            authoritative_signature: self.authoritative_signature.clone(),
+            bootstrap_cache: new_cache,
+            bootstrap_cache_signature: sig,
+        };
+        updated.verify()?;
+        Ok(updated)
+    }
+
+    /// Verifies both sections, CA chains, and cross-section org binding.
+    pub fn verify(&self) -> Result<(), ManifestError> {
+        if self.authoritative.schema_version != MANIFEST_SCHEMA_VERSION {
+            return Err(ManifestError::Verification(format!(
+                "unsupported schema_version {}",
+                self.authoritative.schema_version
+            )));
+        }
+        if self.bootstrap_cache.org_id != self.authoritative.org_id {
+            return Err(ManifestError::Verification(
+                "bootstrap_cache.org_id does not match authoritative.org_id"
+                    .into(),
+            ));
+        }
+
+        // 1. Verify dual-algorithm (P-384 CMS + ML-DSA-87) Authoritative sig.
+        let mut trusted_roots =
+            vec![self.authoritative.root_public_key.clone()];
+        for signer in &self.authoritative.governance_signers {
+            if !trusted_roots.contains(signer) {
+                trusted_roots.push(signer.clone());
+            }
+        }
+        let auth_bytes = to_canonical_json(&self.authoritative)?;
+        verify_dual_cms(
+            auth_bytes.as_bytes(),
+            &self.authoritative_signature,
+            &trusted_roots,
+            self.authoritative
+                .governance
+                .required_root_signatures
+                .max(1),
+        )?;
+
+        // 2. Verify functional intermediate CAs chain directly to Org Root CA.
+        verify_cert_signed_by(
+            &self.authoritative.identity_ca_cert_pem,
+            &self.authoritative.root_ca_cert_pem,
+        )?;
+        verify_cert_signed_by(
+            &self.authoritative.infra_ca_cert_pem,
+            &self.authoritative.root_ca_cert_pem,
+        )?;
+
+        // 3. Verify Bootstrap Cache signer cert chains to Infrastructure CA.
+        verify_cert_signed_by(
+            &self.bootstrap_cache_signature.signer_cert_pem,
+            &self.authoritative.infra_ca_cert_pem,
+        )?;
+        let cache_bytes = to_canonical_json(&self.bootstrap_cache)?;
+        verify_p384_cms(
+            cache_bytes.as_bytes(),
+            &self.bootstrap_cache_signature,
+        )?;
+        Ok(())
+    }
+
+    /// Verifies that `candidate` is a valid, non-downgrading successor to `self`
+    /// under the same trusted organizational root.
+    pub fn verify_update(
+        &self,
+        candidate: &Self,
+    ) -> Result<(), ManifestError> {
+        candidate.verify()?;
+        if candidate.authoritative.org_id != self.authoritative.org_id {
+            return Err(ManifestError::Verification(
+                "candidate manifest belongs to a different organization"
+                    .into(),
+            ));
+        }
+        if candidate.authoritative.root_public_key
+            != self.authoritative.root_public_key
+        {
+            return Err(ManifestError::Verification(
+                "candidate manifest changed root_public_key without rotation"
+                    .into(),
+            ));
+        }
+        if candidate.authoritative.revision < self.authoritative.revision {
+            return Err(ManifestError::Downgrade(format!(
+                "authoritative revision regressed from {} to {}",
+                self.authoritative.revision, candidate.authoritative.revision
+            )));
+        }
+        if candidate.bootstrap_cache.revision < self.bootstrap_cache.revision {
+            return Err(ManifestError::Downgrade(format!(
+                "bootstrap_cache revision regressed from {} to {}",
+                self.bootstrap_cache.revision,
+                candidate.bootstrap_cache.revision
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the combined PEM trust store (Root CA + Identity CA + Infra CA).
+    pub fn ca_bundle_pem(&self) -> String {
+        format!(
+            "{}{}{}",
+            self.authoritative.root_ca_cert_pem,
+            self.authoritative.identity_ca_cert_pem,
+            self.authoritative.infra_ca_cert_pem
+        )
+    }
+
+    pub fn to_pretty_json(&self) -> Result<String, ManifestError> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| ManifestError::Serialization(e.to_string()))
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, ManifestError> {
+        let parsed: Self = serde_json::from_str(raw)
+            .map_err(|e| ManifestError::Serialization(e.to_string()))?;
+        parsed.verify()?;
+        Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use ucloud_core::{NodeId, PkiPolicy};
+    use ucloud_pki::{generate_org_pki, issue_infra_cert, InfraCertRequest};
+
+    use super::*;
+
+    fn sample_manifest() -> (GlobalManifest, String, String) {
+        let org_id = OrgId::new();
+        let net_id = NetworkId::new();
+        let clu0_id = ClusterId::new();
+        let pki =
+            generate_org_pki(&org_id, "acme", &PkiPolicy::default()).unwrap();
+
+        let dns_names = vec!["c0.acme.ucloud".to_string()];
+        let ip_addrs = vec!["10.90.0.1".parse::<IpAddr>().unwrap()];
+        let ctl_cert = issue_infra_cert(
+            &pki.infra_ca,
+            &pki.root_ca_cert_pem,
+            &InfraCertRequest {
+                org_id: &org_id,
+                common_name: "c0-controller",
+                spiffe_path: "controller/cluster-0",
+                dns_names: &dns_names,
+                ip_addrs: &ip_addrs,
+                ttl_days: 30,
+            },
+        )
+        .unwrap();
+
+        let auth = AuthoritativeSection {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            revision: 1,
+            org_id: org_id.clone(),
+            org_name: "acme".to_string(),
+            org_domain: "acme.ucloud".to_string(),
+            network_id: net_id,
+            cluster0_id: clu0_id.clone(),
+            root_public_key: pki.root_keypair.public_key().unwrap(),
+            governance_signers: vec![],
+            root_ca_cert_pem: pki.root_ca_cert_pem.clone(),
+            identity_ca_cert_pem: pki.identity_ca.cert_pem.clone(),
+            infra_ca_cert_pem: pki.infra_ca.cert_pem.clone(),
+            founding_admins: vec!["alice".to_string()],
+            governance: GovernancePolicy::default(),
+            issued_at: Utc::now(),
+        };
+
+        let cache = BootstrapCacheSection {
+            revision: 1,
+            org_id,
+            updated_at: Utc::now(),
+            cluster0_endpoints: vec!["https://10.90.0.1:8443".to_string()],
+            wireguard_peers: vec![WireGuardPeer {
+                node_id: NodeId::new(),
+                hostname: "c0-node0".to_string(),
+                public_key: "dummy-wg-pub".to_string(),
+                preshared_key_id: None,
+                wireguard_ip: "10.90.0.1".parse().unwrap(),
+                endpoint: Some("192.168.77.10:51820".to_string()),
+                is_relay: true,
+            }],
+            clusters: vec![ClusterDirectoryEntry {
+                cluster_id: clu0_id,
+                name: "cluster-0".to_string(),
+                is_cluster0: true,
+                endpoints: vec!["https://10.90.0.1:8443".to_string()],
+            }],
+            recovery_snapshot_refs: vec![],
+        };
+
+        let ctl_key = ctl_cert.key_pem.clone().unwrap();
+        let manifest = GlobalManifest::build_and_sign(
+            auth,
+            &[(&pki.root_keypair, &pki.root_ca_cert_pem)],
+            cache,
+            &ctl_key,
+            &ctl_cert.cert_pem,
+        )
+        .unwrap();
+        (manifest, ctl_key, ctl_cert.cert_pem.clone())
+    }
+
+    #[test]
+    fn verifies_valid_manifest_and_detects_tampering() {
+        let (manifest, ctl_key, ctl_cert) = sample_manifest();
+        let json = manifest.to_pretty_json().unwrap();
+        let reloaded = GlobalManifest::from_json(&json).unwrap();
+        assert_eq!(reloaded.authoritative.org_name, "acme");
+
+        // Tampering with authoritative org_name invalidates dual signature.
+        let mut tampered = reloaded.clone();
+        tampered.authoritative.org_name = "evil".to_string();
+        assert!(tampered.verify().is_err());
+
+        // Tampering with ML-DSA-87 signature alone fails verification.
+        let mut pq_tampered = reloaded.clone();
+        pq_tampered.authoritative_signature.mldsa87_signatures[0]
+            .signature_b64 = "AAAA".to_string();
+        assert!(pq_tampered.verify().is_err());
+
+        // Refreshing bootstrap cache works online without touching root key.
+        let mut next_cache = reloaded.bootstrap_cache.clone();
+        next_cache.revision = 2;
+        next_cache
+            .cluster0_endpoints
+            .push("https://192.168.77.10:8443".to_string());
+        let refreshed = reloaded
+            .refresh_bootstrap_cache(next_cache, &ctl_key, &ctl_cert)
+            .unwrap();
+        reloaded.verify_update(&refreshed).unwrap();
+        // Downgrade from rev 2 back to rev 1 must be rejected.
+        assert!(refreshed.verify_update(&reloaded).is_err());
+    }
+}

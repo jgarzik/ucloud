@@ -1,0 +1,634 @@
+use std::net::IpAddr;
+
+use chrono::{DateTime, Duration, Utc};
+use der::{Decode, Encode};
+use p384::ecdsa::{DerSignature, VerifyingKey as P384VerifyingKey};
+use p384::pkcs8::DecodePublicKey;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams,
+    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    SanType, PKCS_ECDSA_P384_SHA384,
+};
+use serde::{Deserialize, Serialize};
+use signature::Verifier;
+use ucloud_core::{OrgId, PkiPolicy, PrincipalKind, Role};
+use x509_cert::Certificate as DerCertificate;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::{FromDer, X509Certificate};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::dual::DualRootKeypair;
+use crate::PkiError;
+
+/// CA certificate and private key pair in PEM format.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct CaMaterial {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+/// Complete set of k3s internal CAs chained under the org's Infrastructure CA.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct K3sCaBundle {
+    pub server_ca: CaMaterial,
+    pub client_ca: CaMaterial,
+    pub request_header_ca: CaMaterial,
+    pub etcd_server_ca: CaMaterial,
+    pub etcd_peer_ca: CaMaterial,
+    pub service_account_key_pem: String,
+}
+
+/// Complete org PKI generated during `clu init`.
+///
+/// The offline `root_keypair` is sealed into the RecoveryKit and NEVER
+/// deployed to Cluster 0. Only `identity_ca`, `infra_ca`, and `k3s_cas` run
+/// online on Cluster 0.
+pub struct OrgPkiBootstrap {
+    pub root_keypair: DualRootKeypair,
+    pub root_ca_cert_pem: String,
+    pub identity_ca: CaMaterial,
+    pub infra_ca: CaMaterial,
+    pub k3s_cas: K3sCaBundle,
+}
+
+/// Issued leaf certificate bundle.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct IssuedCertBundle {
+    pub cert_pem: String,
+    pub key_pem: Option<String>,
+    pub chain_pem: String,
+    pub serial_hex: String,
+    #[zeroize(skip)]
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Verified attributes extracted from a presented X.509 certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCertInfo {
+    pub common_name: String,
+    pub role: Option<Role>,
+    pub kind: Option<PrincipalKind>,
+    pub spiffe_uri: Option<String>,
+    pub dns_names: Vec<String>,
+    pub serial_hex: String,
+}
+
+/// Generates the full 2-branch functional PKI hierarchy for a new organization.
+pub fn generate_org_pki(
+    org_id: &OrgId,
+    org_name: &str,
+    policy: &PkiPolicy,
+) -> Result<OrgPkiBootstrap, PkiError> {
+    let root_keypair = DualRootKeypair::generate()?;
+    let root_rcgen_key =
+        KeyPair::from_pem(root_keypair.p384_private_key_pem())
+            .map_err(|e| PkiError::Key(e.to_string()))?;
+
+    let mut root_params = ca_params(
+        &format!("{org_name} Org Root CA"),
+        org_id,
+        2,
+        policy.root_ca_ttl_days,
+    );
+    root_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let root_cert = root_params
+        .self_signed(&root_rcgen_key)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let root_issuer = Issuer::new(root_params, root_rcgen_key);
+
+    // Branch 1: User/Identity CA (clientAuth only, pathlen=0).
+    let identity_ca = issue_sub_ca(
+        &root_issuer,
+        &format!("{org_name} User Identity CA"),
+        org_id,
+        0,
+        policy.intermediate_ca_ttl_days,
+        vec![ExtendedKeyUsagePurpose::ClientAuth],
+    )?;
+
+    // Branch 2: Infrastructure CA (nodes, services, and k3s sub-CAs).
+    let infra_ca = issue_sub_ca(
+        &root_issuer,
+        &format!("{org_name} Infrastructure CA"),
+        org_id,
+        1,
+        policy.intermediate_ca_ttl_days,
+        vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ],
+    )?;
+
+    let infra_issuer = issuer_from_material(&infra_ca)?;
+    let k3s_cas = generate_k3s_cas(
+        &infra_issuer,
+        org_id,
+        org_name,
+        policy.intermediate_ca_ttl_days,
+    )?;
+
+    Ok(OrgPkiBootstrap {
+        root_keypair,
+        root_ca_cert_pem: root_cert.pem(),
+        identity_ca,
+        infra_ca,
+        k3s_cas,
+    })
+}
+
+/// Generates a local ECDSA P-384 keypair and PKCS#10 CSR so private keys never
+/// leave the user's workstation or worker node.
+pub fn generate_p384_csr(
+    common_name: &str,
+    dns_names: &[String],
+    ip_addrs: &[IpAddr],
+) -> Result<(String, String), PkiError> {
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name);
+    for dns in dns_names {
+        let ia5 = dns
+            .clone()
+            .try_into()
+            .map_err(|e: rcgen::Error| PkiError::Certificate(e.to_string()))?;
+        params.subject_alt_names.push(SanType::DnsName(ia5));
+    }
+    for ip in ip_addrs {
+        params.subject_alt_names.push(SanType::IpAddress(*ip));
+    }
+    let csr = params
+        .serialize_request(&key_pair)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let csr_pem = csr
+        .pem()
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    Ok((csr_pem, key_pair.serialize_pem()))
+}
+
+/// Parameters for issuing a user/admin/agent identity certificate.
+#[derive(Debug, Clone)]
+pub struct UserCertRequest<'a> {
+    pub org_id: &'a OrgId,
+    pub username: &'a str,
+    pub kind: PrincipalKind,
+    pub role: Role,
+    pub ttl_days: u32,
+}
+
+/// Parameters for issuing a node, controller, or service certificate.
+#[derive(Debug, Clone)]
+pub struct InfraCertRequest<'a> {
+    pub org_id: &'a OrgId,
+    pub common_name: &'a str,
+    pub spiffe_path: &'a str,
+    pub dns_names: &'a [String],
+    pub ip_addrs: &'a [IpAddr],
+    pub ttl_days: u32,
+}
+
+/// Signs a client-submitted CSR under the User/Identity CA.
+///
+/// The CA enforces the authoritative subject (CN, role, kind, SPIFFE URI) and
+/// ignores untrusted subject claims from the CSR.
+pub fn sign_user_csr(
+    identity_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    csr_pem: &str,
+    req: &UserCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
+    let issuer = issuer_from_material(identity_ca)?;
+    let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+    let expires_at = configure_user_params(&mut csr.params, req)?;
+
+    let cert = csr
+        .signed_by(&issuer)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    build_bundle(
+        &cert,
+        None,
+        &identity_ca.cert_pem,
+        root_ca_cert_pem,
+        expires_at,
+    )
+}
+
+/// Issues a user/admin certificate and generates its P-384 keypair locally
+/// (used during initial founding-admin bootstrap).
+pub fn issue_user_cert(
+    identity_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    req: &UserCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
+    let (csr_pem, key_pem) = generate_p384_csr(req.username, &[], &[])?;
+    let mut bundle =
+        sign_user_csr(identity_ca, root_ca_cert_pem, &csr_pem, req)?;
+    bundle.key_pem = Some(key_pem);
+    Ok(bundle)
+}
+
+/// Issues a node or controller TLS/mTLS certificate under the Infrastructure CA.
+pub fn issue_infra_cert(
+    infra_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    req: &InfraCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
+    let (csr_pem, key_pem) =
+        generate_p384_csr(req.common_name, req.dns_names, req.ip_addrs)?;
+    let mut bundle =
+        sign_infra_csr(infra_ca, root_ca_cert_pem, &csr_pem, req)?;
+    bundle.key_pem = Some(key_pem);
+    Ok(bundle)
+}
+
+/// Signs a node or service CSR under the Infrastructure CA.
+pub fn sign_infra_csr(
+    infra_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    csr_pem: &str,
+    req: &InfraCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
+    let issuer = issuer_from_material(infra_ca)?;
+    let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+    let (not_before, not_after) = validity_window(req.ttl_days);
+    csr.params.distinguished_name = rcgen::DistinguishedName::new();
+    csr.params
+        .distinguished_name
+        .push(DnType::CommonName, req.common_name);
+    csr.params.distinguished_name.push(
+        DnType::OrganizationName,
+        format!("ucloud:org:{}", req.org_id),
+    );
+    csr.params.is_ca = IsCa::NoCa;
+    csr.params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    csr.params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    csr.params.not_before = to_offset_dt(not_before);
+    csr.params.not_after = to_offset_dt(not_after);
+
+    csr.params.subject_alt_names.clear();
+    let spiffe = format!("spiffe://{}/{}", req.org_id, req.spiffe_path);
+    let uri = spiffe
+        .try_into()
+        .map_err(|e: rcgen::Error| PkiError::Certificate(e.to_string()))?;
+    csr.params.subject_alt_names.push(SanType::URI(uri));
+    for dns in req.dns_names {
+        let ia5 = dns
+            .clone()
+            .try_into()
+            .map_err(|e: rcgen::Error| PkiError::Certificate(e.to_string()))?;
+        csr.params.subject_alt_names.push(SanType::DnsName(ia5));
+    }
+    for ip in req.ip_addrs {
+        csr.params.subject_alt_names.push(SanType::IpAddress(*ip));
+    }
+
+    let cert = csr
+        .signed_by(&issuer)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    build_bundle(&cert, None, &infra_ca.cert_pem, root_ca_cert_pem, not_after)
+}
+
+/// Verifies that `child_pem` was cryptographically signed by `issuer_pem`.
+pub fn verify_cert_signed_by(
+    child_pem: &str,
+    issuer_pem: &str,
+) -> Result<(), PkiError> {
+    let child_der = pem_to_der(child_pem)?;
+    let issuer_der = pem_to_der(issuer_pem)?;
+    let child = DerCertificate::from_der(&child_der)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let issuer = DerCertificate::from_der(&issuer_der)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+    let tbs_der = child
+        .tbs_certificate()
+        .to_der()
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let spki_der = issuer
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let vk = p384::PublicKey::from_public_key_der(&spki_der)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let ecdsa_vk = P384VerifyingKey::from(&vk);
+
+    let sig_bytes = child.signature().raw_bytes();
+    let sig = DerSignature::from_bytes(sig_bytes)
+        .map_err(|e| PkiError::Verification(e.to_string()))?;
+    ecdsa_vk
+        .verify(&tbs_der, &sig)
+        .map_err(|e| PkiError::Verification(e.to_string()))?;
+    Ok(())
+}
+
+/// Parses an X.509 certificate PEM and extracts Ulti-cloud identity fields.
+pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
+    let der = pem_to_der(cert_pem)?;
+    let (_, cert) = X509Certificate::from_der(&der)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+    let common_name = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or_default()
+        .to_string();
+
+    let mut role = None;
+    for org in cert.subject().iter_organization() {
+        if let Ok(text) = org.as_str() {
+            if let Some(raw) = text.strip_prefix("ucloud:role:") {
+                role = raw.parse::<Role>().ok();
+            }
+        }
+    }
+
+    let mut kind = None;
+    for ou in cert.subject().iter_organizational_unit() {
+        if let Ok(text) = ou.as_str() {
+            if let Some(raw) = text.strip_prefix("ucloud:kind:") {
+                kind = raw.parse::<PrincipalKind>().ok();
+            }
+        }
+    }
+
+    let mut spiffe_uri = None;
+    let mut dns_names = Vec::new();
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::DNSName(d) => dns_names.push((*d).to_string()),
+                GeneralName::URI(u) if u.starts_with("spiffe://") => {
+                    spiffe_uri = Some((*u).to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(VerifiedCertInfo {
+        common_name,
+        role,
+        kind,
+        spiffe_uri,
+        dns_names,
+        serial_hex: cert.raw_serial_as_string(),
+    })
+}
+
+fn generate_k3s_cas(
+    infra_issuer: &Issuer<'_, KeyPair>,
+    org_id: &OrgId,
+    org_name: &str,
+    ttl_days: u32,
+) -> Result<K3sCaBundle, PkiError> {
+    let both_eku = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let server_ca = issue_sub_ca(
+        infra_issuer,
+        &format!("{org_name} k3s Server CA"),
+        org_id,
+        0,
+        ttl_days,
+        both_eku.clone(),
+    )?;
+    let client_ca = issue_sub_ca(
+        infra_issuer,
+        &format!("{org_name} k3s Client CA"),
+        org_id,
+        0,
+        ttl_days,
+        vec![ExtendedKeyUsagePurpose::ClientAuth],
+    )?;
+    let request_header_ca = issue_sub_ca(
+        infra_issuer,
+        &format!("{org_name} k3s Request Header CA"),
+        org_id,
+        0,
+        ttl_days,
+        vec![ExtendedKeyUsagePurpose::ClientAuth],
+    )?;
+    let etcd_server_ca = issue_sub_ca(
+        infra_issuer,
+        &format!("{org_name} k3s Etcd Server CA"),
+        org_id,
+        0,
+        ttl_days,
+        both_eku.clone(),
+    )?;
+    let etcd_peer_ca = issue_sub_ca(
+        infra_issuer,
+        &format!("{org_name} k3s Etcd Peer CA"),
+        org_id,
+        0,
+        ttl_days,
+        both_eku,
+    )?;
+    let sa_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+
+    Ok(K3sCaBundle {
+        server_ca,
+        client_ca,
+        request_header_ca,
+        etcd_server_ca,
+        etcd_peer_ca,
+        service_account_key_pem: sa_key.serialize_pem(),
+    })
+}
+
+fn issue_sub_ca(
+    parent: &Issuer<'_, KeyPair>,
+    cn: &str,
+    org_id: &OrgId,
+    path_len: u8,
+    ttl_days: u32,
+    ekus: Vec<ExtendedKeyUsagePurpose>,
+) -> Result<CaMaterial, PkiError> {
+    let kp = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let mut params = ca_params(cn, org_id, path_len, ttl_days);
+    params.extended_key_usages = ekus;
+    let cert = params
+        .signed_by(&kp, parent)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    Ok(CaMaterial {
+        cert_pem: cert.pem(),
+        key_pem: kp.serialize_pem(),
+    })
+}
+
+fn ca_params(
+    cn: &str,
+    org_id: &OrgId,
+    path_len: u8,
+    ttl_days: u32,
+) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, cn);
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, format!("ucloud:org:{org_id}"));
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(path_len));
+    params.key_usages =
+        vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let (not_before, not_after) = validity_window(ttl_days);
+    params.not_before = to_offset_dt(not_before);
+    params.not_after = to_offset_dt(not_after);
+    params
+}
+
+fn issuer_from_material(
+    ca: &CaMaterial,
+) -> Result<Issuer<'static, KeyPair>, PkiError> {
+    let kp = KeyPair::from_pem(&ca.key_pem)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    Issuer::from_ca_cert_pem(&ca.cert_pem, kp)
+        .map_err(|e| PkiError::Certificate(e.to_string()))
+}
+
+fn configure_user_params(
+    params: &mut CertificateParams,
+    req: &UserCertRequest<'_>,
+) -> Result<DateTime<Utc>, PkiError> {
+    let (not_before, not_after) = validity_window(req.ttl_days);
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, req.username);
+    params.distinguished_name.push(
+        DnType::OrganizationName,
+        format!("ucloud:role:{}", req.role),
+    );
+    params.distinguished_name.push(
+        DnType::OrganizationalUnitName,
+        format!("ucloud:kind:{}", req.kind),
+    );
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params.not_before = to_offset_dt(not_before);
+    params.not_after = to_offset_dt(not_after);
+    params.subject_alt_names.clear();
+    let spiffe = format!(
+        "spiffe://{}/principal/{}/{}",
+        req.org_id, req.kind, req.username
+    );
+    let uri = spiffe
+        .try_into()
+        .map_err(|e: rcgen::Error| PkiError::Certificate(e.to_string()))?;
+    params.subject_alt_names.push(SanType::URI(uri));
+    Ok(not_after)
+}
+
+fn build_bundle(
+    cert: &rcgen::Certificate,
+    key_pem: Option<String>,
+    inter_pem: &str,
+    root_pem: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<IssuedCertBundle, PkiError> {
+    let cert_pem = cert.pem();
+    let info = parse_cert_info(&cert_pem)?;
+    let chain_pem = format!("{cert_pem}{inter_pem}{root_pem}");
+    Ok(IssuedCertBundle {
+        cert_pem,
+        key_pem,
+        chain_pem,
+        serial_hex: info.serial_hex,
+        expires_at,
+    })
+}
+
+fn validity_window(ttl_days: u32) -> (DateTime<Utc>, DateTime<Utc>) {
+    let now = Utc::now();
+    // Backdate by 5 minutes to tolerate small clock skew across nodes.
+    let not_before = now - Duration::minutes(5);
+    let not_after = now + Duration::days(i64::from(ttl_days));
+    (not_before, not_after)
+}
+
+fn to_offset_dt(dt: DateTime<Utc>) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(dt.timestamp())
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+}
+
+fn pem_to_der(pem_str: &str) -> Result<Vec<u8>, PkiError> {
+    let parsed = pem::parse(pem_str)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    Ok(parsed.into_contents())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_two_branch_pki_and_verifies_chains() {
+        let org_id = OrgId::new();
+        let policy = PkiPolicy::default();
+        let pki = generate_org_pki(&org_id, "acme", &policy).unwrap();
+
+        verify_cert_signed_by(
+            &pki.identity_ca.cert_pem,
+            &pki.root_ca_cert_pem,
+        )
+        .unwrap();
+        verify_cert_signed_by(&pki.infra_ca.cert_pem, &pki.root_ca_cert_pem)
+            .unwrap();
+        verify_cert_signed_by(
+            &pki.k3s_cas.server_ca.cert_pem,
+            &pki.infra_ca.cert_pem,
+        )
+        .unwrap();
+
+        let user_cert = issue_user_cert(
+            &pki.identity_ca,
+            &pki.root_ca_cert_pem,
+            &UserCertRequest {
+                org_id: &org_id,
+                username: "alice",
+                kind: PrincipalKind::Human,
+                role: Role::OrgAdmin,
+                ttl_days: 7,
+            },
+        )
+        .unwrap();
+        verify_cert_signed_by(&user_cert.cert_pem, &pki.identity_ca.cert_pem)
+            .unwrap();
+        assert!(verify_cert_signed_by(
+            &user_cert.cert_pem,
+            &pki.infra_ca.cert_pem
+        )
+        .is_err());
+
+        let info = parse_cert_info(&user_cert.cert_pem).unwrap();
+        assert_eq!(info.common_name, "alice");
+        assert_eq!(info.role, Some(Role::OrgAdmin));
+        assert_eq!(info.kind, Some(PrincipalKind::Human));
+        assert_eq!(
+            info.spiffe_uri.as_deref(),
+            Some(format!("spiffe://{org_id}/principal/human/alice").as_str())
+        );
+    }
+}

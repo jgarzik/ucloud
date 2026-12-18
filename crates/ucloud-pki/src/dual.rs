@@ -1,0 +1,430 @@
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use cms::cert::CertificateChoices;
+use cms::content_info::{CmsVersion, ContentInfo};
+use cms::signed_data::{
+    EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfo,
+};
+use const_oid::db::rfc5911::{ID_DATA, ID_SIGNED_DATA};
+use const_oid::db::rfc5912::{ECDSA_WITH_SHA_384, ID_SHA_384};
+use der::{pem::LineEnding, Decode, DecodePem, Encode, EncodePem};
+use ml_dsa::{
+    Generate, KeyInit, Keypair, MlDsa87, Signature as MlDsaSig, SigningKey,
+    B32,
+};
+use p384::ecdsa::{
+    DerSignature, SigningKey as P384SigningKey,
+    VerifyingKey as P384VerifyingKey,
+};
+use p384::pkcs8::{
+    DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey,
+};
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha384};
+use signature::{Signer, Verifier};
+use spki::AlgorithmIdentifierOwned;
+use x509_cert::Certificate;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::PkiError;
+
+const MLDSA_CONTEXT: &[u8] = b"ucloud-cms-mldsa87-v1";
+
+/// Dual-algorithm public key for the Org Root and governance signers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualRootPublicKey {
+    pub suite: String,
+    pub p384_spki_pem: String,
+    pub mldsa87_vk_b64: String,
+    pub fingerprint_sha384: String,
+}
+
+/// Dual-algorithm signing keypair: ECDSA P-384 + FIPS 204 ML-DSA-87.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DualRootKeypair {
+    p384_pkcs8_pem: String,
+    mldsa87_seed: [u8; 32],
+}
+
+impl DualRootKeypair {
+    pub fn generate() -> Result<Self, PkiError> {
+        let p384_sk = P384SigningKey::generate();
+        let p384_pkcs8_pem = p384_sk
+            .to_pkcs8_pem(LineEnding::LF)
+            .map_err(|e| PkiError::Key(e.to_string()))?
+            .to_string();
+
+        let mldsa87_seed: [u8; 32] = rand::rng().random();
+
+        Ok(Self {
+            p384_pkcs8_pem,
+            mldsa87_seed,
+        })
+    }
+
+    pub fn from_parts(
+        p384_pkcs8_pem: String,
+        mldsa87_seed: [u8; 32],
+    ) -> Result<Self, PkiError> {
+        let _ = P384SigningKey::from_pkcs8_pem(&p384_pkcs8_pem)
+            .map_err(|e| PkiError::Key(e.to_string()))?;
+        Ok(Self {
+            p384_pkcs8_pem,
+            mldsa87_seed,
+        })
+    }
+
+    pub fn p384_private_key_pem(&self) -> &str {
+        &self.p384_pkcs8_pem
+    }
+
+    pub fn mldsa87_seed(&self) -> &[u8; 32] {
+        &self.mldsa87_seed
+    }
+
+    pub fn public_key(&self) -> Result<DualRootPublicKey, PkiError> {
+        let signing_key = self.p384_signing_key()?;
+        let verifying_key = signing_key.verifying_key();
+        let p384_spki_pem = verifying_key
+            .to_public_key_pem(LineEnding::LF)
+            .map_err(|e| PkiError::Key(e.to_string()))?;
+
+        let mldsa_sk = self.mldsa_signing_key();
+        let vk_bytes = mldsa_sk.verifying_key().encode();
+        let mldsa87_vk_b64 = B64.encode(vk_bytes.as_slice());
+
+        let fingerprint_sha384 =
+            compute_dual_fingerprint(&p384_spki_pem, vk_bytes.as_slice());
+
+        Ok(DualRootPublicKey {
+            suite: "ecdsa-p384+ml-dsa-87".to_string(),
+            p384_spki_pem,
+            mldsa87_vk_b64,
+            fingerprint_sha384,
+        })
+    }
+
+    pub fn sign_mldsa87(&self, payload: &[u8]) -> Result<String, PkiError> {
+        let sk = self.mldsa_signing_key();
+        let framed = frame_mldsa_payload(payload);
+        let sig: MlDsaSig<MlDsa87> = sk.sign(&framed);
+        Ok(B64.encode(sig.encode().as_slice()))
+    }
+
+    pub fn p384_signing_key(&self) -> Result<P384SigningKey, PkiError> {
+        P384SigningKey::from_pkcs8_pem(&self.p384_pkcs8_pem)
+            .map_err(|e| PkiError::Key(e.to_string()))
+    }
+
+    fn mldsa_signing_key(&self) -> SigningKey<MlDsa87> {
+        let seed = B32::from(self.mldsa87_seed);
+        SigningKey::<MlDsa87>::new(&seed)
+    }
+}
+
+/// One post-quantum ML-DSA-87 signature entry paired with a CMS signer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqSignatureEntry {
+    pub signer_fingerprint: String,
+    pub algorithm: String,
+    pub signature_b64: String,
+}
+
+/// Detached dual-algorithm CMS signature envelope (supports M-of-N multisig).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualCmsSignature {
+    pub cms_signed_data_pem: String,
+    pub mldsa87_signatures: Vec<PqSignatureEntry>,
+}
+
+/// Detached classical ECDSA P-384 RFC 5652 CMS signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmsP384Signature {
+    pub cms_signed_data_pem: String,
+    pub signer_cert_pem: String,
+}
+
+/// Produces a detached dual-algorithm CMS signature (1 or more signers).
+pub fn sign_dual_cms(
+    payload: &[u8],
+    signers: &[(&DualRootKeypair, &str)],
+) -> Result<DualCmsSignature, PkiError> {
+    if signers.is_empty() {
+        return Err(PkiError::Cms("at least one signer required".into()));
+    }
+
+    let mut p384_pairs = Vec::with_capacity(signers.len());
+    let mut pq_entries = Vec::with_capacity(signers.len());
+
+    for (kp, cert_pem) in signers {
+        p384_pairs.push((kp.p384_private_key_pem(), *cert_pem));
+        let pub_key = kp.public_key()?;
+        let sig_b64 = kp.sign_mldsa87(payload)?;
+        pq_entries.push(PqSignatureEntry {
+            signer_fingerprint: pub_key.fingerprint_sha384,
+            algorithm: "ml-dsa-87".to_string(),
+            signature_b64: sig_b64,
+        });
+    }
+
+    let cms_signed_data_pem =
+        build_p384_cms_signed_data(payload, &p384_pairs)?;
+    Ok(DualCmsSignature {
+        cms_signed_data_pem,
+        mldsa87_signatures: pq_entries,
+    })
+}
+
+/// Verifies a dual-algorithm CMS signature against trusted dual root keys.
+pub fn verify_dual_cms(
+    payload: &[u8],
+    sig: &DualCmsSignature,
+    trusted_signers: &[DualRootPublicKey],
+    threshold: usize,
+) -> Result<usize, PkiError> {
+    let signed_data = parse_cms_signed_data(&sig.cms_signed_data_pem)?;
+    let p384_verified = verify_cms_p384_signers(
+        payload,
+        &signed_data,
+        &trusted_signers
+            .iter()
+            .map(|k| (k.fingerprint_sha384.as_str(), k.p384_spki_pem.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
+
+    let mut valid_both = 0usize;
+    for fp in &p384_verified {
+        let Some(trusted) =
+            trusted_signers.iter().find(|k| k.fingerprint_sha384 == *fp)
+        else {
+            continue;
+        };
+        let Some(pq_entry) = sig
+            .mldsa87_signatures
+            .iter()
+            .find(|e| e.signer_fingerprint == *fp)
+        else {
+            return Err(PkiError::Verification(format!(
+                "missing ML-DSA-87 signature for signer {fp}"
+            )));
+        };
+        verify_mldsa87_entry(payload, trusted, pq_entry)?;
+        valid_both += 1;
+    }
+
+    if valid_both < threshold {
+        return Err(PkiError::Verification(format!(
+            "dual signature quorum not met: {valid_both}/{threshold}"
+        )));
+    }
+    Ok(valid_both)
+}
+
+/// Signs `payload` with a single ECDSA P-384 key into an RFC 5652 CMS envelope.
+pub fn sign_p384_cms(
+    payload: &[u8],
+    p384_key_pem: &str,
+    signer_cert_pem: &str,
+) -> Result<CmsP384Signature, PkiError> {
+    let cms_signed_data_pem = build_p384_cms_signed_data(
+        payload,
+        &[(p384_key_pem, signer_cert_pem)],
+    )?;
+    Ok(CmsP384Signature {
+        cms_signed_data_pem,
+        signer_cert_pem: signer_cert_pem.to_string(),
+    })
+}
+
+/// Verifies a classical ECDSA P-384 detached CMS signature.
+pub fn verify_p384_cms(
+    payload: &[u8],
+    sig: &CmsP384Signature,
+) -> Result<(), PkiError> {
+    let cert = Certificate::from_pem(&sig.signer_cert_pem)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    let spki_pem = cert
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_pem(LineEnding::LF)
+        .map_err(|e| PkiError::Key(e.to_string()))?;
+    let signed_data = parse_cms_signed_data(&sig.cms_signed_data_pem)?;
+    let verified = verify_cms_p384_signers(
+        payload,
+        &signed_data,
+        &[("signer", &spki_pem)],
+    )?;
+    if verified.is_empty() {
+        return Err(PkiError::Verification(
+            "P-384 CMS signature failed verification".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_p384_cms_signed_data(
+    payload: &[u8],
+    signers: &[(&str, &str)],
+) -> Result<String, PkiError> {
+    let sha384_alg = AlgorithmIdentifierOwned {
+        oid: ID_SHA_384,
+        parameters: None,
+    };
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: ECDSA_WITH_SHA_384,
+        parameters: None,
+    };
+
+    let mut digest_algs = der::asn1::SetOfVec::new();
+    digest_algs
+        .insert(sha384_alg.clone())
+        .map_err(|e| PkiError::Cms(e.to_string()))?;
+
+    let mut certs = der::asn1::SetOfVec::new();
+    let mut signer_infos = der::asn1::SetOfVec::new();
+
+    for (key_pem, cert_pem) in signers {
+        let sk = P384SigningKey::from_pkcs8_pem(key_pem)
+            .map_err(|e| PkiError::Key(e.to_string()))?;
+        let cert = Certificate::from_pem(cert_pem)
+            .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+        let sid = SignerIdentifier::IssuerAndSerialNumber(
+            cms::cert::IssuerAndSerialNumber {
+                issuer: cert.tbs_certificate().issuer().clone(),
+                serial_number: cert.tbs_certificate().serial_number().clone(),
+            },
+        );
+        let der_sig: DerSignature = sk.sign(payload);
+        let sig_octets =
+            der::asn1::OctetString::new(der_sig.as_bytes().to_vec())
+                .map_err(|e| PkiError::Cms(e.to_string()))?;
+
+        let info = SignerInfo {
+            version: CmsVersion::V1,
+            sid,
+            digest_alg: sha384_alg.clone(),
+            signed_attrs: None,
+            signature_algorithm: sig_alg.clone(),
+            signature: sig_octets,
+            unsigned_attrs: None,
+        };
+        signer_infos
+            .insert(info)
+            .map_err(|e| PkiError::Cms(e.to_string()))?;
+        certs
+            .insert(CertificateChoices::Certificate(cert))
+            .map_err(|e| PkiError::Cms(e.to_string()))?;
+    }
+
+    let signed_data = SignedData {
+        version: CmsVersion::V1,
+        digest_algorithms: digest_algs,
+        encap_content_info: EncapsulatedContentInfo {
+            econtent_type: ID_DATA,
+            econtent: None,
+        },
+        certificates: Some(cms::signed_data::CertificateSet(certs)),
+        crls: None,
+        signer_infos: cms::signed_data::SignerInfos(signer_infos),
+    };
+
+    let content_info = ContentInfo {
+        content_type: ID_SIGNED_DATA,
+        content: der::Any::encode_from(&signed_data)
+            .map_err(|e| PkiError::Cms(e.to_string()))?,
+    };
+    let der_bytes = content_info
+        .to_der()
+        .map_err(|e| PkiError::Cms(e.to_string()))?;
+    Ok(pem::encode(&pem::Pem::new("CMS", der_bytes)))
+}
+
+fn parse_cms_signed_data(pem_str: &str) -> Result<SignedData, PkiError> {
+    let parsed_pem =
+        pem::parse(pem_str).map_err(|e| PkiError::Cms(e.to_string()))?;
+    let content_info = ContentInfo::from_der(parsed_pem.contents())
+        .map_err(|e| PkiError::Cms(e.to_string()))?;
+    if content_info.content_type != ID_SIGNED_DATA {
+        return Err(PkiError::Cms("CMS ContentInfo is not SignedData".into()));
+    }
+    content_info
+        .content
+        .decode_as::<SignedData>()
+        .map_err(|e| PkiError::Cms(e.to_string()))
+}
+
+fn verify_cms_p384_signers(
+    payload: &[u8],
+    signed_data: &SignedData,
+    trusted: &[(&str, &str)],
+) -> Result<Vec<String>, PkiError> {
+    let mut matched = Vec::new();
+    for info in signed_data.signer_infos.0.iter() {
+        let sig = DerSignature::from_bytes(info.signature.as_bytes())
+            .map_err(|e| PkiError::Verification(e.to_string()))?;
+        for (id, spki_pem) in trusted {
+            if matched.iter().any(|m| m == id) {
+                continue;
+            }
+            let vk = p384::PublicKey::from_public_key_pem(spki_pem)
+                .map_err(|e| PkiError::Key(e.to_string()))?;
+            let ecdsa_vk = P384VerifyingKey::from(&vk);
+            if ecdsa_vk.verify(payload, &sig).is_ok() {
+                matched.push((*id).to_string());
+                break;
+            }
+        }
+    }
+    Ok(matched)
+}
+
+fn verify_mldsa87_entry(
+    payload: &[u8],
+    trusted: &DualRootPublicKey,
+    entry: &PqSignatureEntry,
+) -> Result<(), PkiError> {
+    let vk_bytes = B64
+        .decode(&trusted.mldsa87_vk_b64)
+        .map_err(|e| PkiError::Encoding(e.to_string()))?;
+    let vk_arr = vk_bytes.as_slice().try_into().map_err(|_| {
+        PkiError::Key("invalid ML-DSA-87 verifying key length".into())
+    })?;
+    let vk = ml_dsa::VerifyingKey::<MlDsa87>::decode(&vk_arr);
+
+    let sig_bytes = B64
+        .decode(&entry.signature_b64)
+        .map_err(|e| PkiError::Encoding(e.to_string()))?;
+    let sig_arr = sig_bytes.as_slice().try_into().map_err(|_| {
+        PkiError::Verification("invalid ML-DSA-87 signature length".into())
+    })?;
+    let sig = MlDsaSig::<MlDsa87>::decode(&sig_arr).ok_or_else(|| {
+        PkiError::Verification("malformed ML-DSA-87 signature".into())
+    })?;
+
+    let framed = frame_mldsa_payload(payload);
+    vk.verify(&framed, &sig).map_err(|_| {
+        PkiError::Verification(
+            "ML-DSA-87 signature verification failed".into(),
+        )
+    })?;
+    Ok(())
+}
+
+fn frame_mldsa_payload(payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(MLDSA_CONTEXT.len() + 1 + payload.len());
+    buf.extend_from_slice(MLDSA_CONTEXT);
+    buf.push(b':');
+    buf.extend_from_slice(payload);
+    buf
+}
+
+fn compute_dual_fingerprint(p384_spki_pem: &str, mldsa_vk: &[u8]) -> String {
+    let mut hasher = Sha384::new();
+    hasher.update(b"ucloud-dual-root-v1:");
+    hasher.update(p384_spki_pem.as_bytes());
+    hasher.update(b":");
+    hasher.update(mldsa_vk);
+    hex::encode(hasher.finalize())
+}
