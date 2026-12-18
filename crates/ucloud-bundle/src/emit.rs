@@ -26,28 +26,31 @@ pub fn emit_stage1_cloud_init(
     if let Some(host) = hostname {
         let _ = writeln!(out, "hostname: {host}");
     }
-    out.push_str(
-        "manage_etc_hosts: true\n\
-         ssh_pwauth: false\n\
-         package_update: true\n\
-         packages:\n\
-           - ansible-core\n\
-           - curl\n\
-           - ca-certificates\n\
-           - wireguard-tools\n\
-           - nftables\n\
-           - unattended-upgrades\n\
-           - jq\n",
-    );
+    out.push_str(concat!(
+        "manage_etc_hosts: true\n",
+        "ssh_pwauth: false\n",
+        "package_update: true\n",
+        "packages:\n",
+        "  - ansible-core\n",
+        "  - curl\n",
+        "  - ca-certificates\n",
+        "  - wireguard-tools\n",
+        "  - nftables\n",
+        "  - unattended-upgrades\n",
+        "  - jq\n",
+    ));
     if let Some(key) = ssh_pubkey {
         let _ = write!(
             out,
-            "users:\n\
-             \x20 - name: ubuntu\n\
-             \x20   sudo: ALL=(ALL) NOPASSWD:ALL\n\
-             \x20   shell: /bin/bash\n\
-             \x20   ssh_authorized_keys:\n\
-             \x20     - {key}\n"
+            concat!(
+                "users:\n",
+                "  - name: ubuntu\n",
+                "    sudo: ALL=(ALL) NOPASSWD:ALL\n",
+                "    shell: /bin/bash\n",
+                "    ssh_authorized_keys:\n",
+                "      - {key}\n",
+            ),
+            key = key,
         );
     }
     out
@@ -67,21 +70,26 @@ pub fn emit_stage1_autoinstall(
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "#cloud-config\n\
-         autoinstall:\n\
-           version: 1\n\
-           identity:\n\
-             hostname: {hostname}\n\
-             username: {ssh_user}\n\
-             password: '!'\n\
-           ssh:\n\
-             install-server: true\n\
-             allow-pw: false\n\
-           storage:\n\
-             layout:\n\
-               name: lvm\n\
-           user-data:\n\
-         {indented}\n"
+        concat!(
+            "#cloud-config\n",
+            "autoinstall:\n",
+            "  version: 1\n",
+            "  identity:\n",
+            "    hostname: {hostname}\n",
+            "    username: {ssh_user}\n",
+            "    password: '!'\n",
+            "  ssh:\n",
+            "    install-server: true\n",
+            "    allow-pw: false\n",
+            "  storage:\n",
+            "    layout:\n",
+            "      name: lvm\n",
+            "  user-data:\n",
+            "{indented}\n",
+        ),
+        hostname = hostname,
+        ssh_user = ssh_user,
+        indented = indented,
     )
 }
 
@@ -98,31 +106,35 @@ pub fn emit_cloud_init_yaml(
     let script_b64 = B64.encode(script.as_bytes());
 
     Ok(format!(
-        "#cloud-config\n\
-         hostname: {hostname}\n\
-         manage_etc_hosts: true\n\
-         package_update: true\n\
-         packages:\n\
-           - curl\n\
-           - ca-certificates\n\
-           - wireguard-tools\n\
-           - nftables\n\
-           - unattended-upgrades\n\
-           - jq\n\
-         write_files:\n\
-           - path: /etc/ucloud/bootstrap-bundle.json\n\
-             permissions: '0600'\n\
-             owner: root:root\n\
-             encoding: b64\n\
-             content: {bundle_b64}\n\
-           - path: /usr/local/sbin/ucloud-bootstrap.sh\n\
-             permissions: '0755'\n\
-             owner: root:root\n\
-             encoding: b64\n\
-             content: {script_b64}\n\
-         runcmd:\n\
-           - [ /usr/local/sbin/ucloud-bootstrap.sh ]\n",
-        hostname = bundle.config.node0.hostname
+        concat!(
+            "#cloud-config\n",
+            "hostname: {hostname}\n",
+            "manage_etc_hosts: true\n",
+            "package_update: true\n",
+            "packages:\n",
+            "  - curl\n",
+            "  - ca-certificates\n",
+            "  - wireguard-tools\n",
+            "  - nftables\n",
+            "  - unattended-upgrades\n",
+            "  - jq\n",
+            "write_files:\n",
+            "  - path: /etc/ucloud/bootstrap-bundle.json\n",
+            "    permissions: '0600'\n",
+            "    owner: root:root\n",
+            "    encoding: b64\n",
+            "    content: {bundle_b64}\n",
+            "  - path: /usr/local/sbin/ucloud-bootstrap.sh\n",
+            "    permissions: '0755'\n",
+            "    owner: root:root\n",
+            "    encoding: b64\n",
+            "    content: {script_b64}\n",
+            "runcmd:\n",
+            "  - [ /usr/local/sbin/ucloud-bootstrap.sh ]\n",
+        ),
+        hostname = bundle.config.node0.hostname,
+        bundle_b64 = bundle_b64,
+        script_b64 = script_b64,
     ))
 }
 
@@ -140,24 +152,27 @@ pub fn emit_autoinstall_yaml(
         .join("\n");
 
     Ok(format!(
-        "#cloud-config\n\
-         autoinstall:\n\
-           version: 1\n\
-           identity:\n\
-             hostname: {hostname}\n\
-             username: {ssh_user}\n\
-             password: '!'\n\
-           ssh:\n\
-             install-server: {ssh_enabled}\n\
-             allow-pw: false\n\
-           storage:\n\
-             layout:\n\
-               name: lvm\n\
-           user-data:\n\
-         {indented}\n",
+        concat!(
+            "#cloud-config\n",
+            "autoinstall:\n",
+            "  version: 1\n",
+            "  identity:\n",
+            "    hostname: {hostname}\n",
+            "    username: {ssh_user}\n",
+            "    password: '!'\n",
+            "  ssh:\n",
+            "    install-server: {ssh_enabled}\n",
+            "    allow-pw: false\n",
+            "  storage:\n",
+            "    layout:\n",
+            "      name: lvm\n",
+            "  user-data:\n",
+            "{indented}\n",
+        ),
         hostname = bundle.config.node0.hostname,
         ssh_user = bundle.config.node0.ssh_user,
         ssh_enabled = bundle.config.node0.keep_breakglass_ssh,
+        indented = indented,
     ))
 }
 
@@ -197,30 +212,34 @@ pub fn emit_node_join_cloud_init(
     let script_b64 = B64.encode(script.as_bytes());
 
     Ok(format!(
-        "#cloud-config\n\
-         hostname: {hostname}\n\
-         manage_etc_hosts: true\n\
-         package_update: true\n\
-         packages:\n\
-           - curl\n\
-           - ca-certificates\n\
-           - wireguard-tools\n\
-           - nftables\n\
-           - unattended-upgrades\n\
-         write_files:\n\
-           - path: /etc/ucloud/join-bundle.json\n\
-             permissions: '0600'\n\
-             owner: root:root\n\
-             encoding: b64\n\
-             content: {bundle_b64}\n\
-           - path: /usr/local/sbin/ucloud-join.sh\n\
-             permissions: '0755'\n\
-             owner: root:root\n\
-             encoding: b64\n\
-             content: {script_b64}\n\
-         runcmd:\n\
-           - [ /usr/local/sbin/ucloud-join.sh ]\n",
-        hostname = bundle.hostname
+        concat!(
+            "#cloud-config\n",
+            "hostname: {hostname}\n",
+            "manage_etc_hosts: true\n",
+            "package_update: true\n",
+            "packages:\n",
+            "  - curl\n",
+            "  - ca-certificates\n",
+            "  - wireguard-tools\n",
+            "  - nftables\n",
+            "  - unattended-upgrades\n",
+            "write_files:\n",
+            "  - path: /etc/ucloud/join-bundle.json\n",
+            "    permissions: '0600'\n",
+            "    owner: root:root\n",
+            "    encoding: b64\n",
+            "    content: {bundle_b64}\n",
+            "  - path: /usr/local/sbin/ucloud-join.sh\n",
+            "    permissions: '0755'\n",
+            "    owner: root:root\n",
+            "    encoding: b64\n",
+            "    content: {script_b64}\n",
+            "runcmd:\n",
+            "  - [ /usr/local/sbin/ucloud-join.sh ]\n",
+        ),
+        hostname = bundle.hostname,
+        bundle_b64 = bundle_b64,
+        script_b64 = script_b64,
     ))
 }
 
@@ -387,7 +406,11 @@ mod tests {
             Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
         );
         assert!(with_key.contains("hostname: node1"));
-        assert!(with_key.contains("ssh_authorized_keys:"));
+        assert!(with_key.contains("packages:\n  - ansible-core\n"));
+        assert!(with_key.contains("    ssh_authorized_keys:\n"));
+        let auto = emit_stage1_autoinstall("node1", "ubuntu", None);
+        assert!(auto.contains("autoinstall:\n  version: 1\n"));
+        assert!(auto.contains("  user-data:\n    #cloud-config\n"));
     }
 
     #[test]

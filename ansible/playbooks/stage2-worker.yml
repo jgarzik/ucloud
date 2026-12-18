@@ -38,7 +38,10 @@
           - "{{ stage_dir }}/join-bundle.json"
       changed_when: true
 
-    - name: Shred ephemeral Stage 2 staging directory
+    - name: Shred ephemeral staged bundle and binary
       ansible.builtin.file:
-        path: "{{ stage_dir }}"
+        path: "{{ item }}"
         state: absent
+      loop:
+        - "{{ stage_dir }}/join-bundle.json"
+        - "{{ stage_dir }}/clud"

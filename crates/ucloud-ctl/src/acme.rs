@@ -107,6 +107,7 @@ pub async fn directory(
 pub async fn new_nonce(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerSocketAddr>,
+    method: axum::http::Method,
 ) -> Result<impl IntoResponse, CtlError> {
     ensure_internal_acme_peer(&state, &peer)?;
     let nonce = fresh_nonce();
@@ -115,26 +116,60 @@ pub async fn new_nonce(
         headers.insert("Replay-Nonce", val);
     }
     headers.insert("Cache-Control", HeaderValue::from_static("no-store"));
-    Ok((StatusCode::NO_CONTENT, headers))
+    let status = if method == axum::http::Method::HEAD {
+        StatusCode::OK
+    } else {
+        StatusCode::NO_CONTENT
+    };
+    Ok((status, headers))
 }
 
 pub async fn new_account(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerSocketAddr>,
     headers: HeaderMap,
+    body: String,
 ) -> Result<impl IntoResponse, CtlError> {
     ensure_internal_acme_peer(&state, &peer)?;
+    let payload = decode_jws_payload(&body).unwrap_or_else(|_| json!({}));
     let base = external_base_url(&state, &headers);
-    let acct_id = Uuid::now_v7().to_string();
+    let acct_id = "ucloud-default-acct";
     let mut resp_headers = nonce_headers();
     if let Ok(loc) =
         HeaderValue::from_str(&format!("{base}/acme/acct/{acct_id}"))
     {
         resp_headers.insert("Location", loc);
     }
+    let status = if payload
+        .get("onlyReturnExisting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
     Ok((
-        StatusCode::CREATED,
+        status,
         resp_headers,
+        Json(json!({
+            "status": "valid",
+            "orders": format!("{base}/acme/acct/{acct_id}/orders"),
+        })),
+    ))
+}
+
+pub async fn get_account(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerSocketAddr>,
+    headers: HeaderMap,
+    Path(acct_id): Path<String>,
+) -> Result<impl IntoResponse, CtlError> {
+    ensure_internal_acme_peer(&state, &peer)?;
+    let base = external_base_url(&state, &headers);
+    Ok((
+        StatusCode::OK,
+        nonce_headers(),
         Json(json!({
             "status": "valid",
             "orders": format!("{base}/acme/acct/{acct_id}/orders"),
@@ -193,11 +228,13 @@ pub async fn new_order(
         .iter()
         .map(|d| json!({"type": "dns", "value": d}))
         .collect();
+    let expires = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
     Ok((
         StatusCode::CREATED,
         resp_headers,
         Json(json!({
             "status": "ready",
+            "expires": expires,
             "identifiers": identifiers,
             "authorizations": [],
             "finalize": format!("{base}/acme/order/{order_id}/finalize"),
@@ -224,8 +261,10 @@ pub async fn get_order(
         .iter()
         .map(|d| json!({"type": "dns", "value": d}))
         .collect();
+    let expires = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
     let mut body = json!({
         "status": order.status,
+        "expires": expires,
         "identifiers": identifiers,
         "authorizations": [],
         "finalize": format!("{base}/acme/order/{order_id}/finalize"),

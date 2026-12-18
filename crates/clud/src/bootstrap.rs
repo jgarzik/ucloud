@@ -512,9 +512,19 @@ pub fn deploy_cert_manager_with_org_ca(
 }
 
 fn patch_cert_manager_org_ca(manifest: &GlobalManifest) -> Result<()> {
+    // Combine system CAs (if present) with our Org Root CA bundle so
+    // cert-manager trusts both internal `ucloud-ca` and public ACME issuers.
+    let mut combined =
+        std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt")
+            .unwrap_or_default();
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(&manifest.ca_bundle_pem());
+
     let ca_file = Path::new("/etc/ucloud/org-ca-bundle.crt");
-    write_file_mode(ca_file, &manifest.ca_bundle_pem(), 0o644)?;
-    let _ = run_cmd(
+    write_file_mode(ca_file, &combined, 0o644)?;
+    run_cmd(
         "bash",
         &[
             "-euo",
@@ -565,10 +575,12 @@ fn patch_cert_manager_org_ca(manifest: &GlobalManifest) -> Result<()> {
         ],
     )?;
 
-    for deploy in
-        ["deployment/cert-manager", "deployment/cert-manager-webhook"]
-    {
-        let _ = run_cmd(
+    for deploy in [
+        "deployment/cert-manager",
+        "deployment/cert-manager-cainjector",
+        "deployment/cert-manager-webhook",
+    ] {
+        run_cmd(
             "k3s",
             &[
                 "kubectl",
@@ -579,43 +591,65 @@ fn patch_cert_manager_org_ca(manifest: &GlobalManifest) -> Result<()> {
                 deploy,
                 "--timeout=180s",
             ],
-        );
+        )?;
     }
     Ok(())
+}
+
+pub fn render_ucloud_cluster_issuer_yaml(
+    node0_wg_ip: Ipv4Addr,
+    api_port: u16,
+) -> String {
+    let acme_url = format!("https://{node0_wg_ip}:{api_port}/acme/directory");
+    format!(
+        concat!(
+            "apiVersion: cert-manager.io/v1\n",
+            "kind: ClusterIssuer\n",
+            "metadata:\n",
+            "  name: ucloud-ca\n",
+            "spec:\n",
+            "  acme:\n",
+            "    server: {acme_url}\n",
+            "    privateKeySecretRef:\n",
+            "      name: ucloud-acme-account-key\n",
+            "    solvers:\n",
+            "      - http01:\n",
+            "          ingress:\n",
+            "            ingressClassName: traefik\n",
+        ),
+        acme_url = acme_url,
+    )
 }
 
 fn apply_ucloud_cluster_issuer(
     node0_wg_ip: Ipv4Addr,
     api_port: u16,
 ) -> Result<()> {
-    let acme_url = format!("https://{node0_wg_ip}:{api_port}/acme/directory");
-    let issuer_yaml = format!(
-        "apiVersion: cert-manager.io/v1\n\
-         kind: ClusterIssuer\n\
-         metadata:\n\
-           name: ucloud-ca\n\
-         spec:\n\
-           acme:\n\
-             server: {acme_url}\n\
-             privateKeySecretRef:\n\
-               name: ucloud-acme-account-key\n\
-             solvers:\n\
-               - http01:\n\
-                   ingress:\n\
-                     class: traefik\n"
-    );
+    let issuer_yaml = render_ucloud_cluster_issuer_yaml(node0_wg_ip, api_port);
     let issuer_path = Path::new("/etc/ucloud/cert-manager-issuer.yaml");
     write_file_mode(issuer_path, &issuer_yaml, 0o644)?;
-    run_cmd(
-        "k3s",
-        &[
-            "kubectl",
-            "apply",
-            "-f",
-            "/etc/ucloud/cert-manager-issuer.yaml",
-        ],
-    )?;
-    Ok(())
+
+    // Retry briefly while cert-manager-cainjector populates the webhook CA
+    // bundle in ValidatingWebhookConfiguration.
+    let mut last_err = String::new();
+    for _ in 0..30 {
+        match run_cmd(
+            "k3s",
+            &[
+                "kubectl",
+                "apply",
+                "-f",
+                "/etc/ucloud/cert-manager-issuer.yaml",
+            ],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                last_err = err.to_string();
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+    bail!("timed out applying ClusterIssuer ucloud-ca: {last_err}")
 }
 
 fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
@@ -676,4 +710,22 @@ pub fn install_clud_service(driver: &dyn OsDriver) -> Result<()> {
                 WantedBy=multi-user.target\n";
     driver.install_systemd_unit("clud.service", unit)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_indented_cluster_issuer_yaml() {
+        let yaml = render_ucloud_cluster_issuer_yaml(
+            Ipv4Addr::new(10, 90, 0, 1),
+            8443,
+        );
+        assert!(yaml.contains("metadata:\n  name: ucloud-ca\n"));
+        assert!(yaml.contains(
+            "spec:\n  acme:\n    server: https://10.90.0.1:8443/acme/directory\n"
+        ));
+        assert!(yaml.contains("            ingressClassName: traefik\n"));
+    }
 }

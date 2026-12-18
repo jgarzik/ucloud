@@ -6,7 +6,6 @@
   gather_facts: false
   vars:
     stage_dir: /tmp/ucloud-stage
-    keep_admin_cert: false
   tasks:
     - name: Apply signed controller CA certs, manifest, and start stack
       ansible.builtin.command:
@@ -17,8 +16,12 @@
           - "{{ stage_dir }}/controller-apply.json"
       changed_when: true
 
-    - name: Shred ephemeral Stage 2 staging directory
+    - name: Shred ephemeral staged controller files
       ansible.builtin.file:
-        path: "{{ stage_dir }}"
+        path: "{{ item }}"
         state: absent
-      when: not (keep_admin_cert | bool)
+      loop:
+        - "{{ stage_dir }}/controller-apply.json"
+        - "{{ stage_dir }}/controller-csrs.json"
+        - "{{ stage_dir }}/clud"
+        - "{{ stage_dir }}/ucloud-ctl"

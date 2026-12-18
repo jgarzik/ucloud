@@ -194,7 +194,7 @@ pub fn render_unattended_upgrades_cfg(
 /// strictly to `wg0`.
 pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
     let ssh_rule = if spec.allow_breakglass_ssh {
-        "        tcp dport 22 ct state new limit rate 10/minute accept\n"
+        "        tcp dport 22 ct state new limit rate 15/minute burst 15 packets accept\n"
             .to_string()
     } else {
         String::new()

@@ -26,3 +26,11 @@ jobs:
         run: nice cargo test --workspace
       - name: Validate E2E Python harness syntax
         run: python3 -m py_compile tests/e2e/run_kvm_e2e.py
+      - name: Lint Ansible Stage 2 playbooks
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ansible-core ansible-lint
+          for pb in ansible/playbooks/*.yml; do
+            ansible-playbook --syntax-check "$pb"
+          done
+          ansible-lint ansible/playbooks/*.yml

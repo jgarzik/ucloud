@@ -107,41 +107,46 @@ pub fn render_user_k8s_yaml(
     };
 
     format!(
-        "apiVersion: v1\n\
-         kind: Namespace\n\
-         metadata:\n\
-           name: {ns}\n\
-           labels:\n\
-             ucloud.io/owner: {user}\n\
-             pod-security.kubernetes.io/enforce: baseline\n\
-             pod-security.kubernetes.io/warn: restricted\n\
-         ---\n\
-         apiVersion: v1\n\
-         kind: ResourceQuota\n\
-         metadata:\n\
-           name: ucloud-default-quota\n\
-           namespace: {ns}\n\
-         spec:\n\
-           hard:\n\
-             requests.cpu: \"{cpu_req}\"\n\
-             limits.cpu: \"{cpu_lim}\"\n\
-             requests.memory: \"{mem_req}\"\n\
-             limits.memory: \"{mem_lim}\"\n\
-             pods: \"{pods}\"\n\
-         ---\n\
-         apiVersion: rbac.authorization.k8s.io/v1\n\
-         kind: RoleBinding\n\
-         metadata:\n\
-           name: ucloud-owner\n\
-           namespace: {ns}\n\
-         subjects:\n\
-           - kind: User\n\
-             name: {user}\n\
-             apiGroup: rbac.authorization.k8s.io\n\
-         roleRef:\n\
-           kind: ClusterRole\n\
-           name: {cluster_role}\n\
-           apiGroup: rbac.authorization.k8s.io\n",
+        concat!(
+            "apiVersion: v1\n",
+            "kind: Namespace\n",
+            "metadata:\n",
+            "  name: {ns}\n",
+            "  labels:\n",
+            "    ucloud.io/owner: {user}\n",
+            "    pod-security.kubernetes.io/enforce: baseline\n",
+            "    pod-security.kubernetes.io/warn: restricted\n",
+            "---\n",
+            "apiVersion: v1\n",
+            "kind: ResourceQuota\n",
+            "metadata:\n",
+            "  name: ucloud-default-quota\n",
+            "  namespace: {ns}\n",
+            "spec:\n",
+            "  hard:\n",
+            "    requests.cpu: \"{cpu_req}\"\n",
+            "    limits.cpu: \"{cpu_lim}\"\n",
+            "    requests.memory: \"{mem_req}\"\n",
+            "    limits.memory: \"{mem_lim}\"\n",
+            "    pods: \"{pods}\"\n",
+            "---\n",
+            "apiVersion: rbac.authorization.k8s.io/v1\n",
+            "kind: RoleBinding\n",
+            "metadata:\n",
+            "  name: ucloud-owner\n",
+            "  namespace: {ns}\n",
+            "subjects:\n",
+            "  - kind: User\n",
+            "    name: {user}\n",
+            "    apiGroup: rbac.authorization.k8s.io\n",
+            "roleRef:\n",
+            "  kind: ClusterRole\n",
+            "  name: {cluster_role}\n",
+            "  apiGroup: rbac.authorization.k8s.io\n",
+        ),
+        ns = ns,
+        user = user,
+        cluster_role = cluster_role,
         cpu_req = quotas.cpu_requests,
         cpu_lim = quotas.cpu_limits,
         mem_req = quotas.memory_requests,
@@ -171,4 +176,33 @@ async fn apply_yaml(kubeconfig: &Path, yaml: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&output.stderr).to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use ucloud_core::{PolicyConstraints, PrincipalId, PrincipalKind};
+
+    use super::*;
+
+    #[test]
+    fn renders_indented_user_namespace_yaml() {
+        let principal = PrincipalRecord {
+            principal_id: PrincipalId::new(),
+            username: "bob".to_string(),
+            email: None,
+            kind: PrincipalKind::Human,
+            role: Role::Developer,
+            k8s_namespace: "u-bob".to_string(),
+            constraints: PolicyConstraints::default(),
+            revoked: false,
+            created_at: Utc::now(),
+            revoked_at: None,
+        };
+        let yaml =
+            render_user_k8s_yaml(&principal, &UserQuotaDefaults::default());
+        assert!(yaml.contains("metadata:\n  name: u-bob\n"));
+        assert!(yaml.contains("spec:\n  hard:\n    requests.cpu:"));
+        assert!(yaml.contains("subjects:\n  - kind: User\n    name: bob\n"));
+    }
 }

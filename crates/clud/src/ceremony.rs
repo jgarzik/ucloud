@@ -262,6 +262,20 @@ async fn start_controller_etcd_and_ctl(
     )?;
 
     stage_ctl_files(payload, identity_ca, infra_ca, certs, pending)?;
+    if let Some(ha) = &payload.ha_join {
+        promote_etcd_learner(
+            &ha.etcd_initial_cluster,
+            payload.wireguard_ip,
+            &ca_bundle,
+            &certs.etcd_client.chain_pem,
+            certs
+                .etcd_client
+                .key_pem
+                .as_deref()
+                .context("missing etcd client key")?,
+        )
+        .await?;
+    }
     install_ucloud_ctl_unit(
         driver,
         payload.wireguard_ip,
@@ -276,6 +290,109 @@ async fn start_controller_etcd_and_ctl(
     .await
 }
 
+/// Promotes this controller's newly synced `ucloud-etcd` Raft learner to a full
+/// voting member via an existing leader peer over `wg0:2399`.
+async fn promote_etcd_learner(
+    initial_cluster: &str,
+    self_wg_ip: Ipv4Addr,
+    ca_pem: &str,
+    client_cert_pem: &str,
+    client_key_pem: &str,
+) -> Result<()> {
+    let self_peer_url = format!("https://{self_wg_ip}:2400");
+    let leader_client_ep = initial_cluster
+        .split(',')
+        .find_map(|entry| {
+            let url = entry.split('=').nth(1)?;
+            if url == self_peer_url {
+                return None;
+            }
+            let host = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split(':')
+                .next()?;
+            Some(format!("https://{host}:2399"))
+        })
+        .context("could not resolve existing etcd peer client endpoint")?;
+
+    let client = ucloud_api::build_mtls_client(
+        ca_pem,
+        client_cert_pem,
+        client_key_pem,
+    )?;
+    let list_url = format!("{leader_client_ep}/v3/cluster/member/list");
+    let promote_url = format!("{leader_client_ep}/v3/cluster/member/promote");
+
+    let mut last_err = String::new();
+    for _ in 0..45 {
+        if let Ok(resp) = client
+            .post(&list_url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                if let Some(member) = body
+                    .get("members")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find(|m| {
+                            m.get("peerURLs")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|urls| {
+                                    urls.iter().any(|u| {
+                                        u.as_str()
+                                            == Some(self_peer_url.as_str())
+                                    })
+                                })
+                        })
+                    })
+                {
+                    let is_learner = member
+                        .get("isLearner")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if !is_learner {
+                        info!("ucloud-etcd member is already a voting peer");
+                        return Ok(());
+                    }
+                    let id = member
+                        .get("ID")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_default();
+                    let prom = client
+                        .post(&promote_url)
+                        .json(&serde_json::json!({ "ID": id }))
+                        .send()
+                        .await;
+                    match prom {
+                        Ok(r) if r.status().is_success() => {
+                            info!(
+                                member_id = %id,
+                                "promoted ucloud-etcd learner to voting Raft member"
+                            );
+                            return Ok(());
+                        }
+                        Ok(r) => {
+                            last_err = r.text().await.unwrap_or_default();
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    bail!("timed out promoting ucloud-etcd learner ({last_err})")
+}
+
 fn start_controller_k3s(
     payload: &ControllerApplyPayload,
     infra_ca: &CaMaterial,
@@ -284,6 +401,8 @@ fn start_controller_k3s(
         return install_k3s_ha_server(
             payload.wireguard_ip,
             &payload.config.org_domain,
+            payload.config.network.pod_cidr,
+            payload.config.network.service_cidr,
             &ha.k3s_server_url,
             &ha.k3s_token,
         );
@@ -308,13 +427,11 @@ fn start_controller_k3s(
         &payload.k3s_token,
     )?;
     if payload.config.deploy_cert_manager {
-        if let Err(err) = deploy_cert_manager_with_org_ca(
+        deploy_cert_manager_with_org_ca(
             &payload.manifest,
             payload.wireguard_ip,
             payload.config.network.api_port,
-        ) {
-            warn!(error = %err, "cert-manager deployment deferred");
-        }
+        )?;
     }
     Ok(())
 }
@@ -512,6 +629,8 @@ fn stage_ctl_files(
 fn install_k3s_ha_server(
     wg_ip: Ipv4Addr,
     org_domain: &str,
+    pod_cidr: ipnet::Ipv4Net,
+    svc_cidr: ipnet::Ipv4Net,
     server_url: &str,
     k3s_token: &str,
 ) -> Result<()> {
@@ -525,6 +644,7 @@ fn install_k3s_ha_server(
          INSTALL_K3S_EXEC='server --server {server_url} \
          --node-ip={wg_ip} --advertise-address={wg_ip} \
          --flannel-iface=wg0 \
+         --cluster-cidr={pod_cidr} --service-cidr={svc_cidr} \
          --tls-san={wg_ip} --tls-san=c0.{org_domain} \
          --write-kubeconfig-mode=0640' sh -s -"
     );

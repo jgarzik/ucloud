@@ -144,11 +144,9 @@ pub fn run_stage2_controller_finish(
         &format!("{REMOTE_STAGE_DIR}/stage2-controller-finish.yml"),
     )?;
 
-    let keep_flag = if fetch_admin_cert { "true" } else { "false" };
     let cmd = format!(
         "sudo ansible-playbook -c local -i localhost, \
-         {REMOTE_STAGE_DIR}/stage2-controller-finish.yml \
-         -e keep_admin_cert={keep_flag}"
+         {REMOTE_STAGE_DIR}/stage2-controller-finish.yml"
     );
     ssh_run(ssh, &cmd)?;
 
@@ -161,12 +159,12 @@ pub fn run_stage2_controller_finish(
         )?;
         let cert: IssuedCertBundle =
             serde_json::from_str(&std::fs::read_to_string(&cert_local)?)?;
-        let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
         Some(cert)
     } else {
         None
     };
 
+    let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
     let _ = std::fs::remove_dir_all(&local_tmp);
     Ok(admin_cert)
 }
@@ -210,6 +208,7 @@ pub fn run_stage2_worker(
          -e clud_sha256={clud_sha}"
     );
     ssh_run(ssh, &cmd)?;
+    let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
     let _ = std::fs::remove_dir_all(&local_tmp);
     Ok(())
 }

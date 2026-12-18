@@ -18,6 +18,7 @@ pub struct EtcdMemberInfo {
     pub id: String,
     pub name: String,
     pub peer_urls: Vec<String>,
+    pub is_learner: bool,
 }
 
 /// Abstract key-value persistence layer for Cluster 0 state.
@@ -47,6 +48,7 @@ pub trait StateStore: Send + Sync {
     async fn etcd_add_member(
         &self,
         _peer_url: &str,
+        _is_learner: bool,
     ) -> Result<String, CtlError> {
         Ok(String::new())
     }
@@ -121,6 +123,8 @@ struct EtcdMemberRaw {
     name: String,
     #[serde(default, rename = "peerURLs")]
     peer_urls: Vec<String>,
+    #[serde(default, rename = "isLearner")]
+    is_learner: bool,
 }
 
 impl EtcdMemberRaw {
@@ -265,6 +269,7 @@ impl StateStore for EtcdStore {
                 id: m.id_string(),
                 name: m.name,
                 peer_urls: m.peer_urls,
+                is_learner: m.is_learner,
             })
             .collect())
     }
@@ -272,6 +277,7 @@ impl StateStore for EtcdStore {
     async fn etcd_add_member(
         &self,
         peer_url: &str,
+        is_learner: bool,
     ) -> Result<String, CtlError> {
         let existing = self.etcd_list_members().await?;
         if let Some(m) = existing
@@ -283,7 +289,10 @@ impl StateStore for EtcdStore {
         let resp: EtcdMemberAddResp = self
             .post_etcd(
                 "/v3/cluster/member/add",
-                &json!({ "peerURLs": [peer_url] }),
+                &json!({
+                    "peerURLs": [peer_url],
+                    "isLearner": is_learner,
+                }),
             )
             .await?;
         Ok(resp.member.map(|m| m.id_string()).unwrap_or_default())

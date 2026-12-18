@@ -80,6 +80,10 @@ pub fn build_router(state: AppState) -> Router {
             get(acme::new_nonce).head(acme::new_nonce),
         )
         .route("/acme/new-account", post(acme::new_account))
+        .route(
+            "/acme/acct/{id}",
+            get(acme::get_account).post(acme::get_account),
+        )
         .route("/acme/new-order", post(acme::new_order))
         .route(
             "/acme/order/{id}",
@@ -423,8 +427,6 @@ async fn register_controller(
     let peer_psks =
         assign_controller_psks(&state, &existing_nodes, &new_ctrl.node_id)
             .await?;
-    let peer_url = format!("https://{}:2400", new_ctrl.wireguard_ip);
-    state.store().etcd_add_member(&peer_url).await?;
 
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
@@ -443,10 +445,16 @@ async fn register_controller(
         .unwrap_or_default();
     let k3s_server_url = format!("https://{}:6443", state.node0_wg_ip());
 
+    // Add the new controller to ucloud-etcd as a non-voting Raft learner AFTER
+    // all KV writes complete so a 1-node cluster never loses write quorum
+    // before the new member starts and syncs its snapshot over wg0.
+    let peer_url = format!("https://{}:2400", new_ctrl.wireguard_ip);
+    state.store().etcd_add_member(&peer_url, true).await?;
+
     info!(
         hostname = %new_ctrl.hostname,
         wg_ip = %new_ctrl.wireguard_ip,
-        "registered HA Cluster 0 controller and expanded ucloud-etcd Raft"
+        "registered HA Cluster 0 controller and added ucloud-etcd Raft learner"
     );
     Ok(Json(RegisterControllerResponse {
         etcd_initial_cluster,
