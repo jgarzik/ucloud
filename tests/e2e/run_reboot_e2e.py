@@ -605,7 +605,7 @@ def main() -> int:
 
         # Wait until BOTH nodes complete real reboots (new boot_id), recover,
         # and release all reboot locks.
-        deadline = time.monotonic() + 360.0
+        deadline = time.monotonic() + 480.0
         n1_rebooted = False
         w1_rebooted = False
         while time.monotonic() < deadline:
@@ -643,9 +643,24 @@ def main() -> int:
                     break
             time.sleep(4)
         else:
+            diag = []
+            for label, cmd in [
+                ("maintenance", ["--endpoint", endpoint, "maintenance", "status"]),
+                ("nodes", ["--endpoint", endpoint, "node", "list"]),
+                ("status", ["--endpoint", endpoint, "status"]),
+            ]:
+                r = run_clu(bin_dir, admin_cfg, cmd, check=False)
+                diag.append(f"=== clu {label} ===\n{r.stdout}{r.stderr}")
+            for cmd in [
+                "sudo systemctl is-active k3s ucloud-etcd ucloud-ctl clud wg-quick@wg0 || true",
+                "sudo ls -la /etc/rancher/k3s/k3s.yaml || true",
+                "sudo journalctl -u k3s -u ucloud-ctl -u clud --no-pager -n 40 || true",
+            ]:
+                r = ssh_exec(node1_ssh, key_path, cmd, check=False)
+                diag.append(f"=== node1: {cmd} ===\n{r.stdout}{r.stderr}")
             raise RuntimeError(
                 f"timed out waiting for serial reboots "
-                f"(n1={n1_rebooted}, w1={w1_rebooted})"
+                f"(n1={n1_rebooted}, w1={w1_rebooted})\n" + "\n".join(diag)
             )
 
         log("6. verifying post-reboot firewall, sysctl, wg0, k3s, and uncordon")

@@ -508,7 +508,8 @@ pub fn render_k3s_server_unit(
            --service-cidr={svc_cidr} \\\n\
            --tls-san={wg_ip} \\\n\
            --tls-san=c0.{org_domain} \\\n\
-           --write-kubeconfig-mode=0640\n\n\
+           --write-kubeconfig-mode=0640 \\\n\
+           --write-kubeconfig-group=ucloud\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
