@@ -61,16 +61,15 @@ pub fn emit_stage1_cloud_init(
 /// post-install script rather than `#cloud-config` YAML (for example OVH
 /// Dedicated Servers).
 ///
-/// Waits for any running `cloud-init` / dpkg lock and installs only
-/// `ansible-core` and core host packages. Preserves provider-injected SSH keys.
+/// Uses `DPkg::Lock::Timeout=300` (avoiding `cloud-init status --wait`, which
+/// deadlocks when `cloud-init` itself invokes the post-install hook) and
+/// installs only `ansible-core` and core host packages. Preserves
+/// provider-injected SSH keys.
 pub fn emit_stage1_post_install_script() -> String {
     concat!(
         "#!/usr/bin/env bash\n",
         "set -euo pipefail\n",
         "export DEBIAN_FRONTEND=noninteractive\n",
-        "if command -v cloud-init >/dev/null 2>&1; then\n",
-        "  cloud-init status --wait >/dev/null 2>&1 || true\n",
-        "fi\n",
         "apt-get -o DPkg::Lock::Timeout=300 update -qq\n",
         "apt-get -o DPkg::Lock::Timeout=300 install -y -qq \\\n",
         "  ansible-core \\\n",
@@ -443,6 +442,11 @@ mod tests {
         let auto = emit_stage1_autoinstall("node1", "ubuntu", None);
         assert!(auto.contains("autoinstall:\n  version: 1\n"));
         assert!(auto.contains("  user-data:\n    #cloud-config\n"));
+
+        let post = emit_stage1_post_install_script();
+        assert!(post.starts_with("#!/usr/bin/env bash\n"));
+        assert!(post.contains("DPkg::Lock::Timeout=300"));
+        assert!(!post.contains("cloud-init status --wait"));
     }
 
     #[test]

@@ -257,39 +257,22 @@ fn apply_heartbeat_response(
         || body.manifest.authoritative.revision
             > current_manifest.authoritative.revision;
 
-    // Apply all OS mutations BEFORE committing updated state.json and
-    // manifest.json so any transient failure (for example wg syncconf or
-    // nftables error) is automatically retried on the next heartbeat.
-    let policy_changed = body
-        .maintenance_policy
-        .as_ref()
-        .is_some_and(|p| state.applied_maintenance_policy.as_ref() != Some(p));
-    if policy_changed {
-        if let Some(policy) = &body.maintenance_policy {
-            driver.configure_unattended_upgrades(policy)?;
-        }
-    }
-
+    // Apply firewall/SSH policy FIRST and independently of WireGuard and
+    // unattended-upgrades so an unrelated `wg syncconf` or apt failure can
+    // NEVER block an emergency `clu cluster unseal` (or `clu cluster seal`).
     let desired_ssh = body
         .manifest
         .bootstrap_cache
         .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
     let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
 
-    if force_reconcile || manifest_advanced || psks_changed {
-        driver.configure_wireguard(
-            state.wireguard_ip,
-            state.wireguard_prefix_len,
-            state.wireguard_port,
-            &state.wireguard_private_key,
-            &body.wireguard_peers,
-            &body.peer_psks,
-        )?;
-    }
+    let mut errors: Vec<String> = Vec::new();
+    let mut state_dirty = false;
+
     if force_reconcile || manifest_advanced || ssh_changed {
         let (controller_wg_ips, cluster_node_wg_ips) =
             firewall_peer_sets(&body.wireguard_peers);
-        driver.apply_firewall(&FirewallSpec {
+        match driver.apply_firewall(&FirewallSpec {
             wireguard_port: state.wireguard_port,
             api_port: state.api_port,
             expose_api_port: state.expose_api_port,
@@ -297,35 +280,78 @@ fn apply_heartbeat_response(
             allow_breakglass_ssh: desired_ssh,
             controller_wg_ips,
             cluster_node_wg_ips,
-        })?;
+        }) {
+            Ok(()) => {
+                if ssh_changed {
+                    state.applied_allow_breakglass_ssh = Some(desired_ssh);
+                    state_dirty = true;
+                }
+            }
+            Err(err) => {
+                errors.push(format!("firewall reconcile failed: {err}"));
+            }
+        }
     }
 
-    // Commit state.json and manifest.json only AFTER OS reconciliation succeeds.
-    if manifest_advanced {
-        write_file_mode(
-            manifest_path,
-            &body.manifest.to_pretty_json()?,
-            0o644,
-        )?;
-    }
-    let mut state_dirty = false;
-    if psks_changed {
-        state.peer_psks = body.peer_psks;
-        state_dirty = true;
-    }
+    let policy_changed = body
+        .maintenance_policy
+        .as_ref()
+        .is_some_and(|p| state.applied_maintenance_policy.as_ref() != Some(p));
     if policy_changed {
-        state.applied_maintenance_policy = body.maintenance_policy;
-        state_dirty = true;
+        if let Some(policy) = &body.maintenance_policy {
+            match driver.configure_unattended_upgrades(policy) {
+                Ok(()) => {
+                    state.applied_maintenance_policy = body.maintenance_policy;
+                    state_dirty = true;
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "unattended-upgrades reconcile failed: {err}"
+                    ));
+                }
+            }
+        }
     }
-    if ssh_changed {
-        state.applied_allow_breakglass_ssh = Some(desired_ssh);
-        state_dirty = true;
+
+    if force_reconcile || manifest_advanced || psks_changed {
+        match driver.configure_wireguard(
+            state.wireguard_ip,
+            state.wireguard_prefix_len,
+            state.wireguard_port,
+            &state.wireguard_private_key,
+            &body.wireguard_peers,
+            &body.peer_psks,
+        ) {
+            Ok(()) => {
+                if psks_changed {
+                    state.peer_psks = body.peer_psks;
+                    state_dirty = true;
+                }
+            }
+            Err(err) => {
+                errors.push(format!("wireguard reconcile failed: {err}"));
+            }
+        }
     }
+
+    // Persist any successfully applied state fields immediately, and advance
+    // manifest.json only once ALL OS reconciliation steps succeed so any
+    // failed step is automatically retried on the next heartbeat.
     if state_dirty {
         write_file_mode(
             state_path,
             &serde_json::to_string_pretty(state)?,
             0o600,
+        )?;
+    }
+    if !errors.is_empty() {
+        anyhow::bail!("{}", errors.join("; "));
+    }
+    if manifest_advanced {
+        write_file_mode(
+            manifest_path,
+            &body.manifest.to_pretty_json()?,
+            0o644,
         )?;
     }
 
@@ -672,6 +698,98 @@ mod tests {
         assert_eq!(*driver.last_ssh_allowed.lock().unwrap(), Some(false));
         assert_eq!(state.applied_allow_breakglass_ssh, Some(false));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn firewall_ssh_policy_applies_even_when_wireguard_reconcile_fails() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-fw-indep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("manifest.json");
+        let state_path = tmp.join("state.json");
+        std::fs::write(
+            &manifest_path,
+            init.manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let peer_id = NodeId::new();
+        let mut next_psks = BTreeMap::new();
+        next_psks.insert(peer_id, "NEW_PSK".to_string());
+
+        let mut state = NodeStateFile {
+            node_id: init.bootstrap_bundle.node0_id.clone(),
+            hostname: "node1".into(),
+            role: NodeRole::Controller,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_prefix_len: 16,
+            wireguard_port: 51820,
+            wireguard_private_key: "PRIV".into(),
+            peer_psks: BTreeMap::new(),
+            applied_maintenance_policy: Some(cfg.maintenance),
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: true,
+            applied_allow_breakglass_ssh: Some(false),
+        };
+
+        // Emergency temporary unseal arrives alongside a PSK update while
+        // WireGuard reconciliation fails on the 1st heartbeat.
+        let mut unsealed_manifest = init.manifest.clone();
+        unsealed_manifest.bootstrap_cache.revision += 1;
+        unsealed_manifest.bootstrap_cache.ssh_sealed = true;
+        unsealed_manifest.bootstrap_cache.ssh_unsealed_until =
+            Some(Utc::now() + chrono::Duration::minutes(30));
+
+        let driver = CountingDriver::new(1);
+        let hb = || NodeHeartbeatResponse {
+            manifest: unsealed_manifest.clone(),
+            wireguard_peers: Vec::new(),
+            peer_psks: next_psks.clone(),
+            reboot_lease_granted: false,
+            reboot_lock_id: None,
+            maintenance_policy: None,
+        };
+
+        let res1 = apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            hb(),
+            false,
+        );
+        assert!(res1.is_err(), "wg failure must still surface for retry");
+        assert_eq!(
+            *driver.last_ssh_allowed.lock().unwrap(),
+            Some(true),
+            "emergency SSH unseal must apply even when wg syncconf fails"
+        );
+        assert_eq!(state.applied_allow_breakglass_ssh, Some(true));
+        assert!(
+            state.peer_psks.is_empty(),
+            "failed wg PSK delta must remain pending for retry"
+        );
+
+        // Next heartbeat retries WireGuard cleanly and commits the manifest.
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            hb(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.peer_psks, next_psks);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -42,6 +42,9 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
     let (csr_pem, node_key_pem) =
         generate_p384_csr(&bundle.hostname, &[], &[])?;
 
+    // Keep break-glass SSH open until join, k3s-agent install, AND `clud`
+    // service installation all succeed so a mid-join failure on a sealed
+    // cluster never locks the host out of SSH before `clud` is running.
     let mut peer_psks: BTreeMap<NodeId, String> = BTreeMap::new();
     configure_worker_network(
         &driver,
@@ -49,10 +52,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         &wg_kp.private_key_b64,
         &bundle.manifest.bootstrap_cache.wireguard_peers,
         &peer_psks,
-        bundle.manifest.bootstrap_cache.allow_breakglass_ssh_at(
-            bundle.keep_breakglass_ssh,
-            chrono::Utc::now(),
-        ),
+        true,
     )?;
 
     let capabilities = driver.collect_capabilities();
@@ -78,18 +78,13 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         info!("configured FIPS 203 ML-KEM-1024 WireGuard PSK with Cluster 0");
     }
 
-    let effective_ssh =
-        joined.manifest.bootstrap_cache.allow_breakglass_ssh_at(
-            bundle.keep_breakglass_ssh,
-            chrono::Utc::now(),
-        );
     configure_worker_network(
         &driver,
         &bundle,
         &wg_kp.private_key_b64,
         &joined.wireguard_peers,
         &peer_psks,
-        effective_ssh,
+        true,
     )?;
 
     persist_joined_node(
@@ -98,14 +93,14 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         &node_key_pem,
         &wg_kp.private_key_b64,
         peer_psks,
-        effective_ssh,
+        None,
     )?;
 
     wait_for_wg_k3s(&joined.k3s_server_url).await;
     if bundle.role != NodeRole::Worker {
         bail!(
-            "controller nodes must join via `clu node add --role controller \
-             --ssh <target>` (CSR ceremony)"
+            "controller nodes must join via `clu sudo -- clu node add \
+             --role controller --ssh <target>` (CSR ceremony)"
         );
     }
     install_k3s_agent(
@@ -115,6 +110,20 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         &joined.k3s_token,
     )?;
     install_clud_service(&driver)?;
+
+    // Apply the cluster's break-glass SSH seal policy ONLY AFTER k3s-agent
+    // and `clud` are installed and running.
+    let effective_ssh =
+        joined.manifest.bootstrap_cache.allow_breakglass_ssh_at(
+            bundle.keep_breakglass_ssh,
+            chrono::Utc::now(),
+        );
+    apply_worker_firewall(
+        &driver,
+        &bundle,
+        &joined.wireguard_peers,
+        effective_ssh,
+    )?;
 
     let _ = std::fs::remove_file(bundle_path);
     info!("node join complete");
@@ -137,6 +146,15 @@ fn configure_worker_network(
         peers,
         peer_psks,
     )?;
+    apply_worker_firewall(driver, bundle, peers, allow_breakglass_ssh)
+}
+
+fn apply_worker_firewall(
+    driver: &dyn OsDriver,
+    bundle: &NodeJoinBundle,
+    peers: &[ucloud_core::WireGuardPeer],
+    allow_breakglass_ssh: bool,
+) -> Result<()> {
     let (controller_wg_ips, cluster_node_wg_ips) = firewall_peer_sets(peers);
     driver.apply_firewall(&FirewallSpec {
         wireguard_port: bundle.wireguard_port,
@@ -155,7 +173,7 @@ fn persist_joined_node(
     node_key_pem: &str,
     wg_private_key: &str,
     peer_psks: BTreeMap<NodeId, String>,
-    applied_allow_breakglass_ssh: bool,
+    applied_allow_breakglass_ssh: Option<bool>,
 ) -> Result<()> {
     let node_dir = Path::new("/var/lib/ucloud/node");
     std::fs::create_dir_all(node_dir)?;
@@ -185,7 +203,7 @@ fn persist_joined_node(
         expose_api_port: None,
         expose_public_ingress: false,
         allow_breakglass_ssh: bundle.keep_breakglass_ssh,
-        applied_allow_breakglass_ssh: Some(applied_allow_breakglass_ssh),
+        applied_allow_breakglass_ssh,
     };
     write_file_mode(
         &node_dir.join("state.json"),
