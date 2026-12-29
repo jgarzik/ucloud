@@ -1,16 +1,23 @@
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, Input, Password, Select};
-use ucloud_core::{BootstrapDelivery, ClusterConfig};
+use ucloud_core::ClusterConfig;
 
-/// Runs the concise 6-prompt opinionated cluster configuration interview.
+use crate::net::allocate_auto_network;
+
+/// Runs the streamlined 4-prompt offline Org Root configuration interview.
+///
+/// Decoupled from server provisioning: no Node 0 IP is required here, and
+/// non-overlapping private CIDRs (`10.<64..=254>.0.0/16`) are auto-allocated
+/// to avoid collisions across multiple clouds (`home`, `work`, etc.) and
+/// active workstation routes.
 pub fn run_interview(
     advanced: bool,
 ) -> Result<(ClusterConfig, Option<String>)> {
-    println!("Ulti-cloud cluster configuration interview");
+    println!("Ulti-cloud Org Root initialization (100% offline)");
     println!("Press Enter to accept opinionated defaults.\n");
 
     let org_name: String = Input::new()
-        .with_prompt("1. Organization name (DNS-safe, e.g. acme)")
+        .with_prompt("1. Organization name (DNS-safe, e.g. home, work, acme)")
         .default("ucloud".to_string())
         .interact_text()?;
 
@@ -21,46 +28,19 @@ pub fn run_interview(
         .default(default_user)
         .interact_text()?;
 
-    let endpoint: String = Input::new()
-        .with_prompt("3. Cluster 0 Node 0 IP or hostname")
-        .default("192.168.77.10".to_string())
-        .interact_text()?;
-
-    let deliveries = [
-        "cloud-init (cloud VMs / KVM / Proxmox)",
-        "autoinstall (bare-metal Ubuntu ISO / PXE)",
-        "script (standalone Ubuntu 24.04 LTS bash script)",
-        "ssh (push directly to existing Ubuntu host)",
-    ];
-    let delivery_idx = Select::new()
-        .with_prompt("   Bootstrap delivery format")
-        .items(deliveries)
-        .default(0)
-        .interact()?;
-    let delivery = match delivery_idx {
-        1 => BootstrapDelivery::Autoinstall,
-        2 => BootstrapDelivery::Script,
-        3 => BootstrapDelivery::Ssh,
-        _ => BootstrapDelivery::CloudInit,
-    };
-
-    let mut cfg =
-        ClusterConfig::with_defaults(org_name, admin_username, endpoint);
-    cfg.node0.delivery = delivery;
-
-    let wg_cidr: String = Input::new()
-        .with_prompt("4. WireGuard private overlay CIDR")
-        .default(cfg.network.wireguard_cidr.to_string())
-        .interact_text()?;
-    cfg.network.wireguard_cidr =
-        wg_cidr.parse().context("invalid WireGuard CIDR")?;
+    let mut cfg = ClusterConfig::with_defaults(org_name, admin_username, "");
+    cfg.network = allocate_auto_network()?;
+    println!(
+        "   Auto-allocated private network: {}",
+        cfg.network.supernet_summary()
+    );
 
     let recovery_modes = [
         "Passphrase-encrypted offline recovery kit (Recommended)",
         "Shamir M-of-N split shares (e.g. 2-of-3 quorum)",
     ];
     let rec_idx = Select::new()
-        .with_prompt("5. Offline Org Root CA recovery protection")
+        .with_prompt("3. Offline Org Root CA recovery protection")
         .items(recovery_modes)
         .default(0)
         .interact()?;
@@ -86,7 +66,7 @@ pub fn run_interview(
     };
 
     let window: String = Input::new()
-        .with_prompt("6. Autonomous Ubuntu maintenance window (UTC)")
+        .with_prompt("4. Autonomous Ubuntu maintenance window (UTC)")
         .default(cfg.maintenance.window_utc.clone())
         .interact_text()?;
     cfg.maintenance.window_utc = window;
@@ -100,10 +80,12 @@ pub fn run_interview(
 }
 
 fn prompt_advanced(cfg: &mut ClusterConfig) -> Result<()> {
-    cfg.node0.hostname = Input::new()
-        .with_prompt("Node 0 hostname")
-        .default(cfg.node0.hostname.clone())
+    let wg_cidr: String = Input::new()
+        .with_prompt("WireGuard private overlay CIDR")
+        .default(cfg.network.wireguard_cidr.to_string())
         .interact_text()?;
+    cfg.network.wireguard_cidr =
+        wg_cidr.parse().context("invalid WireGuard CIDR")?;
 
     let pod_cidr: String = Input::new()
         .with_prompt("k3s Pod CIDR")
@@ -117,6 +99,20 @@ fn prompt_advanced(cfg: &mut ClusterConfig) -> Result<()> {
         .interact_text()?;
     cfg.network.service_cidr =
         svc_cidr.parse().context("invalid Service CIDR")?;
+
+    cfg.node0.hostname = Input::new()
+        .with_prompt("Node 0 hostname")
+        .default(cfg.node0.hostname.clone())
+        .interact_text()?;
+
+    let endpoint: String = Input::new()
+        .with_prompt(
+            "Optional Node 0 IP/hostname (blank = decide at bootstrap)",
+        )
+        .allow_empty(true)
+        .default(cfg.node0.endpoint.clone())
+        .interact_text()?;
+    cfg.node0.endpoint = endpoint.trim().to_string();
 
     cfg.pki.user_cert_ttl_days = Input::new()
         .with_prompt("User certificate TTL (days)")

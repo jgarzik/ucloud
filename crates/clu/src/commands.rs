@@ -34,6 +34,7 @@ use crate::context::{
     set_active_context, write_mode,
 };
 use crate::interview::run_interview;
+use crate::net::allocate_auto_network;
 use crate::vault::{
     confirm_mnemonic_quiz, org_root_path, save_local_org_root, LocalOrgRoot,
 };
@@ -55,7 +56,16 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
         Some(path) => {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            let cfg = ClusterConfig::from_toml(&raw)?;
+            let mut cfg = ClusterConfig::from_toml(&raw)?;
+            // If the preseed omitted `[network]`, auto-allocate a fresh
+            // non-overlapping supernet rather than colliding on static defaults.
+            let has_explicit_network = toml::from_str::<toml::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("network").cloned())
+                .is_some();
+            if !has_explicit_network {
+                cfg.network = allocate_auto_network()?;
+            }
             let pass = resolve_preseed_passphrase(&cfg, opts.passphrase)?;
             (cfg, pass)
         }
@@ -170,6 +180,7 @@ fn run_init_stage1(
         "  Crypto suite:  {}",
         artifacts.recovery_kit.root_public_key.suite
     );
+    println!("  Network:       {}", cfg.network.supernet_summary());
     println!("  Local root:    {}", root_store_path.display());
     println!("  Output dir:    {}", out_dir.display());
     if cfg.node0.ssh_pubkey.is_none() {
@@ -199,15 +210,18 @@ fn run_init_stage1(
 
     println!(
         "Stage 1 cloud-init.yaml contains ZERO secrets and can be pasted into \
-         OVH, AWS, Hetzner, or KVM for one or many servers at once."
+         OVH, AWS, Hetzner, or KVM for one or many servers at once (optional \
+         when bootstrapping plain Ubuntu 24.04 hosts over SSH)."
     );
+    let target_host = if cfg.node0.endpoint.is_empty() {
+        "<server-ip>"
+    } else {
+        cfg.node0.endpoint.as_str()
+    };
     println!(
-        "Next: install Ubuntu 24.04 LTS with `{}/cloud-init.yaml`, then run:\n  \
-         clu bootstrap --org {} --ssh {}@{}",
-        out_dir.display(),
-        cfg.org_name,
-        cfg.node0.ssh_user,
-        cfg.node0.endpoint
+        "Next: when you have an Ubuntu 24.04 LTS server ready, run:\n  \
+         clu bootstrap --org {} --ssh {}@{target_host}",
+        cfg.org_name, cfg.node0.ssh_user
     );
     Ok(())
 }

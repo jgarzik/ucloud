@@ -564,3 +564,76 @@ fn verify_maintenance_cli(admin_cfg: &Path, endpoint: &str) {
         "clu maintenance resume",
     );
 }
+
+#[test]
+fn clu_init_multi_org_offline_auto_allocates_disjoint_cidrs() {
+    let work = TempDir::new().unwrap();
+    let cfg_dir = work.path().join("cfg");
+
+    let home_toml = work.path().join("home.toml");
+    std::fs::write(
+        &home_toml,
+        "org_name = \"home\"\nadmin_username = \"alice\"\n",
+    )
+    .unwrap();
+    let work_toml = work.path().join("work.toml");
+    std::fs::write(
+        &work_toml,
+        "org_name = \"work\"\nadmin_username = \"alice\"\n",
+    )
+    .unwrap();
+
+    let out_home = run_clu(
+        &cfg_dir,
+        &[
+            "init",
+            "--config",
+            home_toml.to_str().unwrap(),
+            "--passphrase",
+            "home-passphrase-1234",
+        ],
+    );
+    assert_ok(&out_home, "clu init home");
+
+    let out_work = run_clu(
+        &cfg_dir,
+        &[
+            "init",
+            "--config",
+            work_toml.to_str().unwrap(),
+            "--passphrase",
+            "work-passphrase-1234",
+        ],
+    );
+    assert_ok(&out_work, "clu init work");
+
+    let home_cfg = ClusterConfig::from_toml(
+        &std::fs::read_to_string(
+            cfg_dir.join("init").join("home").join("ucloud.toml"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let work_cfg = ClusterConfig::from_toml(
+        &std::fs::read_to_string(
+            cfg_dir.join("init").join("work").join("ucloud.toml"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(home_cfg.node0.endpoint, "");
+    assert_eq!(work_cfg.node0.endpoint, "");
+    assert_eq!(home_cfg.network.wireguard_cidr.prefix_len(), 20);
+    assert_eq!(home_cfg.network.service_cidr.prefix_len(), 20);
+    assert_eq!(home_cfg.network.pod_cidr.prefix_len(), 17);
+
+    for a in home_cfg.network.cidrs() {
+        for b in work_cfg.network.cidrs() {
+            assert!(
+                !ucloud_core::cidrs_overlap(a, b),
+                "expected disjoint home ({a}) and work ({b}) CIDRs"
+            );
+        }
+    }
+}

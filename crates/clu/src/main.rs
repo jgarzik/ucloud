@@ -4,6 +4,7 @@ mod client;
 mod commands;
 mod context;
 mod interview;
+mod net;
 mod vault;
 mod wg;
 

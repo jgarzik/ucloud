@@ -5,9 +5,10 @@ pub mod model;
 pub mod rbac;
 
 pub use config::{
-    validate_dns_label, validate_domain_name, validate_wg_endpoint,
-    BootstrapDelivery, ClusterConfig, HaMode, HostOs, MaintenancePolicy,
-    NetworkConfig, Node0Config, PkiPolicy, StorageConfig, UserQuotaDefaults,
+    cidrs_overlap, validate_dns_label, validate_domain_name,
+    validate_wg_endpoint, BootstrapDelivery, ClusterConfig, HaMode, HostOs,
+    MaintenancePolicy, NetworkConfig, Node0Config, PkiPolicy, StorageConfig,
+    UserQuotaDefaults, AUTO_SUPERNET_MAX_OCTET, AUTO_SUPERNET_MIN_OCTET,
 };
 pub use error::CoreError;
 pub use ids::{ClusterId, NetworkId, NodeId, OrgId, PrincipalId};

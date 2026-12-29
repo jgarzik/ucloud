@@ -31,6 +31,7 @@ pub enum HostOs {
 
 /// Opinionated storage engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StorageConfig {
     pub phase1_local_path: bool,
     pub distributed_block_engine: String,
@@ -49,8 +50,17 @@ impl Default for StorageConfig {
     }
 }
 
+/// Inclusive range of second octets in `10.<x>.0.0/16` reserved for automatic
+/// per-organization supernet allocation (avoids common `10.0..63`, `172.16..31`,
+/// and `192.168` corporate/home LAN ranges).
+pub const AUTO_SUPERNET_MIN_OCTET: u8 = 64;
+pub const AUTO_SUPERNET_MAX_OCTET: u8 = 254;
+const AUTO_SUPERNET_SLOTS: u64 =
+    (AUTO_SUPERNET_MAX_OCTET - AUTO_SUPERNET_MIN_OCTET) as u64 + 1;
+
 /// Network CIDR allocations for WireGuard and k3s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NetworkConfig {
     pub wireguard_cidr: Ipv4Net,
     pub wireguard_port: u16,
@@ -58,7 +68,6 @@ pub struct NetworkConfig {
     pub service_cidr: Ipv4Net,
     pub api_port: u16,
     pub expose_external_api: bool,
-    #[serde(default)]
     pub expose_public_ingress: bool,
 }
 
@@ -76,8 +85,102 @@ impl Default for NetworkConfig {
     }
 }
 
+impl NetworkConfig {
+    /// Carves a single contiguous `10.<octet>.0.0/16` supernet into non-overlapping
+    /// WireGuard (`/20`, 4,094 peers), Service (`/20`, 4,094 services), and Pod
+    /// (`/17`, 128 nodes x `/24`) subnets, leaving `/19` + `/18` for future growth.
+    pub fn from_supernet_octet(second_octet: u8) -> Self {
+        let wg =
+            Ipv4Net::new(std::net::Ipv4Addr::new(10, second_octet, 0, 0), 20)
+                .expect("valid /20");
+        let svc =
+            Ipv4Net::new(std::net::Ipv4Addr::new(10, second_octet, 16, 0), 20)
+                .expect("valid /20");
+        let pod = Ipv4Net::new(
+            std::net::Ipv4Addr::new(10, second_octet, 128, 0),
+            17,
+        )
+        .expect("valid /17");
+        Self {
+            wireguard_cidr: wg,
+            pod_cidr: pod,
+            service_cidr: svc,
+            ..Self::default()
+        }
+    }
+
+    /// Allocates a `10.<64..=254>.0.0/16` supernet starting from `seed` that does
+    /// not overlap any network in `avoid`.
+    pub fn allocate_non_overlapping(
+        avoid: &[Ipv4Net],
+        seed: u64,
+    ) -> Result<Self, CoreError> {
+        let start = seed % AUTO_SUPERNET_SLOTS;
+        for offset in 0..AUTO_SUPERNET_SLOTS {
+            let slot = (start + offset) % AUTO_SUPERNET_SLOTS;
+            let octet =
+                AUTO_SUPERNET_MIN_OCTET + u8::try_from(slot).unwrap_or(0);
+            let supernet =
+                Ipv4Net::new(std::net::Ipv4Addr::new(10, octet, 0, 0), 16)
+                    .expect("valid /16");
+            if !avoid.iter().any(|&used| cidrs_overlap(supernet, used)) {
+                return Ok(Self::from_supernet_octet(octet));
+            }
+        }
+        // Fallback: if all full /16 supernets have partial overlap, accept any
+        // octet whose three active subnets (WG, Services, Pods) are all clear.
+        for offset in 0..AUTO_SUPERNET_SLOTS {
+            let slot = (start + offset) % AUTO_SUPERNET_SLOTS;
+            let octet =
+                AUTO_SUPERNET_MIN_OCTET + u8::try_from(slot).unwrap_or(0);
+            let candidate = Self::from_supernet_octet(octet);
+            if !candidate
+                .cidrs()
+                .iter()
+                .any(|&c| avoid.iter().any(|&used| cidrs_overlap(c, used)))
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(CoreError::InvalidConfig(
+            "no non-overlapping 10.64..254.0.0/16 supernet available; pass \
+             explicit CIDRs via `--advanced` or `--config`"
+                .to_string(),
+        ))
+    }
+
+    /// Returns `[wireguard_cidr, service_cidr, pod_cidr]`.
+    pub fn cidrs(&self) -> [Ipv4Net; 3] {
+        [self.wireguard_cidr, self.service_cidr, self.pod_cidr]
+    }
+
+    /// Compact human-readable summary of the allocated network CIDRs.
+    pub fn supernet_summary(&self) -> String {
+        let wg = self.wireguard_cidr.network().octets();
+        let svc = self.service_cidr.network().octets();
+        let pod = self.pod_cidr.network().octets();
+        if wg[0] == 10
+            && svc[0] == 10
+            && pod[0] == 10
+            && wg[1] == svc[1]
+            && wg[1] == pod[1]
+        {
+            format!(
+                "10.{}.0.0/16 (wg {}, svc {}, pod {})",
+                wg[1], self.wireguard_cidr, self.service_cidr, self.pod_cidr
+            )
+        } else {
+            format!(
+                "wg {}, svc {}, pod {}",
+                self.wireguard_cidr, self.service_cidr, self.pod_cidr
+            )
+        }
+    }
+}
+
 /// PKI and certificate lifetime policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PkiPolicy {
     pub root_ca_ttl_days: u32,
     pub intermediate_ca_ttl_days: u32,
@@ -104,6 +207,7 @@ impl Default for PkiPolicy {
 
 /// Autonomous OS and cluster maintenance window policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MaintenancePolicy {
     pub unattended_upgrades: bool,
     pub auto_reboot: bool,
@@ -169,6 +273,7 @@ fn parse_hhmm(raw: &str) -> Option<u32> {
 
 /// Default per-user Kubernetes resource quota applied to user namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UserQuotaDefaults {
     pub cpu_requests: String,
     pub cpu_limits: String,
@@ -214,13 +319,13 @@ impl std::fmt::Display for HaMode {
 
 /// Initial Cluster 0 controller node parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Node0Config {
     pub hostname: String,
     pub endpoint: String,
     pub ssh_user: String,
     /// Optional SSH public key to inject in Stage-1 cloud-init. Leave unset
     /// on OVH/AWS/Hetzner where the vendor injects your SSH key into `ubuntu`.
-    #[serde(default)]
     pub ssh_pubkey: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub delivery: BootstrapDelivery,
@@ -231,7 +336,7 @@ impl Default for Node0Config {
     fn default() -> Self {
         Self {
             hostname: "node1".to_string(),
-            endpoint: "192.168.77.10".to_string(),
+            endpoint: String::new(),
             ssh_user: "ubuntu".to_string(),
             ssh_pubkey: None,
             keep_breakglass_ssh: true,
@@ -241,19 +346,32 @@ impl Default for Node0Config {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Top-level TOML configuration / `--config` preseed for `clu init`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfig {
     pub org_name: String,
+    #[serde(default)]
     pub org_domain: String,
     pub admin_username: String,
+    #[serde(default)]
     pub admin_email: Option<String>,
+    #[serde(default)]
     pub node0: Node0Config,
+    #[serde(default)]
     pub network: NetworkConfig,
+    #[serde(default)]
     pub pki: PkiPolicy,
+    #[serde(default)]
     pub maintenance: MaintenancePolicy,
+    #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
     pub user_quotas: UserQuotaDefaults,
+    #[serde(default = "default_true")]
     pub deploy_cert_manager: bool,
 }
 
@@ -284,8 +402,11 @@ impl ClusterConfig {
     }
 
     pub fn from_toml(raw: &str) -> Result<Self, CoreError> {
-        let cfg: Self = toml::from_str(raw)
+        let mut cfg: Self = toml::from_str(raw)
             .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+        if cfg.org_domain.trim().is_empty() {
+            cfg.org_domain = format!("{}.ucloud", cfg.org_name);
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -406,9 +527,9 @@ pub fn validate_dns_label(value: &str, field: &str) -> Result<(), CoreError> {
 
 fn validate_endpoint(endpoint: &str) -> Result<(), CoreError> {
     if endpoint.trim().is_empty() {
-        return Err(CoreError::InvalidConfig(
-            "node0.endpoint cannot be empty".to_string(),
-        ));
+        // Endpoint may be left blank during offline `clu init` and resolved
+        // later when bootstrapping Node 0 via `clu bootstrap --ssh ...`.
+        return Ok(());
     }
     if endpoint.parse::<IpAddr>().is_ok() {
         return Ok(());
@@ -451,7 +572,8 @@ fn validate_cidrs(net: &NetworkConfig) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn cidrs_overlap(a: Ipv4Net, b: Ipv4Net) -> bool {
+/// Returns `true` when two IPv4 CIDRs share at least one address.
+pub fn cidrs_overlap(a: Ipv4Net, b: Ipv4Net) -> bool {
     a.contains(&b.network()) || b.contains(&a.network())
 }
 
@@ -587,5 +709,36 @@ mod tests {
             validate_wg_endpoint("192.168.77.10:51820\nPreUp = id").is_err()
         );
         assert!(validate_wg_endpoint("192.168.77.10:0").is_err());
+    }
+
+    #[test]
+    fn minimal_toml_fills_defaults_and_allows_empty_endpoint() {
+        let cfg = ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.org_domain, "home.ucloud");
+        assert_eq!(cfg.node0.endpoint, "");
+        assert!(cfg.deploy_cert_manager);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn auto_allocator_carves_disjoint_supernet_avoiding_existing() {
+        let first = NetworkConfig::allocate_non_overlapping(&[], 0).unwrap();
+        assert_eq!(first.wireguard_cidr.to_string(), "10.64.0.0/20");
+        assert_eq!(first.service_cidr.to_string(), "10.64.16.0/20");
+        assert_eq!(first.pod_cidr.to_string(), "10.64.128.0/17");
+        assert!(first.supernet_summary().starts_with("10.64.0.0/16"));
+
+        let second =
+            NetworkConfig::allocate_non_overlapping(&first.cidrs(), 0)
+                .unwrap();
+        assert_eq!(second.wireguard_cidr.to_string(), "10.65.0.0/20");
+        for a in first.cidrs() {
+            for b in second.cidrs() {
+                assert!(!cidrs_overlap(a, b));
+            }
+        }
     }
 }

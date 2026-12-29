@@ -167,11 +167,11 @@ fn resolve_bootstrap_config(
         cfg.node0.endpoint = strip_port(ep).to_string();
     } else {
         let ext_host = extract_ssh_host(&opts.ssh.target);
-        if !ext_host.is_empty()
-            && ext_host != "127.0.0.1"
-            && ext_host != "localhost"
-            && cfg.node0.endpoint == "192.168.77.10"
-        {
+        let adopt_ssh_host = cfg.node0.endpoint.is_empty()
+            || (cfg.node0.endpoint == "192.168.77.10"
+                && ext_host != "127.0.0.1"
+                && ext_host != "localhost");
+        if !ext_host.is_empty() && adopt_ssh_host {
             cfg.node0.endpoint = ext_host;
         }
     }
