@@ -1,6 +1,7 @@
 //! `clu sudo` — Just-In-Time privilege elevation with `tmpfs` credential
 //! isolation, signal-safe cleanup, and instant server-side revocation.
 
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -16,12 +17,19 @@ use ucloud_api::{
     EnrollElevationFactorRequest, ListElevationLeasesResponse, RevokeResponse,
     DEFAULT_ELEVATION_CMD_TTL_SECS, DEFAULT_ELEVATION_SHELL_TTL_SECS,
 };
-use ucloud_core::{parse_duration_secs, ElevationFactorKind, Role};
+use ucloud_core::{
+    parse_duration_secs, ClusterStatus, ElevationFactorKind, Role,
+};
 use ucloud_pki::generate_p384_csr;
 use zeroize::Zeroizing;
 
 use crate::client::CluClient;
 use crate::context::{load_active_context, write_mode};
+use crate::sudo_cache::{
+    current_euid, load_matching_slot, sweep_stale_slots,
+    verified_tmpfs_cache_root, wipe_cache_slot_dir, wipe_org_cache_slots,
+    write_cache_slot, CachedLeaseMeta, CachedLeaseSlot, SessionBinding,
+};
 use crate::vault::secure_delete_file;
 
 pub const ENV_ELEVATION_CERT: &str = "UCLOUD_ELEVATION_CERT";
@@ -82,6 +90,7 @@ pub struct SudoOpts {
     pub reason: Option<String>,
     pub factor: Option<ElevationFactorKind>,
     pub passphrase_fd: Option<u32>,
+    pub no_cache: bool,
 }
 
 /// Enrolls a step-up elevation factor (`passphrase` or `totp`) for the active
@@ -231,8 +240,25 @@ pub async fn cmd_sudo_status(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let org_name = ctx.meta.org_name.clone();
+    let username = ctx.meta.username.clone();
+    let effective_ep = endpoint
+        .clone()
+        .or_else(|| ctx.meta.endpoint_override.clone());
     let active_env = active_elevation_for_org(&org_name);
     let client = CluClient::connect(ctx, endpoint.clone()).await?;
+    sweep_and_revoke_dead_sessions(&client, &org_name).await;
+    let cached_slot = current_euid()
+        .and_then(verified_tmpfs_cache_root)
+        .zip(SessionBinding::capture_current())
+        .and_then(|(root, binding)| {
+            load_matching_slot(
+                &root,
+                &binding,
+                &org_name,
+                &username,
+                effective_ep.as_deref(),
+            )
+        });
     let (auth, leases, env_expired) = match (
         client
             .get_json::<ElevationAuthStatusResponse>("/v1/elevation/auth")
@@ -284,6 +310,7 @@ pub async fn cmd_sudo_status(
     } else {
         println!("Current shell:  standing (non-admin)");
     }
+    print_terminal_cache_status(cached_slot, &leases);
     if leases.leases.is_empty() {
         println!("Active leases:  none");
     } else {
@@ -300,6 +327,36 @@ pub async fn cmd_sudo_status(
         }
     }
     Ok(())
+}
+
+fn print_terminal_cache_status(
+    cached_slot: Option<CachedLeaseSlot>,
+    leases: &ListElevationLeasesResponse,
+) {
+    let Some(slot) = cached_slot else {
+        println!("Terminal cache: none");
+        return;
+    };
+    let server_active = leases
+        .leases
+        .iter()
+        .any(|l| l.lease_id == slot.meta.lease_id);
+    if server_active {
+        let rem = (slot.meta.expires_at - chrono::Utc::now())
+            .num_seconds()
+            .max(0);
+        println!(
+            "Terminal cache: ACTIVE (lease `{}`, role `{}`, {}m {:02}s \
+             remaining — run `clu sudo -k` to drop)",
+            slot.meta.lease_id,
+            slot.meta.role,
+            rem / 60,
+            rem % 60
+        );
+    } else {
+        wipe_cache_slot_dir(&slot.dir);
+        println!("Terminal cache: none");
+    }
 }
 
 /// Immediately revokes an active elevation lease (or all leases owned by this
@@ -322,23 +379,16 @@ pub async fn cmd_sudo_drop(
         CluClient::connect_standing(ctx, endpoint.clone()).await?
     };
 
-    let targets: Vec<String> = if let Some(id) = lease_id.clone() {
-        vec![id]
-    } else if let Some(env) = &active_env {
-        vec![env.lease_id.clone()]
-    } else {
-        let list: ListElevationLeasesResponse =
-            client.get_json("/v1/elevation/leases").await?;
-        list.leases
-            .into_iter()
-            .filter(|l| l.username == client.ctx.meta.username)
-            .map(|l| l.lease_id)
-            .collect()
-    };
+    // Always wipe local tmpfs credentials (both ambient shell and per-terminal
+    // cache slots) FIRST so an offline controller or network error can never
+    // leave elevated credentials sitting in tmpfs.
+    let wiped_cached_leases = current_euid()
+        .and_then(verified_tmpfs_cache_root)
+        .map(|root| {
+            wipe_org_cache_slots(&root, &org_name, lease_id.as_deref())
+        })
+        .unwrap_or_default();
 
-    // Always wipe local tmpfs credentials FIRST when dropping the current
-    // shell's lease so an offline controller or network error can never leave
-    // stale elevated credentials sitting in tmpfs.
     let dropping_current = active_env.as_ref().is_some_and(|env| {
         lease_id.as_deref().is_none_or(|id| id == env.lease_id)
     });
@@ -350,51 +400,45 @@ pub async fn cmd_sudo_drop(
         }
     }
 
+    let mut targets = BTreeSet::new();
+    if let Some(id) = lease_id {
+        targets.insert(id);
+    } else {
+        if let Some(env) = &active_env {
+            if !env.lease_id.is_empty() {
+                targets.insert(env.lease_id.clone());
+            }
+        }
+        for id in wiped_cached_leases {
+            targets.insert(id);
+        }
+        if let Ok(list) = client
+            .get_json::<ListElevationLeasesResponse>("/v1/elevation/leases")
+            .await
+        {
+            for l in list.leases {
+                if l.username == client.ctx.meta.username {
+                    targets.insert(l.lease_id);
+                }
+            }
+        }
+    }
+
     if targets.is_empty() {
         println!("No active elevation leases to drop.");
         return Ok(());
     }
     let mut errors: Vec<String> = Vec::new();
     for id in &targets {
-        let path = format!("/v1/elevation/leases/{id}/revoke");
-        match client.post_empty::<RevokeResponse>(&path).await {
-            Ok(resp) => {
-                println!("Dropped elevation lease `{}`.", resp.target);
-            }
-            Err(err) if client.is_elevated() => {
-                match load_active_context(Some(&org_name)) {
-                    Ok(standing_ctx) => {
-                        match CluClient::connect_standing(
-                            standing_ctx,
-                            endpoint.clone(),
-                        )
-                        .await
-                        {
-                            Ok(standing) => {
-                                match standing
-                                    .post_empty::<RevokeResponse>(&path)
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        println!(
-                                            "Dropped elevation lease `{}`.",
-                                            resp.target
-                                        );
-                                    }
-                                    Err(e2) => errors.push(format!(
-                                        "{id}: {e2} (after {err})"
-                                    )),
-                                }
-                            }
-                            Err(e2) => errors
-                                .push(format!("{id}: {e2} (after {err})")),
-                        }
-                    }
-                    Err(e2) => {
-                        errors.push(format!("{id}: {e2} (after {err})"));
-                    }
-                }
-            }
+        match revoke_lease_with_fallback(
+            &client,
+            &org_name,
+            endpoint.clone(),
+            id,
+        )
+        .await
+        {
+            Ok(target) => println!("Dropped elevation lease `{target}`."),
             Err(err) => errors.push(format!("{id}: {err}")),
         }
     }
@@ -407,27 +451,112 @@ pub async fn cmd_sudo_drop(
     Ok(())
 }
 
-/// Runs a single command with an isolated ephemeral elevation lease (`5m`
-/// default ceiling) and immediately revokes + wipes credentials on exit or
-/// termination signal.
+async fn revoke_lease_with_fallback(
+    client: &CluClient,
+    org_name: &str,
+    endpoint: Option<String>,
+    id: &str,
+) -> Result<String> {
+    let path = format!("/v1/elevation/leases/{id}/revoke");
+    match client.post_empty::<RevokeResponse>(&path).await {
+        Ok(resp) => Ok(resp.target),
+        Err(err) if client.is_elevated() => {
+            let standing_ctx = load_active_context(Some(org_name))
+                .with_context(|| format!("after {err}"))?;
+            let standing = CluClient::connect_standing(standing_ctx, endpoint)
+                .await
+                .with_context(|| format!("after {err}"))?;
+            let resp = standing
+                .post_empty::<RevokeResponse>(&path)
+                .await
+                .with_context(|| format!("after {err}"))?;
+            Ok(resp.target)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Runs a command under a short-lived elevated lease (`5m` default).
+///
+/// For interactive terminal sessions with a verified `tmpfs` mount, caches the
+/// lease strictly per `(org, uid, boot_id, tty_nr, sid, sid_starttime, ssh)`
+/// for its non-sliding TTL so consecutive `clu sudo -- <cmd>` commands within
+/// the window do not re-prompt. Automatically drops on TTL expiry, `clu sudo -k`,
+/// `SIGHUP` (terminal disconnect), session leader exit, or server-side
+/// revocation. Non-interactive / headless / `--no-cache` invocations always
+/// revoke immediately on exit.
 pub async fn cmd_sudo_exec(opts: SudoOpts, command: &[String]) -> Result<i32> {
     if command.is_empty() {
         bail!("provide a command after `--` (e.g. `clu sudo -- kubectl ...`)");
     }
-    let ttl_secs = match &opts.ttl {
-        Some(raw) => parse_duration_secs(raw)?,
-        None => DEFAULT_ELEVATION_CMD_TTL_SECS,
+    let requested_ttl = match &opts.ttl {
+        Some(raw) => Some(parse_duration_secs(raw)?),
+        None => None,
     };
-    let session = acquire_elevation_session(&opts, ttl_secs).await?;
+    let ttl_secs = requested_ttl.unwrap_or(DEFAULT_ELEVATION_CMD_TTL_SECS);
 
+    let ctx = load_active_context(opts.org.as_deref())?;
+    let org_name = ctx.meta.org_name.clone();
+    let username = ctx.meta.username.clone();
+    let effective_ep = opts
+        .endpoint
+        .clone()
+        .or_else(|| ctx.meta.endpoint_override.clone());
+
+    // Inside an active `clu sudo shell`, reuse the ambient elevated session
+    // directly when it covers the requested role and no fresh auth is asked.
+    if let Some(code) = try_exec_with_ambient_shell(
+        &opts,
+        &org_name,
+        command,
+        requested_ttl.is_some(),
+    )
+    .await?
+    {
+        return Ok(code);
+    }
+
+    let standing_client =
+        CluClient::connect_standing(ctx, opts.endpoint.clone()).await?;
+    sweep_and_revoke_dead_sessions(&standing_client, &org_name).await;
+
+    let non_interactive =
+        read_non_interactive_passphrase(opts.passphrase_fd)?.is_some();
+    let cache_target = if !opts.no_cache && !non_interactive {
+        SessionBinding::capture_current().and_then(|binding| {
+            verified_tmpfs_cache_root(binding.uid).map(|root| (root, binding))
+        })
+    } else {
+        None
+    };
+
+    if let Some((cache_root, binding)) = cache_target {
+        return exec_with_session_cache(
+            &standing_client,
+            &opts,
+            &cache_root,
+            &binding,
+            &org_name,
+            &username,
+            effective_ep,
+            requested_ttl,
+            ttl_secs,
+            command,
+        )
+        .await;
+    }
+
+    // Strict one-shot fallback (non-interactive automation, headless/no-TTY,
+    // `--no-cache`, or no verified tmpfs mount): always revoke on exit.
+    let session = acquire_elevation_session(&opts, ttl_secs).await?;
     let lease_id = session.lease.lease_id.clone();
     let exp_hhmmss = session.lease.expires_at.format("%H:%M:%S UTC");
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..]);
     apply_elevation_env(&mut cmd, &session, opts.endpoint.as_deref());
 
-    let exit_code =
-        run_child_with_signal_cleanup(cmd, &command[0], &session).await;
+    let (exit_code, _) =
+        run_child_with_signal_cleanup(cmd, &command[0]).await?;
     if let Err(err) = session.revoke_and_cleanup().await {
         eprintln!(
             "Warning: wiped local tmpfs credentials, but failed to revoke \
@@ -435,7 +564,212 @@ pub async fn cmd_sudo_exec(opts: SudoOpts, command: &[String]) -> Result<i32> {
              remains active until {exp_hhmmss} unless dropped via `clu sudo -k`."
         );
     }
-    exit_code
+    Ok(exit_code)
+}
+
+async fn try_exec_with_ambient_shell(
+    opts: &SudoOpts,
+    org_name: &str,
+    command: &[String],
+    explicit_ttl: bool,
+) -> Result<Option<i32>> {
+    if opts.no_cache || explicit_ttl || opts.factor.is_some() {
+        return Ok(None);
+    }
+    let Some(ambient) = active_elevation_for_org(org_name) else {
+        return Ok(None);
+    };
+    let role_ok = opts.role.is_none_or(|req| {
+        ambient.role.parse::<Role>().is_ok_and(|cur| cur >= req)
+    });
+    if !role_ok {
+        return Ok(None);
+    }
+    let ctx = load_active_context(Some(org_name))?;
+    let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;
+    if !client.is_elevated()
+        || client
+            .get_json::<ClusterStatus>("/v1/status")
+            .await
+            .is_err()
+    {
+        return Ok(None);
+    }
+    let mut cmd = TokioCommand::new(&command[0]);
+    cmd.args(&command[1..]);
+    let (code, _) = run_child_with_signal_cleanup(cmd, &command[0]).await?;
+    Ok(Some(code))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exec_with_session_cache(
+    standing_client: &CluClient,
+    opts: &SudoOpts,
+    cache_root: &Path,
+    binding: &SessionBinding,
+    org_name: &str,
+    username: &str,
+    effective_ep: Option<String>,
+    requested_ttl: Option<u64>,
+    ttl_secs: u64,
+    command: &[String],
+) -> Result<i32> {
+    if let Some(slot) = load_matching_slot(
+        cache_root,
+        binding,
+        org_name,
+        username,
+        effective_ep.as_deref(),
+    ) {
+        let remaining = (slot.meta.expires_at - chrono::Utc::now())
+            .num_seconds()
+            .max(0);
+        let ttl_ok = requested_ttl.is_none_or(|req| {
+            i64::try_from(req).unwrap_or(i64::MAX) <= remaining
+        });
+        let role_ok = opts.role.is_none_or(|r| slot.meta.role >= r);
+        let factor_ok = opts.factor.is_none();
+
+        if ttl_ok && role_ok && factor_ok {
+            if verify_cached_slot_live(standing_client, &slot).await {
+                return run_cmd_with_cached_slot(
+                    standing_client,
+                    &slot,
+                    opts.endpoint.as_deref(),
+                    command,
+                )
+                .await;
+            }
+            wipe_cache_slot_dir(&slot.dir);
+        } else {
+            // Upgrading role, extending TTL, or forcing a specific factor:
+            // replace the old slot cleanly so leases don't pile up.
+            wipe_cache_slot_dir(&slot.dir);
+            let _ = standing_client
+                .post_empty::<RevokeResponse>(&format!(
+                    "/v1/elevation/leases/{}/revoke",
+                    slot.meta.lease_id
+                ))
+                .await;
+        }
+    }
+
+    let (resp, elev_key) =
+        mint_elevation_lease(standing_client, opts, ttl_secs).await?;
+    let meta = CachedLeaseMeta {
+        version: 1,
+        org_name: org_name.to_string(),
+        username: username.to_string(),
+        lease_id: resp.lease.lease_id.clone(),
+        role: resp.lease.elevated_role,
+        expires_at: resp.lease.expires_at,
+        has_kubeconfig: resp.kubeconfig_yaml.is_some(),
+        endpoint: effective_ep,
+        binding: binding.clone(),
+    };
+    let slot = match write_cache_slot(
+        cache_root,
+        &meta,
+        &resp.cert.chain_pem,
+        &elev_key,
+        resp.kubeconfig_yaml.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = standing_client
+                .post_empty::<RevokeResponse>(&format!(
+                    "/v1/elevation/leases/{}/revoke",
+                    resp.lease.lease_id
+                ))
+                .await;
+            return Err(err);
+        }
+    };
+
+    let exp_hhmmss = slot.meta.expires_at.format("%H:%M:%S UTC");
+    eprintln!(
+        "[clu sudo] Elevated as `{}` until {exp_hhmmss} (cached for this \
+         terminal; run `clu sudo -k` to drop early).",
+        slot.meta.role
+    );
+    if !slot.meta.has_kubeconfig {
+        eprintln!(
+            "Warning: controller returned no Kubernetes kubeconfig (k3s may \
+             be unavailable); `KUBECONFIG` points to an empty tmpfs file so \
+             `kubectl` will not fall back to ~/.kube/config."
+        );
+    }
+
+    run_cmd_with_cached_slot(
+        standing_client,
+        &slot,
+        opts.endpoint.as_deref(),
+        command,
+    )
+    .await
+}
+
+async fn verify_cached_slot_live(
+    standing_client: &CluClient,
+    slot: &CachedLeaseSlot,
+) -> bool {
+    let Ok(cert) = std::fs::read_to_string(&slot.cert_path) else {
+        return false;
+    };
+    let Ok(raw_key) = std::fs::read_to_string(&slot.key_path) else {
+        return false;
+    };
+    let key = Zeroizing::new(raw_key);
+    let elevated =
+        standing_client.with_override_credentials(cert, key.to_string());
+    elevated
+        .get_json::<ClusterStatus>("/v1/status")
+        .await
+        .is_ok()
+}
+
+async fn run_cmd_with_cached_slot(
+    standing_client: &CluClient,
+    slot: &CachedLeaseSlot,
+    endpoint: Option<&str>,
+    command: &[String],
+) -> Result<i32> {
+    let mut cmd = TokioCommand::new(&command[0]);
+    cmd.args(&command[1..]);
+    apply_cached_slot_env(&mut cmd, slot, endpoint);
+    let (exit_code, got_sighup) =
+        run_child_with_signal_cleanup(cmd, &command[0]).await?;
+    // Better safe than sorry: if the terminal disconnects (SIGHUP) while a
+    // command is running, revoke and wipe the cached lease immediately.
+    if got_sighup {
+        wipe_cache_slot_dir(&slot.dir);
+        let _ = standing_client
+            .post_empty::<RevokeResponse>(&format!(
+                "/v1/elevation/leases/{}/revoke",
+                slot.meta.lease_id
+            ))
+            .await;
+    }
+    Ok(exit_code)
+}
+
+async fn sweep_and_revoke_dead_sessions(client: &CluClient, org_name: &str) {
+    let Some(uid) = current_euid() else {
+        return;
+    };
+    let Some(root) = verified_tmpfs_cache_root(uid) else {
+        return;
+    };
+    let swept = sweep_stale_slots(&root, uid);
+    for (slot_org, lease_id) in swept.dead_session_leases {
+        if slot_org == org_name {
+            let _ = client
+                .post_empty::<RevokeResponse>(&format!(
+                    "/v1/elevation/leases/{lease_id}/revoke"
+                ))
+                .await;
+        }
+    }
 }
 
 /// Spawns an interactive elevated subshell with isolated `tmpfs` credentials
@@ -475,7 +809,9 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
     cmd.env("PS1", prompt);
 
     let lease_id = session.lease.lease_id.clone();
-    let exit_code = run_child_with_signal_cleanup(cmd, &shell, &session).await;
+    let exit_code = run_child_with_signal_cleanup(cmd, &shell)
+        .await
+        .map(|(code, _)| code);
     match session.revoke_and_cleanup().await {
         Ok(()) => {
             eprintln!(
@@ -497,15 +833,13 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
 
 /// Spawns `cmd` and awaits its exit while handling `SIGINT`/`SIGTERM`/`SIGHUP`:
 /// - `SIGINT` (Ctrl-C) is ignored in the parent `clu sudo` wrapper so the
-///   foreground child handles it cleanly and exits, letting `clu sudo`
-///   revoke the lease and wipe `tmpfs`.
-/// - `SIGTERM` / `SIGHUP` terminates the child, awaits exit, and returns so
-///   the caller immediately revokes and wipes.
+///   foreground child handles it cleanly and exits.
+/// - `SIGTERM` / `SIGHUP` terminates the child, awaits exit, and returns
+///   `(exit_code, got_sighup)` so callers can revoke and wipe immediately.
 async fn run_child_with_signal_cleanup(
     mut cmd: TokioCommand,
     label: &str,
-    _session: &EphemeralElevationSession,
-) -> Result<i32> {
+) -> Result<(i32, bool)> {
     let mut sigint = signal(SignalKind::interrupt())
         .context("installing SIGINT handler")?;
     let mut sigterm = signal(SignalKind::terminate())
@@ -521,21 +855,21 @@ async fn run_child_with_signal_cleanup(
         tokio::select! {
             res = child.wait() => {
                 let status = res.with_context(|| format!("waiting for `{label}`"))?;
-                return Ok(status.code().unwrap_or(1));
+                return Ok((status.code().unwrap_or(1), false));
             }
             _ = sigint.recv() => {
                 // Child is in the same foreground process group and receives
-                // SIGINT directly; wait for it to finish so we revoke cleanly.
+                // SIGINT directly; wait for it to finish cleanly.
             }
             _ = sigterm.recv() => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
-                return Ok(143);
+                return Ok((143, false));
             }
             _ = sighup.recv() => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
-                return Ok(129);
+                return Ok((129, true));
             }
         }
     }
@@ -703,16 +1037,12 @@ impl EphemeralElevationSession {
     }
 }
 
-async fn acquire_elevation_session(
+async fn mint_elevation_lease(
+    standing_client: &CluClient,
     opts: &SudoOpts,
     ttl_secs: u64,
-) -> Result<EphemeralElevationSession> {
-    let ctx = load_active_context(opts.org.as_deref())?;
-    let org_name = ctx.meta.org_name.clone();
-    let username = ctx.meta.username.clone();
-    let standing_client =
-        CluClient::connect_standing(ctx, opts.endpoint.clone()).await?;
-
+) -> Result<(CreateElevationLeaseResponse, Zeroizing<String>)> {
+    let username = standing_client.ctx.meta.username.clone();
     let status: ElevationAuthStatusResponse =
         standing_client.get_json("/v1/elevation/auth").await?;
     if status.eligible_roles.is_empty() {
@@ -765,6 +1095,19 @@ async fn acquire_elevation_session(
             },
         )
         .await?;
+    Ok((resp, elev_key))
+}
+
+async fn acquire_elevation_session(
+    opts: &SudoOpts,
+    ttl_secs: u64,
+) -> Result<EphemeralElevationSession> {
+    let ctx = load_active_context(opts.org.as_deref())?;
+    let org_name = ctx.meta.org_name.clone();
+    let standing_client =
+        CluClient::connect_standing(ctx, opts.endpoint.clone()).await?;
+    let (resp, elev_key) =
+        mint_elevation_lease(&standing_client, opts, ttl_secs).await?;
 
     match write_ephemeral_session_files(&resp, &elev_key) {
         Ok((dir, cert_path, key_path, kubeconfig_path, has_kubeconfig)) => {
@@ -845,6 +1188,25 @@ fn apply_elevation_env(
         .env(ENV_ELEVATION_EXPIRES, s.lease.expires_at.to_rfc3339())
         .env(ENV_ELEVATION_DIR, &s.dir)
         .env("KUBECONFIG", &s.kubeconfig_path);
+    if let Some(ep) = endpoint {
+        cmd.env("UCLOUD_ENDPOINT", ep);
+    }
+}
+
+fn apply_cached_slot_env(
+    cmd: &mut TokioCommand,
+    slot: &CachedLeaseSlot,
+    endpoint: Option<&str>,
+) {
+    cmd.env_remove(ENV_ELEVATION_PASSPHRASE)
+        .env(ENV_ELEVATION_CERT, &slot.cert_path)
+        .env(ENV_ELEVATION_KEY, &slot.key_path)
+        .env(ENV_ELEVATION_LEASE, &slot.meta.lease_id)
+        .env(ENV_ELEVATION_ORG, &slot.meta.org_name)
+        .env(ENV_ELEVATION_ROLE, slot.meta.role.to_string())
+        .env(ENV_ELEVATION_EXPIRES, slot.meta.expires_at.to_rfc3339())
+        .env(ENV_ELEVATION_DIR, &slot.dir)
+        .env("KUBECONFIG", &slot.kubeconfig_path);
     if let Some(ep) = endpoint {
         cmd.env("UCLOUD_ENDPOINT", ep);
     }

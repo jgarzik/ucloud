@@ -7,6 +7,7 @@ mod interview;
 mod kubeconfig;
 mod net;
 mod sudo;
+mod sudo_cache;
 mod vault;
 mod wg;
 
@@ -232,6 +233,11 @@ struct SudoArgs {
     /// Read elevation passphrase non-interactively from file descriptor N.
     #[arg(long)]
     elevation_passphrase_fd: Option<u32>,
+
+    /// Do not reuse or populate the per-terminal tmpfs elevation cache;
+    /// revoke immediately when the command exits.
+    #[arg(long)]
+    no_cache: bool,
 
     #[command(subcommand)]
     action: Option<SudoCmd>,
@@ -794,6 +800,7 @@ async fn dispatch_sudo(
                 reason: rsn.or(args.reason),
                 factor: f.map(Into::into).or(base_factor),
                 passphrase_fd: fd.or(args.elevation_passphrase_fd),
+                no_cache: true,
             })
             .await
         }
@@ -815,6 +822,7 @@ async fn dispatch_sudo(
                     reason: args.reason,
                     factor: base_factor,
                     passphrase_fd: args.elevation_passphrase_fd,
+                    no_cache: args.no_cache,
                 },
                 &args.command,
             )

@@ -435,14 +435,19 @@ administrators across both `ucloud-ctl` and Kubernetes (`k3s`):
   ```bash
   clu sudo enroll                              # set passphrase or TOTP once
   clu sudo status                              # view enrollment & active leases
-  clu sudo -- clu cluster seal                 # one-shot (5m cap, instant drop)
-  clu sudo -- kubectl -n kube-system get pods  # isolated tmpfs KUBECONFIG
+  clu sudo -- clu cluster seal                 # 5m per-terminal tmpfs lease
+  clu sudo -- kubectl -n kube-system get pods  # reuses active terminal lease
+  clu sudo --no-cache -- clu cluster seal      # strict one-shot (instant drop)
   clu sudo shell --ttl 15m --reason "upgrade"  # elevated subshell (max 60m)
   clu sudo -k                                  # revoke active lease immediately
   ```
   Elevated mTLS certificates and per-lease Kubernetes `ServiceAccount` tokens
-  are stored strictly in `0700` `tmpfs` (`$XDG_RUNTIME_DIR` or `/dev/shm`),
-  never touch `~/.kube/config`, and are revoked immediately on exit or timeout.
+  are stored strictly in `0700` `tmpfs` (`$XDG_RUNTIME_DIR` or `/dev/shm`,
+  verified via `/proc/self/mountinfo`), never touch `~/.kube/config`, and are
+  bound to your controlling TTY, POSIX session leader + start time, boot ID,
+  and SSH/multiplexer context. Leases drop automatically on non-sliding TTL
+  expiry, `clu sudo -k`, terminal disconnect (`SIGHUP`), session exit, or
+  server-side revocation. Non-interactive / headless invocations never cache.
   After 5 consecutive failed step-up attempts, elevation enters a 15-minute
   exponential cooldown; lost factors or lockouts are reset offline via
   `clu recovery admin-cert --reset-elevation`.
