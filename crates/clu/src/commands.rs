@@ -52,7 +52,7 @@ pub struct InitOpts {
     pub passphrase: Option<String>,
     pub ssh_pubkey: Option<String>,
     pub yes: bool,
-    pub no_paper_file: bool,
+    pub write_recovery_plaintext: bool,
     pub force: bool,
 }
 
@@ -94,17 +94,12 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
             out_dir.display()
         );
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&out_dir)?;
-
     run_init_stage1(
         &cfg,
         passphrase.as_deref(),
         &out_dir,
         interactive && !opts.yes,
-        opts.no_paper_file,
+        opts.write_recovery_plaintext,
         opts.force,
     )
 }
@@ -114,10 +109,51 @@ fn run_init_stage1(
     passphrase: Option<&str>,
     out_dir: &Path,
     run_quiz: bool,
-    no_paper_file: bool,
+    write_recovery_plaintext: bool,
     force: bool,
 ) -> Result<()> {
+    // Generate Org Root and sealed RecoveryKit purely in RAM first.
     let artifacts = init_org_root(cfg, passphrase)?;
+    let uses_shamir = !artifacts.shamir_shares.is_empty();
+
+    // Display recovery material on stdout and run the confirmation quiz BEFORE
+    // creating directories or writing any file to disk. By default, plaintext
+    // 24-word seeds and Shamir shares NEVER touch disk.
+    if uses_shamir {
+        println!(
+            "\nShamir M-of-N Org Root recovery shares for `{}` ({}):",
+            cfg.org_name, artifacts.org_id
+        );
+        println!(
+            "Network CIDRs: wg={}, svc={}, pod={}",
+            cfg.network.wireguard_cidr,
+            cfg.network.service_cidr,
+            cfg.network.pod_cidr
+        );
+        for (idx, share) in artifacts.shamir_shares.iter().enumerate() {
+            println!(
+                "  Share {}/{}: {share}",
+                idx + 1,
+                artifacts.shamir_shares.len()
+            );
+        }
+        println!(
+            "Distribute each share to a separate custodian (plaintext shares \
+             were {}written to disk).",
+            if write_recovery_plaintext { "" } else { "NOT " }
+        );
+    } else {
+        println!("\n{}", *artifacts.paper_backup_sheet);
+        if run_quiz {
+            confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
+        }
+    }
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(out_dir)?;
+
     write_mode(&out_dir.join("ucloud.toml"), &cfg.to_toml()?, 0o600)?;
     write_mode(
         &out_dir.join("recovery-kit.ucloud-recovery.json"),
@@ -125,21 +161,22 @@ fn run_init_stage1(
         0o600,
     )?;
 
-    let uses_shamir = !artifacts.shamir_shares.is_empty();
-    if uses_shamir {
-        for (idx, share) in artifacts.shamir_shares.iter().enumerate() {
+    if write_recovery_plaintext {
+        if uses_shamir {
+            for (idx, share) in artifacts.shamir_shares.iter().enumerate() {
+                write_mode(
+                    &out_dir.join(format!("shamir-share-{}.txt", idx + 1)),
+                    &format!("{share}\n"),
+                    0o600,
+                )?;
+            }
+        } else {
             write_mode(
-                &out_dir.join(format!("shamir-share-{}.txt", idx + 1)),
-                &format!("{share}\n"),
+                &out_dir.join("paper-backup.txt"),
+                &artifacts.paper_backup_sheet,
                 0o600,
             )?;
         }
-    } else if !no_paper_file {
-        write_mode(
-            &out_dir.join("paper-backup.txt"),
-            &artifacts.paper_backup_sheet,
-            0o600,
-        )?;
     }
 
     write_mode(
@@ -181,8 +218,9 @@ fn run_init_stage1(
         &root_store_path,
         out_dir,
         uses_shamir,
-        run_quiz,
-    )
+        write_recovery_plaintext,
+    );
+    Ok(())
 }
 
 fn print_init_stage1_summary(
@@ -191,9 +229,9 @@ fn print_init_stage1_summary(
     root_store_path: &Path,
     out_dir: &Path,
     uses_shamir: bool,
-    run_quiz: bool,
-) -> Result<()> {
-    println!("Initialized Ulti-cloud Org Root `{}`", cfg.org_name);
+    write_recovery_plaintext: bool,
+) {
+    println!("\nInitialized Ulti-cloud Org Root `{}`", cfg.org_name);
     println!("  Org ID:        {}", artifacts.org_id);
     println!(
         "  Crypto suite:  {}",
@@ -209,22 +247,29 @@ fn print_init_stage1_summary(
         );
     }
 
-    if uses_shamir {
-        println!(
-            "\nShamir M-of-N recovery enabled: wrote {} separate share files \
-             (shamir-share-1.txt .. shamir-share-{}.txt, mode 0600).",
-            artifacts.shamir_shares.len(),
-            artifacts.shamir_shares.len()
-        );
-        println!(
-            "Distribute each share to a separate custodian and delete local \
-             copies."
-        );
-    } else {
-        println!("\n{}", *artifacts.paper_backup_sheet);
-        if run_quiz {
-            confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
+    if write_recovery_plaintext {
+        if uses_shamir {
+            println!(
+                "  WARNING:       wrote {} plaintext share files \
+                 (shamir-share-1.txt .. shamir-share-{}.txt) to {}; move \
+                 offline and run `clu recovery cleanup --org {}`.",
+                artifacts.shamir_shares.len(),
+                artifacts.shamir_shares.len(),
+                out_dir.display(),
+                cfg.org_name
+            );
+        } else {
+            println!(
+                "  WARNING:       wrote plaintext paper-backup.txt to {}; \
+                 move offline and run `clu recovery cleanup --org {}`.",
+                out_dir.display(),
+                cfg.org_name
+            );
         }
+    } else {
+        println!(
+            "  Plaintext:     none written to disk (displayed on stdout only)."
+        );
     }
 
     println!(
@@ -242,7 +287,6 @@ fn print_init_stage1_summary(
          clu bootstrap --org {} --ssh {}@{target_host}",
         cfg.org_name, cfg.node0.ssh_user
     );
-    Ok(())
 }
 
 fn resolve_ssh_pubkey(arg: &str) -> Result<String> {

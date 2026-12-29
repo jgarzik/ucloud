@@ -118,16 +118,21 @@ UCLOUD_RECOVERY_PASSPHRASE='your-strong-passphrase' \
 ```
 
 Optionally pass `--ssh-pubkey ~/.ssh/id_ed25519.pub` if your cloud provider
-or KVM setup does not inject an `ubuntu` SSH key automatically. Pass
-`--no-paper-file` if you prefer not to write `paper-backup.txt` to disk.
+or KVM setup does not inject an `ubuntu` SSH key automatically. By default,
+`clu init` **never** writes plaintext 24-word recovery phrases or Shamir
+shares to disk (they are displayed on your terminal only, and the interactive
+2-word confirmation quiz runs before any file is written). Pass
+`--write-recovery-plaintext` only if you intentionally want `paper-backup.txt`
+or `shamir-share-*.txt` written into `--output-dir` (for example onto an
+encrypted USB volume or tmpfs).
 
 ### Offline Org Root custody and recovery
 
-`clu init` stores a passphrase- or Shamir-sealed Org Root record at
-`~/.config/ucloud/roots/<org>.root.json` (`0600`) and writes
-`recovery-kit.ucloud-recovery.json` plus `paper-backup.txt` in `--output-dir`.
-The 24-word BIP-39 phrase deterministically derives both the ECDSA P-384 and
-ML-DSA-87 Org Root keypairs via `HKDF-SHA384`.
+`clu init` stores only ciphertext on disk: a passphrase- or Shamir-sealed Org
+Root record at `~/.config/ucloud/roots/<org>.root.json` (`0600`) and an
+offline `recovery-kit.ucloud-recovery.json` in `--output-dir`.
+The 24-word BIP-39 phrase displayed on stdout deterministically derives both
+the ECDSA P-384 and ML-DSA-87 Org Root keypairs via `HKDF-SHA384`.
 
 Verify your recovery kit before moving it offline:
 
@@ -451,5 +456,5 @@ Every node runs a persistent deny-by-default `nftables` ruleset
 - **Verify Global Manifest integrity:** `clu manifest inspect`
 - **Backup Cluster 0 org state:** Snapshot `ucloud-etcd` with `etcdctl` using
   the mTLS certs in `/var/lib/ucloud/ctl/` alongside a copy of
-  `manifest.json`. Keep `paper-backup.txt` and
-  `recovery-kit.ucloud-recovery.json` offline and independent of Cluster 0.
+  `manifest.json`. Keep your written 24-word paper backup (or Shamir shares)
+  and `recovery-kit.ucloud-recovery.json` offline and independent of Cluster 0.

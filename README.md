@@ -74,9 +74,11 @@ organizations and active host routes, and generates:
 
 - `~/.config/ucloud/roots/<org>.root.json` — locally encrypted Org Root
   (Argon2id + ChaCha20Poly1305 or Shamir M-of-N)
-- `paper-backup.txt` — 80-column printable 24-word BIP-39 recovery sheet
-  (deterministically recovers both ECDSA P-384 and ML-DSA-87 Org Root keys)
 - `recovery-kit.ucloud-recovery.json` — offline encrypted recovery kit
+- Terminal-only 24-word BIP-39 recovery sheet (or Shamir shares) — printed to
+  stdout and confirmed via quiz before saving; **never written in plaintext to
+  disk by default** (pass `--write-recovery-plaintext` only when intentionally
+  targeting offline/encrypted media)
 - `cloud-init.yaml` (and `autoinstall.yaml` when `--ssh-pubkey` is passed) —
   secret-free Stage 1 user-data (~600 bytes; optional when bootstrapping plain
   Ubuntu 24.04 LTS hosts over SSH)

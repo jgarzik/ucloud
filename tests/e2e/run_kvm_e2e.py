@@ -527,7 +527,7 @@ def main() -> int:
         assert "ansible-core" in stage1_ci
         assert "PRIVATE KEY" not in stage1_ci
         assert "BEGIN CERTIFICATE" not in stage1_ci
-        assert (init_out / "paper-backup.txt").exists()
+        assert not (init_out / "paper-backup.txt").exists()
 
         # Boot all 4 VMs simultaneously using the SAME secret-free Stage 1 cloud-init.
         mcast_port = find_free_port()

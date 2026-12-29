@@ -203,6 +203,11 @@ fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
     // producing an un-loginable bare-metal host).
     assert!(!init_out.join("autoinstall.yaml").exists());
 
+    // Wallet-grade discipline: `clu init` must NEVER write plaintext
+    // `paper-backup.txt` to disk by default (stdout only).
+    assert!(!init_out.join("paper-backup.txt").exists());
+    let init_stdout = String::from_utf8_lossy(&out.stdout).to_string();
+
     // Running `clu init` a second time for the same org without `--force`
     // must fail instead of destroying the existing Org Root record!
     let dup = run_clu(
@@ -244,21 +249,26 @@ fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
         .unwrap()
         .trim();
 
-    verify_restore_and_cleanup(&cfg_dir, &restore_cfg, &init_out, orig_fp);
+    verify_restore_and_cleanup(
+        &cfg_dir,
+        &restore_cfg,
+        &init_out,
+        &init_stdout,
+        orig_fp,
+    );
 }
 
 fn verify_restore_and_cleanup(
     cfg_dir: &Path,
     restore_cfg: &Path,
     init_out: &Path,
+    init_stdout: &str,
     orig_fp: &str,
 ) {
-    let paper =
-        std::fs::read_to_string(init_out.join("paper-backup.txt")).unwrap();
-    assert!(paper.contains("wireguard_cidr = "));
-    assert!(paper.contains("service_cidr   = "));
-    assert!(paper.contains("pod_cidr       = "));
-    let (org_id, mnemonic) = parse_paper_backup(&paper);
+    assert!(init_stdout.contains("wireguard_cidr = "));
+    assert!(init_stdout.contains("service_cidr   = "));
+    assert!(init_stdout.contains("pod_cidr       = "));
+    let (org_id, mnemonic) = parse_paper_backup(init_stdout);
 
     // Restoring without `--config` (or `--allow-default-network`) must refuse
     // instead of silently fabricating wrong static CIDRs.
@@ -655,9 +665,25 @@ fn clu_init_multi_org_offline_auto_allocates_disjoint_cidrs() {
             work_toml.to_str().unwrap(),
             "--passphrase",
             "work-passphrase-1234",
+            "--write-recovery-plaintext",
         ],
     );
     assert_ok(&out_work, "clu init work");
+
+    // Default `home` init must NOT write plaintext paper-backup.txt; explicit
+    // `--write-recovery-plaintext` on `work` writes it and triggers warning.
+    assert!(!cfg_dir
+        .join("init")
+        .join("home")
+        .join("paper-backup.txt")
+        .exists());
+    assert!(cfg_dir
+        .join("init")
+        .join("work")
+        .join("paper-backup.txt")
+        .exists());
+
+    verify_shamir_init_stdout_only(work.path(), &cfg_dir);
 
     let home_cfg = ClusterConfig::from_toml(
         &std::fs::read_to_string(
@@ -689,36 +715,73 @@ fn clu_init_multi_org_offline_auto_allocates_disjoint_cidrs() {
         }
     }
 
+    verify_context_list_plaintext_cleanup(&cfg_dir);
+}
+
+fn verify_context_list_plaintext_cleanup(cfg_dir: &Path) {
     // Unified `clu context list` must display both init-only orgs, their
-    // allocated networks, and lingering plaintext backup warnings.
-    let list_before = run_clu(&cfg_dir, &["context", "list"]);
+    // allocated networks, NO plaintext warning for `home`, and a plaintext
+    // warning for `work` (which opted into `--write-recovery-plaintext`).
+    let list_before = run_clu(cfg_dir, &["context", "list"]);
     assert_ok(&list_before, "clu context list (init-only)");
     let list_before_text = String::from_utf8_lossy(&list_before.stdout);
     assert!(list_before_text.contains("home"));
     assert!(list_before_text.contains("work"));
     assert!(list_before_text.contains("init-only"));
-    assert!(list_before_text.contains("WARN: plaintext backup"));
-
-    // Clean up plaintext paper backup for `home` and verify warning clears.
-    let cleanup =
-        run_clu(&cfg_dir, &["recovery", "cleanup", "--org", "home", "--yes"]);
-    assert_ok(&cleanup, "clu recovery cleanup home");
-    assert!(!cfg_dir
-        .join("init")
-        .join("home")
-        .join("paper-backup.txt")
-        .exists());
-    let list_after = run_clu(&cfg_dir, &["context", "list"]);
-    assert_ok(&list_after, "clu context list after cleanup");
-    let home_line = String::from_utf8_lossy(&list_after.stdout)
+    let home_line = list_before_text
         .lines()
         .find(|l| l.contains("home"))
+        .unwrap();
+    assert!(!home_line.contains("WARN: plaintext backup"));
+    let work_line_before = list_before_text
+        .lines()
+        .find(|l| l.contains("work"))
+        .unwrap();
+    assert!(work_line_before.contains("WARN: plaintext backup"));
+
+    // Clean up plaintext paper backup for `work` and verify warning clears.
+    let cleanup =
+        run_clu(cfg_dir, &["recovery", "cleanup", "--org", "work", "--yes"]);
+    assert_ok(&cleanup, "clu recovery cleanup work");
+    assert!(!cfg_dir
+        .join("init")
+        .join("work")
+        .join("paper-backup.txt")
+        .exists());
+    let list_after = run_clu(cfg_dir, &["context", "list"]);
+    assert_ok(&list_after, "clu context list after cleanup");
+    let work_line_after = String::from_utf8_lossy(&list_after.stdout)
+        .lines()
+        .find(|l| l.contains("work"))
         .unwrap()
         .to_string();
     assert!(
-        !home_line.contains("WARN: plaintext backup"),
-        "expected home warning cleared, got: {home_line}"
+        !work_line_after.contains("WARN: plaintext backup"),
+        "expected work warning cleared, got: {work_line_after}"
     );
+}
+
+fn verify_shamir_init_stdout_only(work: &Path, cfg_dir: &Path) {
+    let shamir_toml = work.join("shamir.toml");
+    std::fs::write(
+        &shamir_toml,
+        "org_name = \"vault\"\nadmin_username = \"alice\"\n\
+         [pki]\nshamir_threshold = 2\nshamir_shares = 3\n",
+    )
+    .unwrap();
+    let out_shamir = run_clu(
+        cfg_dir,
+        &["init", "--config", shamir_toml.to_str().unwrap()],
+    );
+    assert_ok(&out_shamir, "clu init shamir");
+    let shamir_stdout = String::from_utf8_lossy(&out_shamir.stdout);
+    assert!(shamir_stdout.contains("Share 1/3: ucloud-share-v1:"));
+    assert!(shamir_stdout.contains("Share 3/3: ucloud-share-v1:"));
+    assert!(!cfg_dir
+        .join("init")
+        .join("vault")
+        .join("shamir-share-1.txt")
+        .exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

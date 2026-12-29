@@ -69,9 +69,11 @@ enum Command {
         #[arg(long)]
         yes: bool,
 
-        /// Do not write paper-backup.txt to disk (still prints to stdout).
+        /// Write plaintext `paper-backup.txt` or `shamir-share-*.txt` to disk
+        /// (NOT recommended on SSD/CoW filesystems; by default recovery secrets
+        /// are displayed on stdout only and never touch disk).
         #[arg(long)]
-        no_paper_file: bool,
+        write_recovery_plaintext: bool,
 
         /// Allow overwriting an existing local Org Root record or output dir.
         #[arg(long)]
@@ -533,7 +535,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             passphrase,
             ssh_pubkey,
             yes,
-            no_paper_file,
+            write_recovery_plaintext,
             force,
         } => commands::cmd_init(InitOpts {
             config,
@@ -542,7 +544,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             passphrase,
             ssh_pubkey,
             yes,
-            no_paper_file,
+            write_recovery_plaintext,
             force,
         }),
         Command::Bootstrap {
