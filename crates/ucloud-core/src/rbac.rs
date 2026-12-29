@@ -278,6 +278,11 @@ fn require_min_role(
 ) -> Result<(), CoreError> {
     if caller.role >= min {
         Ok(())
+    } else if min >= Role::ClusterAdmin {
+        Err(CoreError::Unauthorized(format!(
+            "role `{}` cannot {verb} (requires `{min}`; elevate via `clu sudo`)",
+            caller.role
+        )))
     } else {
         Err(CoreError::Unauthorized(format!(
             "role `{}` cannot {verb} (requires `{min}`)",
@@ -345,7 +350,7 @@ fn authorize_maintenance(
         )));
     }
     Err(CoreError::Unauthorized(format!(
-        "role `{}` cannot execute maintenance operations",
+        "role `{}` cannot execute maintenance operations (elevate via `clu sudo`)",
         caller.role
     )))
 }

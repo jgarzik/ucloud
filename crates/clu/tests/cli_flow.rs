@@ -9,12 +9,48 @@ use ucloud_bundle::{init_organization, BootstrapBundle};
 use ucloud_core::{ClusterConfig, Role};
 use ucloud_ctl::{serve_tls, AppState, MemoryStore};
 
+const TEST_SUDO_PASSPHRASE: &str = "cli-flow-sudo-passphrase-2026";
+
 fn run_clu(cfg_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_clu"))
         .env("UCLOUD_CONFIG_DIR", cfg_dir)
         .args(args)
         .output()
         .expect("failed to execute clu binary")
+}
+
+fn enroll_test_sudo(admin_cfg: &Path, endpoint: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_clu"))
+        .env("UCLOUD_CONFIG_DIR", admin_cfg)
+        .env("UCLOUD_ELEVATION_PASSPHRASE", TEST_SUDO_PASSPHRASE)
+        .args(["--endpoint", endpoint, "sudo", "enroll"])
+        .output()
+        .expect("failed to execute clu sudo enroll");
+    assert_ok(&out, "clu sudo enroll");
+}
+
+fn run_clu_sudo(
+    admin_cfg: &Path,
+    endpoint: &str,
+    sub_args: &[&str],
+) -> std::process::Output {
+    let clu_bin = env!("CARGO_BIN_EXE_clu");
+    let mut args = vec![
+        "--endpoint",
+        endpoint,
+        "sudo",
+        "--",
+        clu_bin,
+        "--endpoint",
+        endpoint,
+    ];
+    args.extend_from_slice(sub_args);
+    Command::new(clu_bin)
+        .env("UCLOUD_CONFIG_DIR", admin_cfg)
+        .env("UCLOUD_ELEVATION_PASSPHRASE", TEST_SUDO_PASSPHRASE)
+        .args(&args)
+        .output()
+        .expect("failed to execute clu sudo -- clu ...")
 }
 
 fn assert_ok(out: &std::process::Output, label: &str) {
@@ -384,11 +420,10 @@ fn verify_ha_switch_cli(admin_cfg: &Path, endpoint: &str) {
     assert!(st_text.contains("HA Mode:      single-node"));
 
     // Adding a controller before `clu cluster enable-ha` must fail cleanly.
-    let blocked_ctrl = run_clu(
+    let blocked_ctrl = run_clu_sudo(
         admin_cfg,
+        endpoint,
         &[
-            "--endpoint",
-            endpoint,
             "node",
             "add",
             "node2",
@@ -402,12 +437,23 @@ fn verify_ha_switch_cli(admin_cfg: &Path, endpoint: &str) {
     assert!(String::from_utf8_lossy(&blocked_ctrl.stderr)
         .contains("clu cluster enable-ha"));
 
-    // Flip permanent one-way HA switch via `clu cluster enable-ha`.
-    let ha_on = run_clu(
+    // Standing admin cert without `clu sudo` MUST be rejected on mutating admin ops!
+    let standing_denied = run_clu(
         admin_cfg,
+        &["--endpoint", endpoint, "cluster", "seal", "--force"],
+    );
+    assert!(!standing_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&standing_denied.stderr).contains("403"),
+        "expected 403 Forbidden for standing cluster seal, got: {}",
+        String::from_utf8_lossy(&standing_denied.stderr)
+    );
+
+    // Flip permanent one-way HA switch via `clu sudo -- clu cluster enable-ha`.
+    let ha_on = run_clu_sudo(
+        admin_cfg,
+        endpoint,
         &[
-            "--endpoint",
-            endpoint,
             "cluster",
             "enable-ha",
             "--yes",
@@ -415,7 +461,25 @@ fn verify_ha_switch_cli(admin_cfg: &Path, endpoint: &str) {
             "correct-horse-battery",
         ],
     );
-    assert_ok(&ha_on, "clu cluster enable-ha");
+    assert_ok(&ha_on, "clu sudo -- clu cluster enable-ha");
+
+    // Seal and temporarily unseal break-glass SSH via `clu sudo`.
+    assert_ok(
+        &run_clu_sudo(
+            admin_cfg,
+            endpoint,
+            &["cluster", "seal", "--force", "--reason", "cli flow seal"],
+        ),
+        "clu sudo -- clu cluster seal",
+    );
+    assert_ok(
+        &run_clu_sudo(
+            admin_cfg,
+            endpoint,
+            &["cluster", "unseal", "--ttl", "30m"],
+        ),
+        "clu sudo -- clu cluster unseal",
+    );
     let st_ha = run_clu(admin_cfg, &["--endpoint", endpoint, "status"]);
     assert_ok(&st_ha, "clu status after enable-ha");
     assert!(
@@ -441,15 +505,15 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
 
     let (endpoint, server) =
         spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+    enroll_test_sudo(&admin_cfg, &endpoint);
     verify_ha_switch_cli(&admin_cfg, &endpoint);
 
     let invite = work.path().join("bob.invite");
     assert_ok(
-        &run_clu(
+        &run_clu_sudo(
             &admin_cfg,
+            &endpoint,
             &[
-                "--endpoint",
-                &endpoint,
                 "user",
                 "add",
                 "bob",
@@ -459,7 +523,7 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
                 invite.to_str().unwrap(),
             ],
         ),
-        "clu user add",
+        "clu sudo -- clu user add",
     );
     assert_ok(
         &run_clu(
@@ -503,11 +567,10 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
 
     let node_out = work.path().join("worker-1");
     assert_ok(
-        &run_clu(
+        &run_clu_sudo(
             &admin_cfg,
+            &endpoint,
             &[
-                "--endpoint",
-                &endpoint,
                 "node",
                 "add",
                 "worker-1",
@@ -515,7 +578,7 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
                 node_out.to_str().unwrap(),
             ],
         ),
-        "clu node add",
+        "clu sudo -- clu node add",
     );
     assert!(node_out.join("cloud-init.yaml").exists());
     assert!(node_out.join("join.sh").exists());
@@ -560,11 +623,10 @@ fn verify_wg_whoami_and_reinvite(
 
     let reinv_file = work.join("bob-reinv.invite");
     assert_ok(
-        &run_clu(
+        &run_clu_sudo(
             admin_cfg,
+            endpoint,
             &[
-                "--endpoint",
-                endpoint,
                 "user",
                 "invite",
                 "bob",
@@ -572,7 +634,7 @@ fn verify_wg_whoami_and_reinvite(
                 reinv_file.to_str().unwrap(),
             ],
         ),
-        "clu user invite",
+        "clu sudo -- clu user invite",
     );
     assert!(std::fs::read_to_string(&reinv_file)
         .unwrap()
@@ -589,18 +651,12 @@ fn verify_maintenance_cli(admin_cfg: &Path, endpoint: &str) {
         .contains("Paused:              no"));
 
     assert_ok(
-        &run_clu(
+        &run_clu_sudo(
             admin_cfg,
-            &[
-                "--endpoint",
-                endpoint,
-                "maintenance",
-                "pause",
-                "--reason",
-                "release freeze",
-            ],
+            endpoint,
+            &["maintenance", "pause", "--reason", "release freeze"],
         ),
-        "clu maintenance pause",
+        "clu sudo -- clu maintenance pause",
     );
     let paused = run_clu(
         admin_cfg,
@@ -612,11 +668,8 @@ fn verify_maintenance_cli(admin_cfg: &Path, endpoint: &str) {
     assert!(paused_out.contains("release freeze"));
 
     assert_ok(
-        &run_clu(
-            admin_cfg,
-            &["--endpoint", endpoint, "node", "reboot", "worker-1"],
-        ),
-        "clu node reboot worker-1",
+        &run_clu_sudo(admin_cfg, endpoint, &["node", "reboot", "worker-1"]),
+        "clu sudo -- clu node reboot worker-1",
     );
     let nodes = run_clu(admin_cfg, &["--endpoint", endpoint, "node", "list"]);
     assert_ok(&nodes, "clu node list");
@@ -625,11 +678,8 @@ fn verify_maintenance_cli(admin_cfg: &Path, endpoint: &str) {
     );
 
     assert_ok(
-        &run_clu(
-            admin_cfg,
-            &["--endpoint", endpoint, "maintenance", "resume"],
-        ),
-        "clu maintenance resume",
+        &run_clu_sudo(admin_cfg, endpoint, &["maintenance", "resume"]),
+        "clu sudo -- clu maintenance resume",
     );
 }
 
@@ -819,13 +869,14 @@ async fn offline_kit_enables_ha_and_recovers_admin_without_local_root() {
     assert_ok(&ctx_list, "clu context list root offline");
     assert!(String::from_utf8_lossy(&ctx_list.stdout).contains("root offline"));
 
-    // Governance ceremony succeeds by passing `--kit` from offline storage.
+    // Governance ceremony succeeds by passing `--kit` from offline storage
+    // under an elevated `clu sudo` lease.
+    enroll_test_sudo(&admin_cfg, &endpoint);
     let kit_path = init_out.join("recovery-kit.ucloud-recovery.json");
-    let ha_on = run_clu(
+    let ha_on = run_clu_sudo(
         &admin_cfg,
+        &endpoint,
         &[
-            "--endpoint",
-            &endpoint,
             "cluster",
             "enable-ha",
             "--yes",
@@ -835,7 +886,7 @@ async fn offline_kit_enables_ha_and_recovers_admin_without_local_root() {
             "correct-horse-battery",
         ],
     );
-    assert_ok(&ha_on, "clu cluster enable-ha --kit");
+    assert_ok(&ha_on, "clu sudo -- clu cluster enable-ha --kit");
 
     // Break-glass admin cert recovery also works purely from `--kit`.
     // Also verify Finding 16 & 17: if an unrelated local root exists for `home`

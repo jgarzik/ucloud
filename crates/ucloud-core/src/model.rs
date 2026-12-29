@@ -173,13 +173,12 @@ impl PrincipalRecord {
     }
 
     /// Standing (non-elevated) role used day-to-day under Zero Standing
-    /// Privileges (ZSP). Admin-eligible humans default to `Operator` (which
-    /// provides read-only `ucloud-cluster-viewer` observability + own
-    /// namespace `edit`, without any standing cluster-admin or org-admin
-    /// mutations).
+    /// Privileges (ZSP). Admin-eligible humans default to `Developer` on
+    /// `ucloud-ctl` (read-only cluster observability + own namespace/certs/WG,
+    /// with zero standing maintenance, node, user, SSH-seal, or HA mutations).
     pub fn standing_role(&self) -> Role {
         if self.is_admin_eligible() {
-            Role::Operator
+            Role::Developer
         } else {
             self.role
         }

@@ -119,14 +119,15 @@ pub async fn cmd_bootstrap_ceremony(
         );
         (cfg.node0_wireguard_ip()?, existing.dir)
     } else {
-        bootstrap_primary_node(
+        bootstrap_primary_and_enroll(
             &org_root,
             &cfg,
             &root_kp,
             &bins_dir,
             &opts.ssh,
             opts.endpoint_override.clone(),
-        )?
+        )
+        .await?
     };
 
     if !parsed_peers.is_empty() {
@@ -183,6 +184,26 @@ fn preflight_bootstrap_ssh(
         ssh_check_reachable(&peer_ssh)?;
     }
     Ok(())
+}
+
+async fn bootstrap_primary_and_enroll(
+    org_root: &LocalOrgRoot,
+    cfg: &ClusterConfig,
+    root_kp: &DualRootKeypair,
+    bins_dir: &Path,
+    ssh: &SshTarget,
+    endpoint_override: Option<String>,
+) -> Result<(Ipv4Addr, PathBuf)> {
+    let res = bootstrap_primary_node(
+        org_root,
+        cfg,
+        root_kp,
+        bins_dir,
+        ssh,
+        endpoint_override.clone(),
+    )?;
+    enroll_founding_admin_elevation(&cfg.org_name, endpoint_override).await;
+    Ok(res)
 }
 
 fn bootstrap_primary_node(
@@ -478,6 +499,49 @@ async fn bootstrap_ha_peers(
         );
     }
     Ok(())
+}
+
+async fn enroll_founding_admin_elevation(
+    org_name: &str,
+    endpoint_override: Option<String>,
+) {
+    let has_env = crate::sudo::read_non_interactive_passphrase(None)
+        .ok()
+        .flatten()
+        .is_some();
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) && !has_env {
+        println!(
+            "\nZero Standing Privileges: run `clu --org {org_name} sudo \
+             enroll` before running admin commands."
+        );
+        return;
+    }
+    let Ok(ctx) = load_active_context(Some(org_name)) else {
+        return;
+    };
+    let Ok(client) = CluClient::connect_standing(ctx, endpoint_override).await
+    else {
+        return;
+    };
+    if wait_for_primary_manifest(&client).await.is_err() {
+        println!(
+            "\nNote: controller API not yet reachable; run `clu --org \
+             {org_name} sudo enroll` once connected."
+        );
+        return;
+    }
+    println!(
+        "\nZero Standing Privileges: configuring `clu sudo` step-up auth for \
+         founding admin..."
+    );
+    if let Err(err) =
+        crate::sudo::enroll_elevation_with_client(&client, None, None).await
+    {
+        eprintln!(
+            "Warning: could not enroll step-up auth during bootstrap ({err}); \
+             run `clu --org {org_name} sudo enroll` manually."
+        );
+    }
 }
 
 async fn wait_for_primary_manifest(

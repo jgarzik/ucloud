@@ -439,6 +439,29 @@ pub async fn cmd_enroll(
         resp.manifest.authoritative.org_name
     );
     println!("Credentials saved to {}", ctx_dir.display());
+    if matches!(invite.role, Role::OrgAdmin | Role::ClusterAdmin) {
+        let has_non_interactive =
+            crate::sudo::read_non_interactive_passphrase(None)?.is_some();
+        if std::io::IsTerminal::is_terminal(&std::io::stdin())
+            || has_non_interactive
+        {
+            println!(
+                "\nAdmin principals operate with Zero Standing Privileges. \
+                 Setting up your `clu sudo` step-up factor..."
+            );
+            let ctx = load_active_context(Some(
+                &resp.manifest.authoritative.org_name,
+            ))?;
+            let client = CluClient::connect_standing(ctx, None).await?;
+            crate::sudo::enroll_elevation_with_client(&client, None, None)
+                .await?;
+        } else {
+            println!(
+                "Note: enroll your `clu sudo` step-up factor before running \
+                 admin actions (`clu sudo enroll`)."
+            );
+        }
+    }
     Ok(())
 }
 

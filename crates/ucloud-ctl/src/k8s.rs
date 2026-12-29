@@ -26,11 +26,18 @@ pub async fn reconcile_user_namespace(
     let manifest = render_user_k8s_yaml(principal, quotas);
     let result = apply_yaml(kc_path, &manifest).await;
     match result {
-        Ok(()) => info!(
-            user = %principal.username,
-            namespace = %principal.k8s_namespace,
-            "reconciled Kubernetes namespace and quota"
-        ),
+        Ok(()) => {
+            cleanup_legacy_standing_admin_binding(
+                kc_path,
+                &principal.username,
+            )
+            .await;
+            info!(
+                user = %principal.username,
+                namespace = %principal.k8s_namespace,
+                "reconciled Kubernetes namespace and quota"
+            );
+        }
         Err(err) => warn!(
             user = %principal.username,
             error = %err,
@@ -113,6 +120,7 @@ pub async fn issue_user_kubeconfig_token(
 
     let manifest = render_user_k8s_yaml(principal, quotas);
     apply_yaml(kc_path, &manifest).await?;
+    cleanup_legacy_standing_admin_binding(kc_path, &principal.username).await;
 
     let output = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
@@ -706,6 +714,28 @@ pub fn render_user_k8s_yaml(
     yaml
 }
 
+/// Removes any pre-ZSP standing `ClusterRoleBinding/ucloud-admin-{user}` so
+/// existing clusters upgraded to Zero Standing Privileges immediately revoke
+/// standing `cluster-admin` bindings while keeping `ucloud-cluster-viewer`.
+async fn cleanup_legacy_standing_admin_binding(
+    kc_path: &Path,
+    username: &str,
+) {
+    let _ = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "delete",
+            "clusterrolebinding",
+            &format!("ucloud-admin-{username}"),
+            "--ignore-not-found",
+            "--request-timeout=10s",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
 fn append_user_cluster_bindings(
     yaml: &mut String,
     principal: &PrincipalRecord,
@@ -737,29 +767,6 @@ fn append_user_cluster_bindings(
             ),
             viewer_role = render_cluster_viewer_role_yaml(),
             viewer_role_name = CLUSTER_VIEWER_ROLE_NAME,
-            user = user,
-            ns = ns,
-        );
-    }
-
-    if matches!(principal.role, Role::OrgAdmin | Role::ClusterAdmin) {
-        let _ = write!(
-            yaml,
-            concat!(
-                "---\n",
-                "apiVersion: rbac.authorization.k8s.io/v1\n",
-                "kind: ClusterRoleBinding\n",
-                "metadata:\n",
-                "  name: ucloud-admin-{user}\n",
-                "subjects:\n",
-                "  - kind: ServiceAccount\n",
-                "    name: ucloud-user\n",
-                "    namespace: {ns}\n",
-                "roleRef:\n",
-                "  kind: ClusterRole\n",
-                "  name: cluster-admin\n",
-                "  apiGroup: rbac.authorization.k8s.io\n",
-            ),
             user = user,
             ns = ns,
         );
@@ -831,7 +838,11 @@ mod tests {
             render_user_k8s_yaml(&admin, &UserQuotaDefaults::default());
         assert!(admin_yaml.contains("kind: ClusterRoleBinding\n"));
         assert!(admin_yaml.contains("  name: ucloud-viewer-alice\n"));
-        assert!(admin_yaml.contains("  name: ucloud-admin-alice\n"));
+        // Zero Standing Privileges: standing admin kubeconfig must NEVER bind
+        // cluster-admin (cluster-admin is issued only via ephemeral `clu sudo`
+        // lease ServiceAccounts).
+        assert!(!admin_yaml.contains("  name: ucloud-admin-alice\n"));
+        assert!(!admin_yaml.contains("  name: cluster-admin\n"));
         assert!(admin_yaml.contains("kind: LimitRange\n"));
         assert!(admin_yaml.contains("  name: ucloud-default-limits\n"));
     }

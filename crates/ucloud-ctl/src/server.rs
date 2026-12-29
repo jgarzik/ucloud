@@ -449,10 +449,19 @@ async fn authenticate_caller(
         .await;
     }
 
+    // Zero Standing Privileges: human admin principals authenticating with a
+    // standing cert (no active `ElevationLease`) receive only their standing
+    // non-admin role (`developer`) until they elevate via `clu sudo`.
+    let effective_role = if principal.kind == PrincipalKind::Human {
+        principal.standing_role()
+    } else {
+        principal.role
+    };
+
     Ok(CallerIdentity {
         username: principal.username,
         kind: principal.kind,
-        role: principal.role,
+        role: effective_role,
         org_domain: state.config().org_domain.clone(),
         constraints: principal.constraints,
         elevation_lease_id: None,
@@ -1623,7 +1632,8 @@ async fn list_wg_devices(
     authorize(&caller, &Action::ReadStatus)?;
     let all: Vec<WgDeviceRecord> =
         list_json(state.store(), "/ucloud/wg-devices/").await?;
-    let filtered = if caller.role >= Role::ClusterAdmin {
+    let show_all = is_cluster_read_observer(&state, &caller).await;
+    let filtered = if show_all {
         all
     } else {
         all.into_iter()
@@ -2749,7 +2759,8 @@ async fn list_certs(
     authorize(&caller, &Action::ReadStatus)?;
     let all: Vec<IssuedCertRecord> =
         list_json(state.store(), "/ucloud/certs/").await?;
-    let filtered = if caller.role >= Role::ClusterAdmin {
+    let show_all = is_cluster_read_observer(&state, &caller).await;
+    let filtered = if show_all {
         all
     } else {
         all.into_iter()
@@ -2757,6 +2768,26 @@ async fn list_certs(
             .collect()
     };
     Ok(Json(filtered))
+}
+
+async fn is_cluster_read_observer(
+    state: &AppState,
+    caller: &CallerIdentity,
+) -> bool {
+    if caller.role >= Role::Operator {
+        return true;
+    }
+    if caller.kind != PrincipalKind::Human {
+        return false;
+    }
+    get_json::<PrincipalRecord>(
+        state.store(),
+        &format!("/ucloud/principals/{}", caller.username),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|p| p.is_admin_eligible() || p.role == Role::Operator)
 }
 
 async fn issue_service_cert(
@@ -2973,6 +3004,7 @@ mod tests {
     struct TestServer {
         base: String,
         init: InitArtifacts,
+        standing_admin: reqwest::Client,
         admin: reqwest::Client,
         pinned: reqwest::Client,
         handle: tokio::task::JoinHandle<()>,
@@ -2984,7 +3016,7 @@ mod tests {
         }
     }
 
-    async fn spawn_test_server() -> TestServer {
+    async fn spawn_raw_test_server() -> TestServer {
         let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
         let init =
             init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
@@ -3002,7 +3034,7 @@ mod tests {
         });
 
         let ca = init.manifest.ca_bundle_pem();
-        let admin = build_mtls_client(
+        let standing_admin = build_mtls_client(
             &ca,
             &init.admin_cert.chain_pem,
             init.admin_cert.key_pem.as_deref().unwrap(),
@@ -3012,10 +3044,53 @@ mod tests {
         TestServer {
             base,
             init,
-            admin,
+            admin: standing_admin.clone(),
+            standing_admin,
             pinned,
             handle,
         }
+    }
+
+    async fn spawn_test_server() -> TestServer {
+        let mut srv = spawn_raw_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+        let pass = "test-sudo-elevation-passphrase";
+        let enroll_resp = srv
+            .standing_admin
+            .post(format!("{}/v1/elevation/auth/enroll", srv.base))
+            .json(&EnrollElevationFactorRequest {
+                factor: ElevationFactorKind::Passphrase,
+                passphrase: Some(pass.to_string()),
+                totp_code: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enroll_resp.status(), reqwest::StatusCode::OK);
+
+        let (csr_pem, key_pem) = generate_p384_csr("alice", &[], &[]).unwrap();
+        let lease_resp: CreateElevationLeaseResponse = srv
+            .standing_admin
+            .post(format!("{}/v1/elevation/leases", srv.base))
+            .json(&CreateElevationLeaseRequest {
+                role: Role::OrgAdmin,
+                ttl_secs: Some(1800),
+                reason: Some("test server elevated admin".into()),
+                factor: ElevationFactorKind::Passphrase,
+                credential: pass.to_string(),
+                csr_pem,
+                include_kubeconfig: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        srv.admin =
+            build_mtls_client(&ca, &lease_resp.cert.chain_pem, &key_pem)
+                .unwrap();
+        srv
     }
 
     #[tokio::test]
@@ -4891,12 +4966,7 @@ mod tests {
     ) {
         let srv = spawn_test_server().await;
         let ca = srv.init.manifest.ca_bundle_pem();
-        let admin = build_mtls_client(
-            &ca,
-            &srv.init.admin_cert.chain_pem,
-            srv.init.admin_cert.key_pem.as_deref().unwrap(),
-        )
-        .unwrap();
+        let admin = srv.admin.clone();
 
         // Developer cannot seal or unseal cluster SSH.
         let dev_resp: CreateUserResponse = admin
@@ -5017,14 +5087,9 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn elevation_auth_passphrase_totp_lease_revocation_and_lockout_recovery(
     ) {
-        let srv = spawn_test_server().await;
+        let srv = spawn_raw_test_server().await;
         let ca = srv.init.manifest.ca_bundle_pem();
-        let admin = build_mtls_client(
-            &ca,
-            &srv.init.admin_cert.chain_pem,
-            srv.init.admin_cert.key_pem.as_deref().unwrap(),
-        )
-        .unwrap();
+        let admin = srv.standing_admin.clone();
 
         // 1. Status starts unenrolled with ClusterAdmin + OrgAdmin eligibility.
         let status: ElevationAuthStatusResponse = admin
@@ -5224,5 +5289,84 @@ mod tests {
             .unwrap();
         assert!(!after_reset.enrolled);
         assert!(after_reset.locked_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn standing_admin_cert_allows_readonly_and_denies_mutating_apis() {
+        let srv = spawn_test_server().await;
+
+        // Read-only cluster observation works with standing cert (zero sudo fatigue).
+        for path in [
+            "/v1/status",
+            "/v1/nodes",
+            "/v1/users",
+            "/v1/wg/devices",
+            "/v1/certs",
+            "/v1/maintenance",
+        ] {
+            assert_eq!(
+                srv.standing_admin
+                    .get(format!("{}{path}", srv.base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK,
+                "standing admin must be able to read {path}"
+            );
+        }
+
+        // All mutating admin APIs are strictly forbidden without `clu sudo`.
+        assert_eq!(
+            srv.standing_admin
+                .post(format!("{}/v1/users", srv.base))
+                .json(&CreateUserRequest {
+                    username: "carol".into(),
+                    email: None,
+                    kind: PrincipalKind::Human,
+                    role: Role::Developer,
+                    constraints: PolicyConstraints::default(),
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            srv.standing_admin
+                .post(format!("{}/v1/cluster/seal", srv.base))
+                .json(&SealClusterSshRequest::default())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            srv.standing_admin
+                .post(format!("{}/v1/maintenance/pause", srv.base))
+                .json(&PauseMaintenanceRequest::default())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            srv.standing_admin
+                .post(format!("{}/v1/nodes", srv.base))
+                .json(&CreateNodeRequest {
+                    hostname: "worker-zsp".into(),
+                    role: NodeRole::Worker,
+                    endpoint: None,
+                    keep_breakglass_ssh: false,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
     }
 }

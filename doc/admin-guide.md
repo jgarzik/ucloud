@@ -415,6 +415,45 @@ clu node reboot worker-1
 clu node reboot node2 --force
 ```
 
+## Zero Standing Privileges (`clu sudo`) & Break-Glass SSH Seal
+
+Ulti-cloud enforces **Zero Standing Privileges (ZSP)** for human
+administrators across both `ucloud-ctl` and Kubernetes (`k3s`):
+
+- **Standing day-to-day identity:** Admin-eligible accounts (`org-admin` and
+  `cluster-admin`) authenticate day-to-day with non-admin standing credentials
+  and receive read-only `ClusterRole/ucloud-cluster-viewer` observability
+  (`kubectl get nodes`, `kubectl top`, `get pods -A`, `pods/log`, `events`,
+  `cert-manager` status — explicitly excluding `Secrets`, `exec`, and all
+  writes) plus `edit` in their own `u-<user>` namespace.
+- **Step-up elevation (`clu sudo`):** Mutating admin APIs (`user add/revoke`,
+  `node add/reboot/revoke`, `maintenance pause/resume`, `cluster seal/unseal`,
+  `enable-ha`) and Kubernetes `cluster-admin` require an active server-verified
+  elevation lease backed by Argon2id passphrase (RFC 9106) or TOTP (RFC 6238):
+  ```bash
+  clu sudo enroll                              # set passphrase or TOTP once
+  clu sudo status                              # view enrollment & active leases
+  clu sudo -- clu cluster seal                 # one-shot (5m cap, instant drop)
+  clu sudo -- kubectl -n kube-system get pods  # isolated tmpfs KUBECONFIG
+  clu sudo shell --ttl 15m --reason "upgrade"  # elevated subshell (max 60m)
+  clu sudo -k                                  # revoke active lease immediately
+  ```
+  Elevated mTLS certificates and per-lease Kubernetes `ServiceAccount` tokens
+  are stored strictly in `0700` `tmpfs` (`$XDG_RUNTIME_DIR` or `/dev/shm`),
+  never touch `~/.kube/config`, and are revoked immediately on exit or timeout.
+  After 5 consecutive failed step-up attempts, elevation enters a 15-minute
+  exponential cooldown; lost factors or lockouts are reset offline via
+  `clu recovery admin-cert --reset-elevation`.
+- **Break-glass SSH sealing:** Once WireGuard and `k3s` are verified, seal TCP
+  `22` cluster-wide through the signed Global Manifest (`clud` drops TCP `22`
+  on all interfaces and auto-seals newly joined nodes):
+  ```bash
+  clu sudo -- clu cluster seal
+  clu sudo -- clu cluster unseal --ttl 30m --reason "emergency host debug"
+  ```
+  Temporary unseal windows are capped at 2 hours and auto-reseal locally inside
+  `clud` even if `ucloud-ctl` is temporarily unreachable.
+
 ## Firewall and network isolation
 
 Every node runs a persistent deny-by-default `nftables` ruleset
