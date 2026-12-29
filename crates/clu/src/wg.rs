@@ -518,9 +518,11 @@ pub async fn cmd_kubeconfig(
     );
 
     if !no_merge {
-        if let Ok(home) = std::env::var("HOME") {
-            let default_kube =
-                PathBuf::from(home).join(".kube").join("config");
+        let merge_target = resolve_merge_kubeconfig_path(
+            std::env::var_os("KUBECONFIG").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        );
+        if let Some(default_kube) = merge_target {
             merge_kubeconfig_file(&default_kube, &resp.kubeconfig_yaml)?;
             println!(
                 "Merged context `ucloud-{org_name}` into {} (set as current-context).",
@@ -532,6 +534,24 @@ pub async fn cmd_kubeconfig(
     }
     println!("Run: export KUBECONFIG={}", per_org_path.display());
     Ok(())
+}
+
+/// Resolves the default kubeconfig merge target: the first non-empty path in
+/// `KUBECONFIG` if set, otherwise `$HOME/.kube/config`.
+pub fn resolve_merge_kubeconfig_path(
+    kubeconfig_env: Option<&std::ffi::OsStr>,
+    home_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(kc) = kubeconfig_env {
+        for p in std::env::split_paths(kc) {
+            if !p.as_os_str().is_empty() {
+                return Some(p);
+            }
+        }
+    }
+    home_env
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".kube").join("config"))
 }
 
 pub fn render_workstation_wg_conf(
@@ -666,5 +686,31 @@ mod tests {
             .unwrap();
         assert!(n2_pos < routes_pos && routes_pos < n1_pos);
         assert!(conf.contains("AllowedIPs = 10.143.0.1/32"));
+    }
+
+    #[test]
+    fn resolves_kubeconfig_merge_path_from_env_or_home() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_merge_kubeconfig_path(
+                Some(OsStr::new("/tmp/work.yaml:/tmp/other.yaml")),
+                Some(OsStr::new("/home/alice")),
+            ),
+            Some(PathBuf::from("/tmp/work.yaml"))
+        );
+        assert_eq!(
+            resolve_merge_kubeconfig_path(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/alice")),
+            ),
+            Some(PathBuf::from("/home/alice/.kube/config"))
+        );
+        assert_eq!(
+            resolve_merge_kubeconfig_path(
+                None,
+                Some(OsStr::new("/home/alice")),
+            ),
+            Some(PathBuf::from("/home/alice/.kube/config"))
+        );
     }
 }

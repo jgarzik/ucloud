@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -119,22 +119,55 @@ impl KubeconfigEntry {
 }
 
 /// Safely merges `incoming_yaml` (returned by `ucloud-ctl`) into `target_path`
-/// (`~/.kube/config` or custom `--out`), preserving all unrelated clusters,
-/// contexts, users, exec plugins, and comments byte-for-byte.
+/// (`~/.kube/config`, `$KUBECONFIG`, or custom `--out`), preserving all
+/// unrelated clusters, contexts, users, exec plugins, comments, and symlinks.
+///
+/// Writes a `0600` backup (`<target>.ucloud-bak`) whenever updating an
+/// existing non-empty file.
 pub fn merge_kubeconfig_file(
     target_path: &Path,
     incoming_yaml: &str,
 ) -> Result<()> {
-    if !target_path.exists() {
-        return write_mode(target_path, incoming_yaml, 0o600);
+    let write_target = resolve_symlink_target(target_path)?;
+    if !write_target.exists() {
+        return write_mode(&write_target, incoming_yaml, 0o600);
     }
-    let existing = std::fs::read_to_string(target_path)
-        .with_context(|| format!("reading {}", target_path.display()))?;
+    let existing = std::fs::read_to_string(&write_target)
+        .with_context(|| format!("reading {}", write_target.display()))?;
     if existing.trim().is_empty() {
-        return write_mode(target_path, incoming_yaml, 0o600);
+        return write_mode(&write_target, incoming_yaml, 0o600);
     }
     let merged = merge_kubeconfig_contents(&existing, incoming_yaml)?;
-    write_mode(target_path, &merged, 0o600)
+    let backup_path = backup_path_for(&write_target);
+    write_mode(&backup_path, &existing, 0o600)?;
+    write_mode(&write_target, &merged, 0o600)
+}
+
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .with_context(|| format!("resolving {}", path.display()));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let link = std::fs::read_link(path).with_context(|| {
+                format!("reading symlink {}", path.display())
+            })?;
+            let resolved = if link.is_absolute() {
+                link
+            } else {
+                path.parent().unwrap_or_else(|| Path::new(".")).join(link)
+            };
+            return Ok(resolved);
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".ucloud-bak");
+    PathBuf::from(os)
 }
 
 /// Pure string-to-string merger supporting both YAML and JSON kubeconfigs.
@@ -263,7 +296,7 @@ fn merge_yaml_kubeconfig(
                     "clusters",
                     &entry.cluster_name,
                     |indent| entry.render_cluster_item(indent),
-                );
+                )?;
             }
             Some("contexts") => {
                 saw_contexts = true;
@@ -272,7 +305,7 @@ fn merge_yaml_kubeconfig(
                     "contexts",
                     &entry.context_name,
                     |indent| entry.render_context_item(indent),
-                );
+                )?;
             }
             Some("users") => {
                 saw_users = true;
@@ -281,7 +314,7 @@ fn merge_yaml_kubeconfig(
                     "users",
                     &entry.user_name,
                     |indent| entry.render_user_item(indent),
-                );
+                )?;
             }
             Some("current-context") => {
                 saw_current = true;
@@ -374,10 +407,28 @@ fn upsert_yaml_list_section<F>(
     section_name: &str,
     target_name: &str,
     render_item: F,
-) -> Vec<String>
+) -> Result<Vec<String>>
 where
     F: FnOnce(&str) -> String,
 {
+    if let Some(header) = section_lines.first() {
+        if let Some((_, rhs)) = header.split_once(':') {
+            let without_comment = rhs.split('#').next().unwrap_or(rhs).trim();
+            if !without_comment.is_empty()
+                && without_comment != "[]"
+                && without_comment != "null"
+                && without_comment != "~"
+            {
+                bail!(
+                    "kubeconfig section `{section_name}` uses inline YAML \
+                     flow syntax (`{without_comment}`); refusing to merge to \
+                     avoid dropping existing entries (pass `--no-merge` or \
+                     normalize with `kubectl config view --raw`)"
+                );
+            }
+        }
+    }
+
     let body = section_lines.get(1..).unwrap_or(&[]);
     let mut prefix_lines: Vec<String> = Vec::new();
     let mut items: Vec<Vec<String>> = Vec::new();
@@ -434,7 +485,7 @@ where
     for item in kept_items {
         out.extend(item);
     }
-    out
+    Ok(out)
 }
 
 fn extract_yaml_item_name(
@@ -595,5 +646,43 @@ users:
         let home_kc =
             sample_ucloud_kc("home", "https://10.143.0.1:6443", "tok1");
         assert!(merge_kubeconfig_contents("hello world\n", &home_kc).is_err());
+    }
+
+    #[test]
+    fn refuses_inline_flow_list_to_prevent_data_loss() {
+        let inline = "apiVersion: v1\nkind: Config\nclusters: []\n\
+                      contexts: []\nusers: [{name: prod, user: {token: abc}}]\n";
+        let home_kc =
+            sample_ucloud_kc("home", "https://10.143.0.1:6443", "tok1");
+        let err = merge_kubeconfig_contents(inline, &home_kc).unwrap_err();
+        assert!(err.to_string().contains("inline YAML flow syntax"));
+    }
+
+    #[test]
+    fn preserves_symlink_and_writes_backup_on_merge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real_file = dir.path().join("dotfiles-kubeconfig");
+        let link_file = dir.path().join("kube-config-link");
+        let initial =
+            sample_ucloud_kc("work", "https://10.211.0.1:6443", "tok-work");
+        std::fs::write(&real_file, &initial).unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        let home_kc =
+            sample_ucloud_kc("home", "https://10.143.0.1:6443", "tok-home");
+        merge_kubeconfig_file(&link_file, &home_kc).unwrap();
+
+        // Symlink itself must remain a symlink, real target gets merged, and
+        // `.ucloud-bak` preserves the pre-merge contents.
+        assert!(std::fs::symlink_metadata(&link_file)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let updated = std::fs::read_to_string(&real_file).unwrap();
+        assert!(updated.contains("ucloud-work"));
+        assert!(updated.contains("ucloud-home"));
+        let backup =
+            std::fs::read_to_string(backup_path_for(&real_file)).unwrap();
+        assert_eq!(backup, initial);
     }
 }
