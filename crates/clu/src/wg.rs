@@ -220,8 +220,14 @@ pub async fn cmd_wg_up(
         .to_str()
         .context("non-UTF-8 WireGuard config path")?;
 
-    // Idempotent bounce if interface already exists.
-    let _ = run_wg_quick("down", conf_str);
+    // Idempotent bounce only when the interface already exists (avoids noisy
+    // `is not a WireGuard interface` output on first-time `clu wg up`).
+    if Path::new("/sys/class/net")
+        .join(&state.interface_name)
+        .exists()
+    {
+        let _ = run_wg_quick("down", conf_str);
+    }
     run_wg_quick("up", conf_str)?;
 
     println!(

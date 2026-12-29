@@ -13,6 +13,13 @@ use ucloud_core::{
     NodeId, NodeRole, WireGuardPeer,
 };
 
+/// Ephemeral path passed to `wg syncconf wg0 <path>`.
+///
+/// Must reside inside `/etc/wireguard/` so Ubuntu's enforcing AppArmor profile
+/// `/etc/apparmor.d/wg` (`file rw @{etc_rw}/wireguard/{,**}`) permits `wg` to
+/// open it.
+const WG_SYNCCONF_PATH: &str = "/etc/wireguard/.wg0.syncconf";
+
 /// Firewall parameters for rendering the host's deny-by-default nftables rules.
 #[derive(Debug, Clone)]
 pub struct FirewallSpec {
@@ -170,12 +177,9 @@ impl OsDriver for UbuntuLtsDriver {
                 peers,
                 peer_psks,
             );
-            let tmp = Path::new("/run/ucloud-wg0.syncconf");
+            let tmp = Path::new(WG_SYNCCONF_PATH);
             write_file_mode(tmp, &stripped, 0o600)?;
-            let res = run_cmd(
-                "wg",
-                &["syncconf", "wg0", "/run/ucloud-wg0.syncconf"],
-            );
+            let res = run_cmd("wg", &["syncconf", "wg0", WG_SYNCCONF_PATH]);
             let _ = std::fs::remove_file(tmp);
             res?;
         } else {
@@ -773,5 +777,14 @@ mod tests {
         );
         assert!(!wg.contains("PostUp"));
         assert!(!wg.contains("Endpoint ="));
+    }
+
+    #[test]
+    fn wg_syncconf_path_is_allowed_by_ubuntu_apparmor_profile() {
+        assert!(
+            WG_SYNCCONF_PATH.starts_with("/etc/wireguard/"),
+            "wg syncconf path `{WG_SYNCCONF_PATH}` is outside /etc/wireguard/ \
+             and will be denied by Ubuntu /etc/apparmor.d/wg"
+        );
     }
 }
