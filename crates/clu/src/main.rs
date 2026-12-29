@@ -6,6 +6,7 @@ mod context;
 mod interview;
 mod kubeconfig;
 mod net;
+mod sudo;
 mod vault;
 mod wg;
 
@@ -81,58 +82,7 @@ enum Command {
     },
 
     /// Bootstrap Cluster 0 Node 0 over SSH via local Ansible CSR ceremony.
-    Bootstrap {
-        /// SSH target (e.g. ubuntu@192.168.77.10).
-        #[arg(long)]
-        ssh: String,
-
-        #[arg(long, default_value_t = 22)]
-        ssh_port: u16,
-
-        #[arg(long)]
-        ssh_key: Option<PathBuf>,
-
-        /// Override controller hostname during Stage 2 CSR ceremony.
-        #[arg(long)]
-        hostname: Option<String>,
-
-        /// Override external IP/hostname advertised in manifest and TLS SANs.
-        #[arg(long)]
-        node_endpoint: Option<String>,
-
-        /// Optional secondary HA controller SSH targets (comma-separated or
-        /// repeated, e.g. `--ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12`
-        /// or `ctrl2=ubuntu@203.0.113.11`) to enable HA and join in one Org
-        /// Root unlock.
-        #[arg(long = "ha-peers", value_delimiter = ',')]
-        ha_peers: Vec<String>,
-
-        /// Automatically run `clu wg up` and `clu kubeconfig` after bootstrap.
-        #[arg(long)]
-        connect: bool,
-
-        /// Seal break-glass SSH cluster-wide once `--connect` verifies
-        /// WireGuard and k3s health.
-        #[arg(long)]
-        seal: bool,
-
-        /// Local directory containing prebuilt `clud` and `ucloud-ctl` binaries.
-        #[arg(long)]
-        stage_bins: Option<PathBuf>,
-
-        /// Path to an offline recovery kit (or `.root.json`) when the Org Root
-        /// is not stored in `~/.config/ucloud/roots/`.
-        #[arg(long)]
-        kit: Option<PathBuf>,
-
-        /// Org Root passphrase (prefer UCLOUD_RECOVERY_PASSPHRASE or prompt).
-        #[arg(long)]
-        passphrase: Option<String>,
-
-        /// Shamir shares if Org Root uses M-of-N recovery.
-        #[arg(long = "share")]
-        shares: Vec<String>,
-    },
+    Bootstrap(BootstrapArgs),
 
     /// Manage Cluster 0 lifecycle and HA mode.
     Cluster {
@@ -214,6 +164,81 @@ enum Command {
         #[command(subcommand)]
         action: ContextCmd,
     },
+
+    /// Temporarily elevate to admin privileges via step-up auth (`clu sudo`).
+    Sudo(SudoArgs),
+}
+
+#[derive(clap::Args)]
+struct BootstrapArgs {
+    /// SSH target (e.g. ubuntu@192.168.77.10).
+    #[arg(long)]
+    ssh: String,
+    #[arg(long, default_value_t = 22)]
+    ssh_port: u16,
+    #[arg(long)]
+    ssh_key: Option<PathBuf>,
+    /// Override controller hostname during Stage 2 CSR ceremony.
+    #[arg(long)]
+    hostname: Option<String>,
+    /// Override external IP/hostname advertised in manifest and TLS SANs.
+    #[arg(long)]
+    node_endpoint: Option<String>,
+    /// Optional secondary HA controller SSH targets.
+    #[arg(long = "ha-peers", value_delimiter = ',')]
+    ha_peers: Vec<String>,
+    /// Automatically run `clu wg up` and `clu kubeconfig` after bootstrap.
+    #[arg(long)]
+    connect: bool,
+    /// Seal break-glass SSH cluster-wide once `--connect` verifies WG + k3s.
+    #[arg(long)]
+    seal: bool,
+    /// Local directory containing prebuilt `clud` and `ucloud-ctl` binaries.
+    #[arg(long)]
+    stage_bins: Option<PathBuf>,
+    /// Path to an offline recovery kit (or `.root.json`).
+    #[arg(long)]
+    kit: Option<PathBuf>,
+    /// Org Root passphrase (prefer UCLOUD_RECOVERY_PASSPHRASE or prompt).
+    #[arg(long)]
+    passphrase: Option<String>,
+    /// Shamir shares if Org Root uses M-of-N recovery.
+    #[arg(long = "share")]
+    shares: Vec<String>,
+}
+
+#[derive(clap::Args)]
+struct SudoArgs {
+    /// Drop/revoke active elevation lease(s) (`clu sudo -k`).
+    #[arg(short = 'k', long = "drop")]
+    drop_lease: bool,
+
+    /// Target elevated role (`org-admin` or `cluster-admin`).
+    #[arg(long, value_enum)]
+    role: Option<CliElevationRole>,
+
+    /// Lease duration (e.g. `5m`, `15m`, max `60m`).
+    #[arg(long)]
+    ttl: Option<String>,
+
+    /// Audit reason recorded on the elevation lease.
+    #[arg(long)]
+    reason: Option<String>,
+
+    /// Step-up factor to use (`passphrase` or `totp`).
+    #[arg(long, value_enum)]
+    factor: Option<CliElevationFactor>,
+
+    /// Read elevation passphrase non-interactively from file descriptor N.
+    #[arg(long)]
+    elevation_passphrase_fd: Option<u32>,
+
+    #[command(subcommand)]
+    action: Option<SudoCmd>,
+
+    /// Command to execute under an ephemeral elevated lease (`clu sudo -- <cmd>`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -310,6 +335,9 @@ enum RecoveryCmd {
         passphrase: Option<String>,
         #[arg(long = "share")]
         shares: Vec<String>,
+        /// Also reset enrolled step-up elevation factors and clear lockout.
+        #[arg(long)]
+        reset_elevation: bool,
     },
     /// Securely wipe lingering plaintext `paper-backup.txt` and Shamir share
     /// files after verifying an offline backup (optionally removing the local
@@ -326,6 +354,67 @@ enum RecoveryCmd {
         /// require passing `--kit <offline-path>`.
         #[arg(long)]
         remove_local_root: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliElevationRole {
+    ClusterAdmin,
+    OrgAdmin,
+}
+
+impl From<CliElevationRole> for Role {
+    fn from(r: CliElevationRole) -> Self {
+        match r {
+            CliElevationRole::ClusterAdmin => Self::ClusterAdmin,
+            CliElevationRole::OrgAdmin => Self::OrgAdmin,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliElevationFactor {
+    Passphrase,
+    Totp,
+}
+
+impl From<CliElevationFactor> for ucloud_core::ElevationFactorKind {
+    fn from(f: CliElevationFactor) -> Self {
+        match f {
+            CliElevationFactor::Passphrase => Self::Passphrase,
+            CliElevationFactor::Totp => Self::Totp,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum SudoCmd {
+    /// Enroll a step-up authentication factor (`passphrase` or `totp`).
+    Enroll {
+        #[arg(long, value_enum)]
+        factor: Option<CliElevationFactor>,
+        #[arg(long)]
+        elevation_passphrase_fd: Option<u32>,
+    },
+    /// Show elevation enrollment status, lockout state, and active leases.
+    Status,
+    /// Launch an isolated elevated subshell (`tmpfs` credentials, auto-revokes on exit).
+    Shell {
+        #[arg(long, value_enum)]
+        role: Option<CliElevationRole>,
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, value_enum)]
+        factor: Option<CliElevationFactor>,
+        #[arg(long)]
+        elevation_passphrase_fd: Option<u32>,
+    },
+    /// Immediately drop/revoke an active elevation lease and wipe tmpfs creds.
+    Drop {
+        /// Optional lease ID (defaults to current shell's lease or all own leases).
+        lease_id: Option<String>,
     },
 }
 
@@ -591,36 +680,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
             write_recovery_plaintext,
             force,
         }),
-        Command::Bootstrap {
-            ssh,
-            ssh_port,
-            ssh_key,
-            hostname,
-            node_endpoint,
-            ha_peers,
-            connect,
-            seal,
-            stage_bins,
-            kit,
-            passphrase,
-            shares,
-        } => {
+        Command::Bootstrap(b) => {
             ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
                 org: cli.org,
                 ssh: SshTarget {
-                    target: ssh,
-                    port: ssh_port,
-                    ssh_key,
+                    target: b.ssh,
+                    port: b.ssh_port,
+                    ssh_key: b.ssh_key,
                 },
-                hostname_override: hostname,
-                node_endpoint,
-                ha_peers,
-                connect,
-                seal,
-                stage_bins,
-                kit,
-                passphrase,
-                shares,
+                hostname_override: b.hostname,
+                node_endpoint: b.node_endpoint,
+                ha_peers: b.ha_peers,
+                connect: b.connect,
+                seal: b.seal,
+                stage_bins: b.stage_bins,
+                kit: b.kit,
+                passphrase: b.passphrase,
+                shares: b.shares,
                 endpoint_override: cli.endpoint,
             })
             .await
@@ -663,6 +739,86 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Context { action } => {
             dispatch_context(action, cli.org.as_deref())
+        }
+        Command::Sudo(args) => {
+            let code = dispatch_sudo(cli.org, cli.endpoint, args).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn dispatch_sudo(
+    org: Option<String>,
+    endpoint: Option<String>,
+    args: SudoArgs,
+) -> Result<i32> {
+    if args.drop_lease {
+        sudo::cmd_sudo_drop(org.as_deref(), endpoint, None).await?;
+        return Ok(0);
+    }
+    let base_role = args.role.map(Into::into);
+    let base_factor = args.factor.map(Into::into);
+    match args.action {
+        Some(SudoCmd::Enroll {
+            factor: f,
+            elevation_passphrase_fd: fd,
+        }) => {
+            sudo::cmd_sudo_enroll(
+                org.as_deref(),
+                endpoint,
+                f.map(Into::into).or(base_factor),
+                fd.or(args.elevation_passphrase_fd),
+            )
+            .await?;
+            Ok(0)
+        }
+        Some(SudoCmd::Status) => {
+            sudo::cmd_sudo_status(org.as_deref(), endpoint).await?;
+            Ok(0)
+        }
+        Some(SudoCmd::Shell {
+            role: r,
+            ttl: t,
+            reason: rsn,
+            factor: f,
+            elevation_passphrase_fd: fd,
+        }) => {
+            sudo::cmd_sudo_shell(sudo::SudoOpts {
+                org,
+                endpoint,
+                role: r.map(Into::into).or(base_role),
+                ttl: t.or(args.ttl),
+                reason: rsn.or(args.reason),
+                factor: f.map(Into::into).or(base_factor),
+                passphrase_fd: fd.or(args.elevation_passphrase_fd),
+            })
+            .await
+        }
+        Some(SudoCmd::Drop { lease_id }) => {
+            sudo::cmd_sudo_drop(org.as_deref(), endpoint, lease_id).await?;
+            Ok(0)
+        }
+        None => {
+            if args.command.is_empty() {
+                sudo::cmd_sudo_status(org.as_deref(), endpoint).await?;
+                return Ok(0);
+            }
+            sudo::cmd_sudo_exec(
+                sudo::SudoOpts {
+                    org,
+                    endpoint,
+                    role: base_role,
+                    ttl: args.ttl,
+                    reason: args.reason,
+                    factor: base_factor,
+                    passphrase_fd: args.elevation_passphrase_fd,
+                },
+                &args.command,
+            )
+            .await
         }
     }
 }
@@ -764,6 +920,7 @@ async fn dispatch_recovery(
             kit,
             passphrase,
             shares,
+            reset_elevation,
         } => {
             ceremony::cmd_recovery_admin_cert(
                 org,
@@ -772,6 +929,7 @@ async fn dispatch_recovery(
                 kit.as_deref(),
                 passphrase,
                 &shares,
+                reset_elevation,
             )
             .await
         }

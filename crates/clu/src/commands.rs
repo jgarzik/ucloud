@@ -872,6 +872,19 @@ pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
         "Principal:    {} (role: {})",
         ctx.meta.username, ctx.meta.role
     );
+    if let Some(elev) =
+        crate::sudo::active_elevation_for_org(&ctx.meta.org_name)
+    {
+        println!(
+            "Session:      ELEVATED (role: {}, lease: {}, expires: {})",
+            elev.role, elev.lease_id, elev.expires
+        );
+    } else if matches!(ctx.meta.role, Role::OrgAdmin | Role::ClusterAdmin) {
+        println!(
+            "Session:      standing (non-admin; use `clu sudo` for admin \
+             actions)"
+        );
+    }
     println!("Namespace:    {}", ctx.meta.k8s_namespace);
     println!(
         "Client cert:  expires {} ({hours}h remaining, {renew_note})",

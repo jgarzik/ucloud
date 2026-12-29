@@ -11,10 +11,34 @@ pub struct CluClient {
     pub ctx: LoadedContext,
     endpoint_override: Option<String>,
     last_endpoint: std::sync::Mutex<Option<String>>,
+    /// Optional ephemeral elevated cert/key override (`clu sudo`).
+    elevation_creds: Option<(String, String)>,
 }
 
 impl CluClient {
     pub async fn connect(
+        ctx: LoadedContext,
+        endpoint_override: Option<String>,
+    ) -> Result<Self> {
+        let elevation_creds = load_env_elevation_creds(&ctx.meta.org_name);
+        let ep_override =
+            endpoint_override.or_else(|| ctx.meta.endpoint_override.clone());
+        let mut client = Self {
+            ctx,
+            endpoint_override: ep_override,
+            last_endpoint: std::sync::Mutex::new(None),
+            elevation_creds,
+        };
+        if client.elevation_creds.is_none() && client.ctx.needs_auto_renewal()
+        {
+            let _ = client.renew_self_cert().await;
+        }
+        Ok(client)
+    }
+
+    /// Connects strictly using the standing (non-elevated) mTLS identity,
+    /// ignoring any ambient `UCLOUD_ELEVATION_*` environment variables.
+    pub async fn connect_standing(
         ctx: LoadedContext,
         endpoint_override: Option<String>,
     ) -> Result<Self> {
@@ -24,6 +48,7 @@ impl CluClient {
             ctx,
             endpoint_override: ep_override,
             last_endpoint: std::sync::Mutex::new(None),
+            elevation_creds: None,
         };
         if client.ctx.needs_auto_renewal() {
             let _ = client.renew_self_cert().await;
@@ -185,13 +210,22 @@ impl CluClient {
     }
 
     fn http_client(&self) -> Result<reqwest::Client> {
-        build_mtls_client(
-            &self.ctx.manifest.ca_bundle_pem(),
-            &self.ctx.cert_chain_pem,
-            &self.ctx.key_pem,
-        )
-        .map_err(Into::into)
+        let (cert, key) = match &self.elevation_creds {
+            Some((c, k)) => (c.as_str(), k.as_str()),
+            None => {
+                (self.ctx.cert_chain_pem.as_str(), self.ctx.key_pem.as_str())
+            }
+        };
+        build_mtls_client(&self.ctx.manifest.ca_bundle_pem(), cert, key)
+            .map_err(Into::into)
     }
+}
+
+fn load_env_elevation_creds(org_name: &str) -> Option<(String, String)> {
+    let env = crate::sudo::active_elevation_for_org(org_name)?;
+    let cert = std::fs::read_to_string(&env.cert_path).ok()?;
+    let key = std::fs::read_to_string(&env.key_path).ok()?;
+    Some((cert, key))
 }
 
 fn is_failover_status(status: reqwest::StatusCode) -> bool {

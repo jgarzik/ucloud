@@ -1134,6 +1134,7 @@ pub async fn cmd_recovery_admin_cert(
     kit_path: Option<&Path>,
     passphrase: Option<String>,
     shares: &[String],
+    reset_elevation_auth: bool,
 ) -> Result<()> {
     // Load the recovery kit FIRST so any local root/context lookup is strictly
     // scoped to `recovery_kit.org_name` and can never pull settings from a
@@ -1170,7 +1171,7 @@ pub async fn cmd_recovery_admin_cert(
         csr_pem,
         nonce: hex::encode(nonce_bytes),
         issued_at: Utc::now(),
-        reset_elevation_auth: false,
+        reset_elevation_auth,
     };
     let payload_json = serde_json::to_string(&payload)?;
     let mut msg = b"ucloud-admin-recovery-v1:".to_vec();
