@@ -144,19 +144,25 @@ clu recovery verify \
   --share 'ucloud-share-v1:...'
 ```
 
-To reconstruct your local Org Root on a new workstation from the paper backup:
+To reconstruct your local Org Root on a new workstation from the paper backup
+(passing `--config ucloud.toml` with the network CIDRs printed on
+`paper-backup.txt`):
 
 ```bash
 clu recovery restore \
   --org-name acme \
   --org-id org_... \
+  --config ./acme-init/ucloud.toml \
   --mnemonic "word1 word2 ... word24"
 ```
 
 Once you have verified your offline backup, wipe lingering plaintext
-`paper-backup.txt` / `shamir-share-*.txt` files (and optionally remove the
-local `~/.config/ucloud/roots/<org>.root.json` so daily-driver laptops hold
-zero root material):
+`paper-backup.txt` / `shamir-share-*.txt` files across both the default init
+directory and any recorded `--output-dir` (pass `--dir <path>` to scan an
+extra directory). Add `--remove-local-root` to also remove
+`~/.config/ucloud/roots/<org>.root.json` and any local
+`recovery-kit.ucloud-recovery.json` copies so daily-driver laptops hold zero
+root material:
 
 ```bash
 clu recovery cleanup --org acme

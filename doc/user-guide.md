@@ -123,9 +123,11 @@ kubectl --context ucloud-<org> get pods
 
 By default, `clu kubeconfig` writes `~/.config/ucloud/contexts/<org>/kubeconfig`
 **and** safely merges the org-scoped context (`ucloud-<org>`, user
-`<username>@ucloud-<org>`) into `~/.kube/config` without disturbing other
-Ulti-cloud orgs or external Kubernetes clusters. Pass `--no-merge` to write
-only the per-org file (or `--out <path>` to target a specific kubeconfig).
+`<username>@ucloud-<org>`) into the first path of `$KUBECONFIG` (or
+`~/.kube/config` if unset), preserving symlinks, creating a `0600`
+`.ucloud-bak` backup, and leaving other Ulti-cloud orgs and external
+Kubernetes clusters untouched. Pass `--no-merge` to write only the per-org
+file (or `--out <path>` to target a specific kubeconfig).
 
 If a Cluster 0 HA controller goes offline, re-running `clu wg up` and
 `clu kubeconfig` automatically fails over to a healthy controller. If your
