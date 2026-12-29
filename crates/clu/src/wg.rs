@@ -292,14 +292,42 @@ fn teardown_ucloud_interface(iface: &str) -> Result<()> {
                 if let Some(st) = load_local_wg_state(&entry.path()) {
                     if st.interface_name == iface {
                         if let Some(conf_str) = st.config_path.to_str() {
-                            return run_wg_quick("down", conf_str);
+                            if run_wg_quick("down", conf_str).is_ok() {
+                                return Ok(());
+                            }
                         }
                     }
                 }
             }
         }
     }
-    run_wg_quick("down", iface)
+    if run_wg_quick("down", iface).is_ok() {
+        return Ok(());
+    }
+    // Fallback for orphaned `uc-*` interfaces whose config file is outside
+    // the active UCLOUD_CONFIG_DIR: remove the WireGuard link directly.
+    let safe_uc_name = (iface.starts_with("uc-") || iface == "ucloud0")
+        && iface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !safe_uc_name {
+        bail!("refusing to delete non-Ulti-cloud interface `{iface}`");
+    }
+    let status = if running_as_root() {
+        Command::new("ip")
+            .args(["link", "delete", "dev", iface])
+            .status()
+            .context("executing ip link delete")?
+    } else {
+        Command::new("sudo")
+            .args(["ip", "link", "delete", "dev", iface])
+            .status()
+            .context("executing sudo ip link delete")?
+    };
+    if !status.success() {
+        bail!("failed to tear down conflicting interface `{iface}`");
+    }
+    Ok(())
 }
 
 /// Orders `relay_peers` so the verified live controller matching

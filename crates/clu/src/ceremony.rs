@@ -70,7 +70,8 @@ pub async fn cmd_bootstrap_ceremony(
              `--node-endpoint <ip-or-hostname>`"
         );
     }
-    let parsed_peers = parse_ha_peer_specs(&opts.ha_peers)?;
+    let parsed_peers =
+        parse_ha_peer_specs(&opts.ha_peers, &cfg.node0.hostname)?;
     let root_kp = unlock_org_root(
         &org_root.recovery_kit,
         opts.passphrase,
@@ -241,9 +242,15 @@ async fn finish_bootstrap_summary(
 }
 
 /// Parses `--ha-peers` entries of the form `user@host` (auto-named `node2`,
-/// `node3`, ...) or `hostname=user@host`.
-pub fn parse_ha_peer_specs(raw: &[String]) -> Result<Vec<(String, String)>> {
+/// `node3`, ...) or `hostname=user@host`, rejecting duplicate hostnames or
+/// collisions with the primary controller hostname.
+pub fn parse_ha_peer_specs(
+    raw: &[String],
+    primary_hostname: &str,
+) -> Result<Vec<(String, String)>> {
     let mut peers = Vec::new();
+    let mut seen_hosts = std::collections::BTreeSet::new();
+    seen_hosts.insert(primary_hostname.to_string());
     for (idx, item) in raw.iter().enumerate() {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -256,6 +263,11 @@ pub fn parse_ha_peer_specs(raw: &[String]) -> Result<Vec<(String, String)>> {
                 (format!("node{}", idx + 2), trimmed.to_string())
             };
         ucloud_core::validate_dns_label(&hostname, "ha-peer hostname")?;
+        if !seen_hosts.insert(hostname.clone()) {
+            bail!(
+                "duplicate controller hostname `{hostname}` in `--ha-peers`"
+            );
+        }
         if ssh_target.is_empty() {
             bail!("empty SSH target in `--ha-peers` entry `{item}`");
         }
@@ -1144,7 +1156,7 @@ mod tests {
             "ubuntu@203.0.113.11".to_string(),
             "ctrl-c=ubuntu@203.0.113.12".to_string(),
         ];
-        let parsed = parse_ha_peer_specs(&specs).unwrap();
+        let parsed = parse_ha_peer_specs(&specs, "node1").unwrap();
         assert_eq!(
             parsed,
             vec![
@@ -1154,6 +1166,15 @@ mod tests {
         );
 
         let bad = vec!["BAD_HOST=ubuntu@203.0.113.13".to_string()];
-        assert!(parse_ha_peer_specs(&bad).is_err());
+        assert!(parse_ha_peer_specs(&bad, "node1").is_err());
+
+        let dup_primary = vec!["node1=ubuntu@203.0.113.11".to_string()];
+        assert!(parse_ha_peer_specs(&dup_primary, "node1").is_err());
+
+        let dup_peer = vec![
+            "ctrl-b=ubuntu@203.0.113.11".to_string(),
+            "ctrl-b=ubuntu@203.0.113.12".to_string(),
+        ];
+        assert!(parse_ha_peer_specs(&dup_peer, "node1").is_err());
     }
 }
