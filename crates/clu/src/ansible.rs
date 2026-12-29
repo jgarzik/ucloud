@@ -29,29 +29,85 @@ pub struct SshTarget {
 }
 
 /// Resolves the directory containing `clud` (and optionally `ucloud-ctl`).
-/// Defaults to the directory alongside the running `clu` binary.
+///
+/// Search order:
+/// 1. Explicit `--stage-bins <dir>` (must contain all required binaries)
+/// 2. Directory alongside the running `clu` binary
+/// 3. `~/.local/lib/ucloud`, `/usr/local/lib/ucloud`, `/usr/lib/ucloud`
+/// 4. Directories on `$PATH`
 pub fn resolve_stage_bins_dir(
     explicit: Option<&Path>,
     required: &[&str],
 ) -> Result<PathBuf> {
-    let dir = match explicit {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_exe()
-            .context("locating current `clu` executable")?
-            .parent()
-            .context("locating parent directory of `clu`")?
-            .to_path_buf(),
-    };
-    for bin in required {
-        let path = dir.join(bin);
-        if !path.exists() {
-            bail!(
-                "binary `{bin}` not found in {}; pass `--stage-bins <dir>`",
-                dir.display()
-            );
+    if let Some(dir) = explicit {
+        for bin in required {
+            if !dir.join(bin).is_file() {
+                bail!(
+                    "binary `{bin}` not found in {}; pass `--stage-bins <dir>`",
+                    dir.display()
+                );
+            }
+        }
+        return Ok(dir.to_path_buf());
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.to_path_buf());
         }
     }
-    Ok(dir)
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/lib/ucloud"));
+    }
+    candidates.push(PathBuf::from("/usr/local/lib/ucloud"));
+    candidates.push(PathBuf::from("/usr/lib/ucloud"));
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                candidates.push(dir);
+            }
+        }
+    }
+
+    find_stage_bins_in_dirs(&candidates, required).ok_or_else(|| {
+        anyhow::anyhow!(
+            "could not find required binaries ({}) alongside `clu`, in \
+             `~/.local/lib/ucloud`, or on `$PATH`; pass `--stage-bins <dir>`",
+            required.join(", ")
+        )
+    })
+}
+
+pub fn find_stage_bins_in_dirs(
+    candidates: &[PathBuf],
+    required: &[&str],
+) -> Option<PathBuf> {
+    for dir in candidates {
+        if required.iter().all(|bin| dir.join(bin).is_file()) {
+            return Some(dir.clone());
+        }
+    }
+    None
+}
+
+/// Ensures Stage 1 host prerequisites (`ansible-core`, `wireguard-tools`,
+/// `nftables`, `curl`, `ca-certificates`, `unattended-upgrades`, `jq`) are
+/// installed on a plain Ubuntu 24.04 LTS host. Instant no-op when Stage 1
+/// `cloud-init.yaml` was already applied.
+pub fn ensure_stage1_prereqs(ssh: &SshTarget) -> Result<()> {
+    let cmd = "if ! command -v ansible-playbook >/dev/null 2>&1 \
+        || ! command -v wg >/dev/null 2>&1 \
+        || ! command -v nft >/dev/null 2>&1 \
+        || ! command -v jq >/dev/null 2>&1 \
+        || ! command -v curl >/dev/null 2>&1; then \
+        echo 'Installing missing Stage 1 packages on Ubuntu host...' >&2 && \
+        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          ansible-core curl ca-certificates wireguard-tools nftables \
+          unattended-upgrades jq; \
+        fi";
+    ssh_run(ssh, cmd).context("installing Stage 1 host prerequisites over SSH")
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String> {
@@ -96,6 +152,7 @@ pub fn run_stage2_controller_prep(
     let pb_local = local_tmp.join("stage2-controller-prep.yml");
     write_mode(&pb_local, PLAYBOOK_CTRL_PREP, 0o600)?;
 
+    ensure_stage1_prereqs(ssh)?;
     ssh_run(
         ssh,
         &format!(
@@ -226,6 +283,7 @@ pub fn run_stage2_worker(
     )?;
     write_mode(&pb_local, PLAYBOOK_WORKER, 0o600)?;
 
+    ensure_stage1_prereqs(ssh)?;
     ssh_run(
         ssh,
         &format!(
@@ -352,5 +410,32 @@ pub fn apply_ssh_host_opts(cmd: &mut Command) {
         ]);
     } else {
         cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn auto_discovers_stage_bins_across_candidate_dirs() {
+        let dir1 = TempDir::new().unwrap();
+        let dir2 = TempDir::new().unwrap();
+        std::fs::write(dir1.path().join("clud"), b"bin").unwrap();
+        std::fs::write(dir2.path().join("clud"), b"bin").unwrap();
+        std::fs::write(dir2.path().join("ucloud-ctl"), b"bin").unwrap();
+
+        let candidates =
+            vec![dir1.path().to_path_buf(), dir2.path().to_path_buf()];
+        let found_both =
+            find_stage_bins_in_dirs(&candidates, &["clud", "ucloud-ctl"]);
+        assert_eq!(found_both.as_deref(), Some(dir2.path()));
+
+        let found_clud = find_stage_bins_in_dirs(&candidates, &["clud"]);
+        assert_eq!(found_clud.as_deref(), Some(dir1.path()));
+
+        let missing = find_stage_bins_in_dirs(&candidates, &["nonexistent"]);
+        assert_eq!(missing, None);
     }
 }

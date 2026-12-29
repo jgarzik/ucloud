@@ -45,6 +45,8 @@ pub struct BootstrapCeremonyOpts {
     pub ssh: SshTarget,
     pub hostname_override: Option<String>,
     pub node_endpoint: Option<String>,
+    pub ha_peers: Vec<String>,
+    pub connect: bool,
     pub stage_bins: Option<PathBuf>,
     pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
@@ -52,10 +54,13 @@ pub struct BootstrapCeremonyOpts {
     pub endpoint_override: Option<String>,
 }
 
-/// Wave 2 primary `node1` bootstrap ceremony over local Ansible.
+/// Wave 2 primary `node1` bootstrap ceremony over local Ansible (with optional
+/// one-unlock multi-controller `--ha-peers` expansion and `--connect`).
 ///
 /// Zero controller CA private keys or admin private keys cross the wire.
-pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
+pub async fn cmd_bootstrap_ceremony(
+    opts: BootstrapCeremonyOpts,
+) -> Result<()> {
     let (mut org_root, from_local_store) =
         load_org_root_or_kit(opts.kit.as_deref(), opts.org.as_deref())?;
     let cfg = resolve_bootstrap_config(&org_root.config, &opts);
@@ -65,6 +70,7 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
              `--node-endpoint <ip-or-hostname>`"
         );
     }
+    let parsed_peers = parse_ha_peer_specs(&opts.ha_peers)?;
     let root_kp = unlock_org_root(
         &org_root.recovery_kit,
         opts.passphrase,
@@ -75,19 +81,67 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         &["clud", "ucloud-ctl"],
     )?;
 
+    let (node0_wg_ip, ctx_dir) = bootstrap_primary_node(
+        &mut org_root,
+        from_local_store,
+        &cfg,
+        &root_kp,
+        &bins_dir,
+        &opts.ssh,
+        opts.endpoint_override.clone(),
+    )?;
+
+    if !parsed_peers.is_empty() {
+        bootstrap_ha_peers(
+            &org_root,
+            &cfg,
+            &root_kp,
+            &bins_dir,
+            &opts.ssh,
+            opts.endpoint_override.clone(),
+            &parsed_peers,
+        )
+        .await?;
+    }
+
+    let mode = if parsed_peers.is_empty() {
+        "single-node"
+    } else {
+        "ha"
+    };
+    finish_bootstrap_summary(
+        &cfg,
+        &org_root.org_id,
+        node0_wg_ip,
+        &ctx_dir,
+        mode,
+        opts.connect,
+        opts.endpoint_override,
+    )
+    .await
+}
+
+fn bootstrap_primary_node(
+    org_root: &mut LocalOrgRoot,
+    from_local_store: bool,
+    cfg: &ClusterConfig,
+    root_kp: &DualRootKeypair,
+    bins_dir: &Path,
+    ssh: &SshTarget,
+    endpoint_override: Option<String>,
+) -> Result<(Ipv4Addr, PathBuf)> {
     println!(
         "Stage 2a: generating local CA & WireGuard keys on `{}` ({})...",
-        cfg.node0.hostname, opts.ssh.target
+        cfg.node0.hostname, ssh.target
     );
     let csrs = run_stage2_controller_prep(
-        &opts.ssh,
-        &bins_dir,
+        ssh,
+        bins_dir,
         &org_root.org_id,
         &cfg.node0.hostname,
     )?;
-
     let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
-        &root_kp,
+        root_kp,
         &org_root.root_ca_cert_pem,
         &org_root.org_id,
         cfg.pki.intermediate_ca_ttl_days,
@@ -95,25 +149,23 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         &csrs.identity_ca_csr_pem,
         &csrs.infra_ca_csr_pem,
     )?;
-
     let node0_id = NodeId::new();
     let node0_wg_ip = cfg.node0_wireguard_ip()?;
     let manifest = build_genesis_manifest(
-        &org_root,
-        &cfg,
-        &root_kp,
+        org_root,
+        cfg,
+        root_kp,
         &node0_id,
         node0_wg_ip,
         &csrs.wireguard_pubkey,
         &id_ca_cert,
         &infra_ca_cert,
     )?;
-
     let (admin_csr_pem, admin_key_pem) =
         generate_p384_csr(&cfg.admin_username, &[], &[])?;
     let payload = build_genesis_apply_payload(
-        &org_root,
-        &cfg,
+        org_root,
+        cfg,
         &manifest,
         node0_id,
         node0_wg_ip,
@@ -121,12 +173,11 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         infra_ca_cert,
         admin_csr_pem,
     );
-
     println!(
         "Stage 2b: applying signed CA certs and starting Cluster 0 on `{}`...",
         cfg.node0.hostname
     );
-    let admin_cert = run_stage2_controller_finish(&opts.ssh, &payload, true)?
+    let admin_cert = run_stage2_controller_finish(ssh, &payload, true)?
         .context("missing signed founding admin certificate from node1")?;
 
     let ctx_dir = save_context(
@@ -136,22 +187,191 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         &cfg.admin_username,
         Role::OrgAdmin,
         &format!("u-{}", cfg.admin_username),
-        opts.endpoint_override,
+        endpoint_override,
         true,
     )?;
-    if from_local_store && org_root.config != cfg {
+    if from_local_store && org_root.config != *cfg {
         org_root.config = cfg.clone();
-        let _ = save_local_org_root(&org_root, true);
+        let _ = save_local_org_root(org_root, true);
     }
+    Ok((node0_wg_ip, ctx_dir))
+}
 
+async fn finish_bootstrap_summary(
+    cfg: &ClusterConfig,
+    org_id: &OrgId,
+    node0_wg_ip: Ipv4Addr,
+    ctx_dir: &Path,
+    mode: &str,
+    connect: bool,
+    endpoint_override: Option<String>,
+) -> Result<()> {
     println!(
-        "\nCluster 0 `{}` bootstrapped in single-node mode.",
+        "\nCluster 0 `{}` bootstrapped in {mode} mode.",
         cfg.node0.hostname
     );
-    println!("  Org:           {} ({})", cfg.org_name, org_root.org_id);
+    println!("  Org:           {} ({org_id})", cfg.org_name);
     println!("  WireGuard IP:  {node0_wg_ip}");
     println!("  Local context: {}", ctx_dir.display());
-    println!("Next: run `clu status` to verify Cluster 0 health.");
+    if connect {
+        println!(
+            "\nConnecting workstation WireGuard tunnel and kubeconfig..."
+        );
+        crate::wg::cmd_wg_up(
+            Some(&cfg.org_name),
+            endpoint_override.clone(),
+            None,
+        )
+        .await?;
+        crate::wg::cmd_kubeconfig(
+            Some(&cfg.org_name),
+            endpoint_override,
+            None,
+        )
+        .await?;
+    } else {
+        println!("Next:");
+        println!("  clu --org {} status", cfg.org_name);
+        println!("  clu --org {} wg up", cfg.org_name);
+        println!("  clu --org {} kubeconfig", cfg.org_name);
+    }
+    Ok(())
+}
+
+/// Parses `--ha-peers` entries of the form `user@host` (auto-named `node2`,
+/// `node3`, ...) or `hostname=user@host`.
+pub fn parse_ha_peer_specs(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut peers = Vec::new();
+    for (idx, item) in raw.iter().enumerate() {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (hostname, ssh_target) =
+            if let Some((h, t)) = trimmed.split_once('=') {
+                (h.trim().to_string(), t.trim().to_string())
+            } else {
+                (format!("node{}", idx + 2), trimmed.to_string())
+            };
+        ucloud_core::validate_dns_label(&hostname, "ha-peer hostname")?;
+        if ssh_target.is_empty() {
+            bail!("empty SSH target in `--ha-peers` entry `{item}`");
+        }
+        peers.push((hostname, ssh_target));
+    }
+    Ok(peers)
+}
+
+async fn bootstrap_ha_peers(
+    org_root: &LocalOrgRoot,
+    cfg: &ClusterConfig,
+    root_kp: &DualRootKeypair,
+    bins_dir: &Path,
+    base_ssh: &SshTarget,
+    endpoint_override: Option<String>,
+    peers: &[(String, String)],
+) -> Result<()> {
+    println!(
+        "\nEnabling HA mode and joining {} secondary controller(s)...",
+        peers.len()
+    );
+    let ctx = load_active_context(Some(&cfg.org_name))?;
+    let mut client = CluClient::connect(ctx, endpoint_override).await?;
+
+    // Wait briefly for primary `ucloud-ctl` to finish binding after Stage 2b.
+    let mut current: Option<GlobalManifest> = None;
+    let mut last_err = String::new();
+    for _ in 0..15 {
+        match client.get_json::<GlobalManifest>("/v1/manifest").await {
+            Ok(m) => {
+                current = Some(m);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+    let mut current = current.ok_or_else(|| {
+        anyhow::anyhow!(
+            "primary controller did not become reachable for HA expansion: \
+             {last_err}"
+        )
+    })?;
+
+    if current.authoritative.governance.ha_mode != HaMode::Ha {
+        let mut next_auth = current.authoritative.clone();
+        next_auth.revision += 1;
+        next_auth.governance.ha_mode = HaMode::Ha;
+        let live_root_pem = current.authoritative.root_ca_cert_pem.clone();
+        let updated = current
+            .update_authoritative(next_auth, &[(root_kp, &live_root_pem)])?;
+        let _: EnableHaResponse = client
+            .post_json(
+                "/v1/cluster/enable-ha",
+                &UpdateManifestRequest {
+                    manifest: updated.clone(),
+                },
+            )
+            .await?;
+        client.ctx.update_manifest(updated.clone())?;
+        current = updated;
+    }
+
+    for (hostname, ssh_target) in peers {
+        let peer_ssh = SshTarget {
+            target: ssh_target.clone(),
+            port: base_ssh.port,
+            ssh_key: base_ssh.ssh_key.clone(),
+        };
+        let alloc: AllocateControllerIpResponse = client
+            .post_json(
+                "/v1/controllers/allocate-ip",
+                &AllocateControllerIpRequest {
+                    hostname: hostname.clone(),
+                },
+            )
+            .await?;
+        let (ext_host, wg_endpoint) = resolve_controller_endpoint(
+            None,
+            &peer_ssh.target,
+            cfg.network.wireguard_port,
+        );
+        println!(
+            "Stage 2a: generating local CA & WireGuard keys on HA controller \
+             `{hostname}` ({})...",
+            peer_ssh.target
+        );
+        let csrs = run_stage2_controller_prep(
+            &peer_ssh,
+            bins_dir,
+            &org_root.org_id,
+            hostname,
+        )?;
+        let (node_id, payload) = register_ha_controller_and_build_payload(
+            &mut client,
+            &current,
+            root_kp,
+            cfg,
+            hostname,
+            alloc.wireguard_ip,
+            ext_host,
+            wg_endpoint,
+            csrs,
+        )
+        .await?;
+        current = client.ctx.manifest.clone();
+        println!(
+            "Stage 2b: starting HA controller `{hostname}` (wg_ip={})...",
+            alloc.wireguard_ip
+        );
+        let _ = run_stage2_controller_finish(&peer_ssh, &payload, false)?;
+        println!(
+            "HA controller `{hostname}` ({node_id}, wg_ip={}) joined Cluster 0.",
+            alloc.wireguard_ip
+        );
+    }
     Ok(())
 }
 
@@ -910,4 +1130,28 @@ fn extract_ssh_host(target: &str) -> String {
 
 fn strip_port(ep: &str) -> &str {
     ep.rsplit_once(':').map_or(ep, |(h, _)| h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ha_peer_specs_with_default_and_explicit_hostnames() {
+        let specs = vec![
+            "ubuntu@203.0.113.11".to_string(),
+            "ctrl-c=ubuntu@203.0.113.12".to_string(),
+        ];
+        let parsed = parse_ha_peer_specs(&specs).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("node2".to_string(), "ubuntu@203.0.113.11".to_string()),
+                ("ctrl-c".to_string(), "ubuntu@203.0.113.12".to_string()),
+            ]
+        );
+
+        let bad = vec!["BAD_HOST=ubuntu@203.0.113.13".to_string()];
+        assert!(parse_ha_peer_specs(&bad).is_err());
+    }
 }

@@ -97,6 +97,17 @@ enum Command {
         #[arg(long)]
         node_endpoint: Option<String>,
 
+        /// Optional secondary HA controller SSH targets (comma-separated or
+        /// repeated, e.g. `--ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12`
+        /// or `ctrl2=ubuntu@203.0.113.11`) to enable HA and join in one Org
+        /// Root unlock.
+        #[arg(long = "ha-peers", value_delimiter = ',')]
+        ha_peers: Vec<String>,
+
+        /// Automatically run `clu wg up` and `clu kubeconfig` after bootstrap.
+        #[arg(long)]
+        connect: bool,
+
         /// Local directory containing prebuilt `clud` and `ucloud-ctl` binaries.
         #[arg(long)]
         stage_bins: Option<PathBuf>,
@@ -522,25 +533,32 @@ async fn dispatch(cli: Cli) -> Result<()> {
             ssh_key,
             hostname,
             node_endpoint,
+            ha_peers,
+            connect,
             stage_bins,
             kit,
             passphrase,
             shares,
-        } => ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
-            org: cli.org,
-            ssh: SshTarget {
-                target: ssh,
-                port: ssh_port,
-                ssh_key,
-            },
-            hostname_override: hostname,
-            node_endpoint,
-            stage_bins,
-            kit,
-            passphrase,
-            shares,
-            endpoint_override: cli.endpoint,
-        }),
+        } => {
+            ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
+                org: cli.org,
+                ssh: SshTarget {
+                    target: ssh,
+                    port: ssh_port,
+                    ssh_key,
+                },
+                hostname_override: hostname,
+                node_endpoint,
+                ha_peers,
+                connect,
+                stage_bins,
+                kit,
+                passphrase,
+                shares,
+                endpoint_override: cli.endpoint,
+            })
+            .await
+        }
         Command::Cluster { action } => {
             dispatch_cluster(action, cli.org.as_deref(), cli.endpoint).await
         }
