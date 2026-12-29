@@ -165,21 +165,35 @@ pub fn elevated_lease_k8s_name(lease_id: &str) -> String {
     format!("ucloud-lease-{short}")
 }
 
-/// Renders the ephemeral `ServiceAccount` + `ClusterRoleBinding` YAML for an
-/// active `clu sudo` Kubernetes elevation lease.
+/// Dedicated system-owned Kubernetes namespace holding ephemeral `clu sudo`
+/// elevation `ServiceAccount`s. Enforces Pod Security `restricted` and carries
+/// ZERO user `RoleBinding`s so standing user credentials in `u-<user>` can
+/// never mount or mint tokens for an active elevation `ServiceAccount`.
+pub const ELEVATION_K8S_NAMESPACE: &str = "ucloud-elevation";
+
+/// Renders the dedicated system-owned `ucloud-elevation` namespace + ephemeral
+/// `ServiceAccount` + `ClusterRoleBinding` YAML for an active `clu sudo`
+/// Kubernetes elevation lease.
 pub fn render_elevated_lease_k8s_yaml(
     sa_name: &str,
-    namespace: &str,
     username: &str,
     lease_id: &str,
 ) -> String {
     format!(
         concat!(
             "apiVersion: v1\n",
+            "kind: Namespace\n",
+            "metadata:\n",
+            "  name: {ns}\n",
+            "  labels:\n",
+            "    ucloud.io/system: elevation\n",
+            "    pod-security.kubernetes.io/enforce: restricted\n",
+            "---\n",
+            "apiVersion: v1\n",
             "kind: ServiceAccount\n",
             "metadata:\n",
             "  name: {sa_name}\n",
-            "  namespace: {namespace}\n",
+            "  namespace: {ns}\n",
             "  labels:\n",
             "    ucloud.io/owner: {username}\n",
             "    ucloud.io/elevation-lease: {lease_id}\n",
@@ -194,28 +208,29 @@ pub fn render_elevated_lease_k8s_yaml(
             "subjects:\n",
             "  - kind: ServiceAccount\n",
             "    name: {sa_name}\n",
-            "    namespace: {namespace}\n",
+            "    namespace: {ns}\n",
             "roleRef:\n",
             "  kind: ClusterRole\n",
             "  name: cluster-admin\n",
             "  apiGroup: rbac.authorization.k8s.io\n",
         ),
+        ns = ELEVATION_K8S_NAMESPACE,
         sa_name = sa_name,
-        namespace = namespace,
         username = username,
         lease_id = lease_id,
     )
 }
 
 /// Provisions a dedicated ephemeral `ServiceAccount` + `ClusterRoleBinding`
-/// (`cluster-admin`) for an active elevation lease and returns `(sa_name, jwt)`.
+/// (`cluster-admin`) inside the isolated `ucloud-elevation` namespace for an
+/// active elevation lease and returns `(sa_name, namespace, jwt)`.
 pub async fn issue_elevated_kubeconfig_token(
     kubeconfig: Option<&Path>,
     lease_id: &str,
     principal: &PrincipalRecord,
     quotas: &UserQuotaDefaults,
     ttl_secs: u64,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let kc_path = kubeconfig.filter(|p| p.exists()).ok_or_else(|| {
         "k3s kubeconfig not available on this controller".to_string()
     })?;
@@ -226,7 +241,6 @@ pub async fn issue_elevated_kubeconfig_token(
     let sa_name = elevated_lease_k8s_name(lease_id);
     let lease_yaml = render_elevated_lease_k8s_yaml(
         &sa_name,
-        &principal.k8s_namespace,
         &principal.username,
         lease_id,
     );
@@ -234,13 +248,13 @@ pub async fn issue_elevated_kubeconfig_token(
 
     // Kubernetes TokenRequest enforces a minimum duration of 600s (10m) on
     // older API servers, while instant revocation is guaranteed by deleting
-    // the ServiceAccount when the lease ends or is dropped.
+    // the ClusterRoleBinding and ServiceAccount when the lease ends.
     let token_duration = ttl_secs.max(600);
     let output = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
             "-n",
-            &principal.k8s_namespace,
+            ELEVATION_K8S_NAMESPACE,
             "create",
             "token",
             &sa_name,
@@ -250,19 +264,31 @@ pub async fn issue_elevated_kubeconfig_token(
         .await
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
+        let _ = revoke_elevated_k8s_lease(
+            kubeconfig,
+            &sa_name,
+            ELEVATION_K8S_NAMESPACE,
+        )
+        .await;
         return Err(String::from_utf8_lossy(&output.stderr)
             .trim()
             .to_string());
     }
     let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if token.is_empty() {
+        let _ = revoke_elevated_k8s_lease(
+            kubeconfig,
+            &sa_name,
+            ELEVATION_K8S_NAMESPACE,
+        )
+        .await;
         return Err("kubectl create token returned empty token".to_string());
     }
-    Ok((sa_name, token))
+    Ok((sa_name, ELEVATION_K8S_NAMESPACE.to_string(), token))
 }
 
 /// Immediately invalidates an elevated Kubernetes lease token by deleting its
-/// dedicated `ServiceAccount` and `ClusterRoleBinding`.
+/// `ClusterRoleBinding` FIRST (fail-closed) and then its `ServiceAccount`.
 pub async fn revoke_elevated_k8s_lease(
     kubeconfig: Option<&Path>,
     sa_name: &str,
@@ -272,6 +298,24 @@ pub async fn revoke_elevated_k8s_lease(
         return Ok(());
     };
     let bin = kubectl_bin();
+    let crb_out = Command::new(bin)
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "delete",
+            "clusterrolebinding",
+            sa_name,
+            "--ignore-not-found",
+            "--request-timeout=15s",
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !crb_out.status.success() {
+        return Err(format!(
+            "failed deleting lease ClusterRoleBinding {sa_name}: {}",
+            String::from_utf8_lossy(&crb_out.stderr).trim()
+        ));
+    }
     let sa_out = Command::new(bin)
         .env("KUBECONFIG", kc_path)
         .args([
@@ -290,24 +334,6 @@ pub async fn revoke_elevated_k8s_lease(
         return Err(format!(
             "failed deleting lease ServiceAccount {sa_name}: {}",
             String::from_utf8_lossy(&sa_out.stderr).trim()
-        ));
-    }
-    let crb_out = Command::new(bin)
-        .env("KUBECONFIG", kc_path)
-        .args([
-            "delete",
-            "clusterrolebinding",
-            sa_name,
-            "--ignore-not-found",
-            "--request-timeout=15s",
-        ])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !crb_out.status.success() {
-        return Err(format!(
-            "failed deleting lease ClusterRoleBinding {sa_name}: {}",
-            String::from_utf8_lossy(&crb_out.stderr).trim()
         ));
     }
     Ok(())
@@ -921,9 +947,15 @@ mod tests {
     fn renders_ephemeral_elevated_lease_sa_and_crb() {
         let sa = elevated_lease_k8s_name("el_0196abc-XYZ");
         assert_eq!(sa, "ucloud-lease-el-0196abc-xyz");
-        let yaml =
-            render_elevated_lease_k8s_yaml(&sa, "u-alice", "alice", "el_123");
+        let yaml = render_elevated_lease_k8s_yaml(&sa, "alice", "el_123");
+        assert!(yaml.contains("kind: Namespace\n"));
+        assert!(yaml.contains("  name: ucloud-elevation\n"));
+        assert!(
+            yaml.contains("pod-security.kubernetes.io/enforce: restricted\n")
+        );
         assert!(yaml.contains("kind: ServiceAccount\n"));
+        assert!(yaml.contains("  namespace: ucloud-elevation\n"));
+        assert!(!yaml.contains("namespace: u-alice"));
         assert!(yaml.contains("  name: ucloud-lease-el-0196abc-xyz\n"));
         assert!(yaml.contains("  name: cluster-admin\n"));
         assert!(yaml.contains("ucloud.io/elevation-lease: el_123\n"));

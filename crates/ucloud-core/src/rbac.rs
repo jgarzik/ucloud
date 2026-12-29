@@ -177,18 +177,7 @@ pub fn authorize(
                 ))
             }
         }
-        Action::RenewSelfCert => {
-            if caller.role == Role::Node
-                || caller.kind == PrincipalKind::Service
-            {
-                Err(CoreError::Unauthorized(
-                    "node/service identities must use node certificate renewal"
-                        .to_string(),
-                ))
-            } else {
-                Ok(())
-            }
-        }
+        Action::RenewSelfCert => authorize_self_cert_renewal(caller),
         Action::ManageOwnWgDevice | Action::RequestKubeconfig => {
             if caller.kind == PrincipalKind::Service {
                 Err(CoreError::Unauthorized(
@@ -220,12 +209,12 @@ pub fn authorize(
             require_owner_or_admin(caller, owner_username, "certificates")
         }
         Action::ManageUsers => {
-            require_min_role(caller, Role::OrgAdmin, "manage users")
+            require_human_min_role(caller, Role::OrgAdmin, "manage users")
         }
         Action::ManageNodes => {
             require_min_role(caller, Role::ClusterAdmin, "manage nodes")
         }
-        Action::SealClusterSsh => require_min_role(
+        Action::SealClusterSsh => require_human_min_role(
             caller,
             Role::ClusterAdmin,
             "seal or unseal cluster break-glass SSH",
@@ -269,6 +258,38 @@ fn require_owner_or_admin(
             caller.username
         )))
     }
+}
+
+fn authorize_self_cert_renewal(
+    caller: &CallerIdentity,
+) -> Result<(), CoreError> {
+    if caller.role == Role::Node || caller.kind == PrincipalKind::Service {
+        Err(CoreError::Unauthorized(
+            "node/service identities must use node certificate renewal"
+                .to_string(),
+        ))
+    } else if caller.elevation_lease_id.is_some() {
+        Err(CoreError::Unauthorized(
+            "ephemeral elevation lease certificates cannot mint standing \
+             certificates"
+                .to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn require_human_min_role(
+    caller: &CallerIdentity,
+    min: Role,
+    verb: &str,
+) -> Result<(), CoreError> {
+    if caller.kind != PrincipalKind::Human {
+        return Err(CoreError::Unauthorized(format!(
+            "cannot {verb}: requires human `{min}`"
+        )));
+    }
+    require_min_role(caller, min, verb)
 }
 
 fn require_min_role(
