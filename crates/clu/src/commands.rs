@@ -1360,8 +1360,16 @@ fn format_org_cert(ctx: Option<&crate::context::LoadedContext>) -> String {
 }
 
 pub fn cmd_context_use(org_name: &str) -> Result<()> {
-    set_active_context(org_name)?;
-    println!("Switched active context to `{org_name}`");
+    let is_enrolled = set_active_context(org_name)?;
+    if is_enrolled {
+        println!("Switched active context to `{org_name}`");
+    } else {
+        println!(
+            "Switched active context to `{org_name}` (init-only; run \
+             `clu bootstrap --ssh ubuntu@<server-ip> --connect` when your \
+             server is ready)"
+        );
+    }
     Ok(())
 }
 
@@ -1390,7 +1398,8 @@ pub fn cmd_context_show(
     let state = match (&loaded_ctx, is_active) {
         (Some(c), true) => format!("enrolled ({}, active)", c.meta.role),
         (Some(c), false) => format!("enrolled ({})", c.meta.role),
-        (None, _) => "init-only (not bootstrapped)".to_string(),
+        (None, true) => "init-only (active, not bootstrapped)".to_string(),
+        (None, false) => "init-only (not bootstrapped)".to_string(),
     };
     println!("Organization:  {org_name} ({domain})");
     println!("State:         {state}");
@@ -1638,9 +1647,8 @@ pub fn cmd_context_delete(
     }
 
     let active_file = root.join("active-context");
-    if has_ctx
-        && std::fs::read_to_string(&active_file)
-            .is_ok_and(|s| s.trim() == org_name)
+    if std::fs::read_to_string(&active_file)
+        .is_ok_and(|s| s.trim() == org_name)
     {
         let _ = std::fs::remove_file(&active_file);
     }

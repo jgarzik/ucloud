@@ -113,6 +113,15 @@ pub fn load_active_context(
     };
     let dir = root.join("contexts").join(&org_name);
     if !dir.exists() {
+        let root_record =
+            root.join("roots").join(format!("{org_name}.root.json"));
+        if root_record.exists() {
+            bail!(
+                "organization `{org_name}` is initialized locally (init-only) \
+                 but not yet bootstrapped; run `clu bootstrap --org {org_name} \
+                 --ssh ubuntu@<server-ip>` first"
+            );
+        }
         bail!("context `{org_name}` not found in {}", dir.display());
     }
     let meta: ContextMeta = serde_json::from_str(&std::fs::read_to_string(
@@ -153,14 +162,23 @@ pub fn list_contexts() -> Result<(Option<String>, Vec<String>)> {
     Ok((active, names))
 }
 
-pub fn set_active_context(org_name: &str) -> Result<()> {
+/// Sets the active organization context. Accepts both enrolled contexts
+/// (`contexts/<org>`) and initialized-only organizations
+/// (`roots/<org>.root.json`). Returns `Ok(true)` if enrolled, `Ok(false)` if
+/// `init-only`.
+pub fn set_active_context(org_name: &str) -> Result<bool> {
     validate_dns_label(org_name, "org_name")?;
     let root = config_root()?;
-    let dir = root.join("contexts").join(org_name);
-    if !dir.exists() {
-        bail!("context `{org_name}` does not exist");
+    let ctx_dir = root.join("contexts").join(org_name);
+    let root_file = root.join("roots").join(format!("{org_name}.root.json"));
+    let is_enrolled = ctx_dir.exists();
+    if !is_enrolled && !root_file.exists() {
+        bail!(
+            "organization `{org_name}` does not exist locally; run `clu context list`"
+        );
     }
-    write_mode(&root.join("active-context"), org_name, 0o644)
+    write_mode(&root.join("active-context"), org_name, 0o644)?;
+    Ok(is_enrolled)
 }
 
 impl LoadedContext {

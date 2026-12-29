@@ -926,6 +926,25 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
         "clu init lab",
     );
 
+    // `clu context use lab` must succeed for an `init-only` org, mark `* lab`
+    // in `clu context list`, make `clu context show` default to `lab`, and
+    // give an actionable not-yet-bootstrapped message on `clu status`.
+    let use_lab = run_clu(&cfg_dir, &["context", "use", "lab"]);
+    assert_ok(&use_lab, "clu context use lab (init-only)");
+    let list_lab = run_clu(&cfg_dir, &["context", "list"]);
+    assert_ok(&list_lab, "clu context list after use lab");
+    assert!(String::from_utf8_lossy(&list_lab.stdout).contains("* lab"));
+
+    let show_default = run_clu(&cfg_dir, &["context", "show"]);
+    assert_ok(&show_default, "clu context show (active init-only)");
+    assert!(String::from_utf8_lossy(&show_default.stdout)
+        .contains("Organization:  lab (lab.ucloud)"));
+
+    let status_init_only = run_clu(&cfg_dir, &["status"]);
+    assert!(!status_init_only.status.success());
+    assert!(String::from_utf8_lossy(&status_init_only.stderr)
+        .contains("not yet bootstrapped"));
+
     // `clu context show lab` prints IDs, CIDRs, fingerprint, and local paths.
     let show = run_clu(&cfg_dir, &["context", "show", "lab"]);
     assert_ok(&show, "clu context show lab");
@@ -945,6 +964,7 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
         "clu context delete lab",
     );
     assert!(!cfg_dir.join("roots").join("lab.root.json").exists());
+    assert!(!cfg_dir.join("active-context").exists());
     assert!(!custom_out
         .join("recovery-kit.ucloud-recovery.json")
         .exists());

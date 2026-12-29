@@ -61,7 +61,7 @@ pub fn load_local_org_root(
 ) -> Result<LocalOrgRoot> {
     let path = match org_override {
         Some(name) => org_root_path(name)?,
-        None => resolve_single_org_root()?,
+        None => resolve_active_or_single_org_root()?,
     };
     let raw = std::fs::read_to_string(&path).with_context(|| {
         format!(
@@ -71,6 +71,23 @@ pub fn load_local_org_root(
         )
     })?;
     serde_json::from_str(&raw).context("parsing local Org Root record")
+}
+
+fn resolve_active_or_single_org_root() -> Result<PathBuf> {
+    if let Ok(root) = config_root() {
+        if let Ok(active) =
+            std::fs::read_to_string(root.join("active-context"))
+        {
+            let name = active.trim();
+            if validate_dns_label(name, "org_name").is_ok() {
+                let candidate = org_root_path(name)?;
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    resolve_single_org_root()
 }
 
 /// Lists all locally stored encrypted Org Root records sorted by `org_name`.
