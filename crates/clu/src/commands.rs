@@ -1652,6 +1652,25 @@ pub fn cmd_context_delete(
         .is_ok_and(|s| s.trim() == org_name)
     {
         let _ = std::fs::remove_file(&active_file);
+        // If exactly one other organization remains, automatically promote it
+        // to active so commands continue working without `--org`.
+        let (_, remaining_ctxs) = list_contexts()?;
+        let remaining_roots: Vec<String> = list_local_org_roots()?
+            .into_iter()
+            .map(|r| r.config.org_name)
+            .collect();
+        let all_remaining: BTreeSet<String> = remaining_ctxs
+            .into_iter()
+            .chain(remaining_roots)
+            .filter(|n| n != org_name)
+            .collect();
+        if all_remaining.len() == 1 {
+            if let Some(sole) = all_remaining.into_iter().next() {
+                if set_active_context(&sole).is_ok() {
+                    println!("Active context switched to `{sole}`.");
+                }
+            }
+        }
     }
 
     println!("Deleted local state for `{org_name}`.");

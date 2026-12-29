@@ -102,14 +102,7 @@ pub fn load_active_context(
         validate_dns_label(name, "org_name")?;
         name.to_string()
     } else {
-        let name = std::fs::read_to_string(root.join("active-context"))
-            .context(
-                "no active context; run `clu init` or `clu enroll` first",
-            )?
-            .trim()
-            .to_string();
-        validate_dns_label(&name, "org_name")?;
-        name
+        resolve_default_org_name(&root)?
     };
     let dir = root.join("contexts").join(&org_name);
     if !dir.exists() {
@@ -139,6 +132,61 @@ pub fn load_active_context(
         cert_chain_pem,
         key_pem,
     })
+}
+
+/// Resolves the target organization when `--org` is omitted:
+/// 1. `active-context` file if present and non-empty
+/// 2. The sole enrolled context in `contexts/` (when only 1 exists)
+/// 3. The sole `init-only` root in `roots/` (so callers get a clear
+///    "not yet bootstrapped" message instead of "no active context")
+fn resolve_default_org_name(root: &Path) -> Result<String> {
+    if let Ok(raw) = std::fs::read_to_string(root.join("active-context")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_dns_label(trimmed, "org_name")?;
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let (_, enrolled) = list_contexts()?;
+    if enrolled.len() == 1 {
+        return Ok(enrolled[0].clone());
+    }
+    if enrolled.len() > 1 {
+        bail!(
+            "no active context selected (found: {}); run `clu context use \
+             <org>` or pass `--org <org>`",
+            enrolled.join(", ")
+        );
+    }
+
+    // No enrolled contexts exist; check if a single init-only root exists.
+    let roots_dir = root.join("roots");
+    let mut init_orgs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&roots_dir) {
+        for entry in entries.flatten() {
+            if let Some(stem) = entry
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".root.json"))
+            {
+                if validate_dns_label(stem, "org_name").is_ok() {
+                    init_orgs.push(stem.to_string());
+                }
+            }
+        }
+    }
+    init_orgs.sort();
+    match init_orgs.len() {
+        1 => Ok(init_orgs.remove(0)),
+        0 => bail!("no active context; run `clu init` or `clu enroll` first"),
+        _ => bail!(
+            "multiple organizations initialized ({}); run `clu context use \
+             <org>` or pass `--org <org>`",
+            init_orgs.join(", ")
+        ),
+    }
 }
 
 pub fn list_contexts() -> Result<(Option<String>, Vec<String>)> {

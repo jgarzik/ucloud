@@ -980,10 +980,22 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
     assert!(!custom_out.join("post-install.sh").exists());
     assert!(custom_out.join("keep-me.txt").exists());
 
-    // For an enrolled org, `context delete` removes only context by default
-    // and keeps the local Org Root unless `--purge-root` is passed.
+    // Even if `active-context` is removed, a sole enrolled context must work
+    // automatically without passing `--org`.
     let enrolled_cfg = work.path().join("enrolled-cfg");
     let _ = seed_test_org_for_cli(work.path(), &enrolled_cfg);
+    std::fs::remove_file(enrolled_cfg.join("active-context")).unwrap();
+    let who_sole = run_clu(&enrolled_cfg, &["whoami"]);
+    assert_ok(&who_sole, "clu whoami without active-context (sole org)");
+    assert!(String::from_utf8_lossy(&who_sole.stdout)
+        .contains("Organization: acme (acme.ucloud)"));
+    assert_ok(
+        &run_clu(&enrolled_cfg, &["context", "use", "acme"]),
+        "clu context use acme",
+    );
+
+    // For an enrolled org, `context delete` removes only context by default
+    // and keeps the local Org Root unless `--purge-root` is passed.
     let show_enr = run_clu(&enrolled_cfg, &["context", "show"]);
     assert_ok(&show_enr, "clu context show enrolled");
     let show_enr_text = String::from_utf8_lossy(&show_enr.stdout);
