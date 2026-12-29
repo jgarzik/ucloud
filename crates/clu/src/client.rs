@@ -73,6 +73,66 @@ impl CluClient {
         self.elevation_creds.is_some()
     }
 
+    /// Returns the explicit endpoint override configured on this client, if any.
+    pub fn endpoint_override(&self) -> Option<&str> {
+        self.endpoint_override.as_deref()
+    }
+
+    /// Returns strictly the WireGuard overlay endpoints (`https://<wg_ip>:<port>`)
+    /// advertised in the Global Manifest (never public/external IPs).
+    pub fn overlay_endpoints(&self) -> Vec<String> {
+        let wg_ips: Vec<String> = self
+            .ctx
+            .manifest
+            .bootstrap_cache
+            .wireguard_peers
+            .iter()
+            .filter(|p| p.is_relay)
+            .map(|p| p.wireguard_ip.to_string())
+            .collect();
+        self.ctx
+            .manifest
+            .bootstrap_cache
+            .cluster0_endpoints
+            .iter()
+            .map(|raw| raw.trim_end_matches('/').to_string())
+            .filter(|ep| wg_ips.iter().any(|ip| ep.contains(ip)))
+            .collect()
+    }
+
+    /// Performs a `GET` request strictly over WireGuard overlay endpoints
+    /// (verifying that the local WireGuard tunnel actually passes traffic).
+    pub async fn get_json_over_overlay<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T> {
+        let overlay = self.overlay_endpoints();
+        if overlay.is_empty() {
+            bail!(
+                "no WireGuard overlay controller endpoints found in manifest"
+            );
+        }
+        let http = self.http_client()?;
+        let mut last_err = String::new();
+        for ep in overlay {
+            let url = format!("{ep}{path}");
+            match http.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    return Ok(resp.json::<T>().await?);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    last_err = format!("{url} returned {status}: {body}");
+                }
+                Err(err) => {
+                    last_err = format!("{url}: {err}");
+                }
+            }
+        }
+        bail!("WireGuard overlay endpoints unreachable: {last_err}")
+    }
+
     /// Returns a cloned client pinned to an ephemeral in-memory elevated cert
     /// and private key without modifying on-disk standing credentials.
     pub fn with_override_credentials(

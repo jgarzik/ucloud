@@ -440,30 +440,64 @@ pub async fn cmd_enroll(
     );
     println!("Credentials saved to {}", ctx_dir.display());
     if matches!(invite.role, Role::OrgAdmin | Role::ClusterAdmin) {
-        let has_non_interactive =
-            crate::sudo::read_non_interactive_passphrase(None)?.is_some();
-        if std::io::IsTerminal::is_terminal(&std::io::stdin())
-            || has_non_interactive
-        {
-            println!(
-                "\nAdmin principals operate with Zero Standing Privileges. \
-                 Setting up your `clu sudo` step-up factor..."
-            );
-            let ctx = load_active_context(Some(
-                &resp.manifest.authoritative.org_name,
-            ))?;
-            let client = CluClient::connect_standing(ctx, None).await?;
-            let _ =
-                crate::sudo::enroll_elevation_with_client(&client, None, None)
-                    .await?;
-        } else {
-            println!(
-                "Note: enroll your `clu sudo` step-up factor before running \
-                 admin actions (`clu sudo enroll`)."
-            );
-        }
+        maybe_enroll_admin_elevation_after_invite(
+            &resp.manifest.authoritative.org_name,
+        )
+        .await;
     }
     Ok(())
+}
+
+async fn maybe_enroll_admin_elevation_after_invite(org_name: &str) {
+    let Ok(ctx) = load_active_context(Some(org_name)) else {
+        return;
+    };
+    let Ok(client) = CluClient::connect_standing(ctx, None).await else {
+        return;
+    };
+    if let Ok(st) = client
+        .get_json::<ucloud_api::ElevationAuthStatusResponse>(
+            "/v1/elevation/auth",
+        )
+        .await
+    {
+        if st.enrolled {
+            println!(
+                "Step-up elevation auth is already enrolled for `{}` \
+                 (reusing existing factor).",
+                st.username
+            );
+            return;
+        }
+    }
+    let has_non_interactive =
+        crate::sudo::read_non_interactive_passphrase(None)
+            .ok()
+            .flatten()
+            .is_some();
+    if std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || has_non_interactive
+    {
+        println!(
+            "\nAdmin principals operate with Zero Standing Privileges. \
+             Setting up your `clu sudo` step-up factor..."
+        );
+        if let Err(err) =
+            crate::sudo::enroll_elevation_with_client(&client, None, None)
+                .await
+        {
+            eprintln!(
+                "Warning: step-up auth enrollment was not completed ({err}); \
+                 run `clu --org {org_name} sudo enroll` before running admin \
+                 actions."
+            );
+        }
+    } else {
+        println!(
+            "Note: enroll your `clu sudo` step-up factor before running \
+             admin actions (`clu --org {org_name} sudo enroll`)."
+        );
+    }
 }
 
 pub async fn cmd_status(
@@ -540,39 +574,76 @@ pub async fn cmd_cluster_seal(
     seal_cluster_with_client(&client, reason, force).await
 }
 
-/// Seals break-glass SSH cluster-wide, automatically acquiring (and
-/// immediately revoking) a short-lived in-memory elevation lease when not
-/// already running under `clu sudo`.
+/// Verifies that BOTH the WireGuard overlay tunnel passes traffic AND `k3s` is
+/// reporting healthy (retrying up to `timeout_secs` so post-bootstrap startups
+/// settle cleanly) before allowing `--seal` to drop TCP 22 cluster-wide.
+async fn verify_overlay_and_k3s_before_seal(
+    client: &CluClient,
+    timeout_secs: u64,
+) -> Result<()> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let last_err = match client
+            .get_json_over_overlay::<ClusterStatus>("/v1/status")
+            .await
+        {
+            Ok(st) if st.k3s_healthy => return Ok(()),
+            Ok(_) => "WireGuard overlay reachable, waiting for k3s=ready"
+                .to_string(),
+            Err(err) => format!("WireGuard overlay check failed: {err}"),
+        };
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "refusing to seal break-glass SSH: {last_err}; verify \
+                 WireGuard UDP 51820 and `clu status` (`k3s=ready`), or run \
+                 `clu sudo -- clu cluster seal --force`"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Seals break-glass SSH cluster-wide, verifying WireGuard overlay + k3s
+/// health first (unless `force`), and automatically acquiring (and immediately
+/// revoking) a short-lived in-memory elevation lease when not already elevated.
 pub async fn cmd_cluster_seal_elevated(
     org: Option<&str>,
     endpoint: Option<String>,
     reason: Option<String>,
     force: bool,
-    cached_passphrase: Option<&str>,
+    enrolled: Option<&crate::sudo::EnrolledFactorInfo>,
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     if !force {
-        let st: ClusterStatus = client.get_json("/v1/status").await?;
-        if !st.k3s_healthy {
-            bail!(
-                "refusing to seal break-glass SSH while k3s is unready; wait \
-                 until `clu status` shows `k3s=ready` or pass `--force`"
-            );
-        }
+        verify_overlay_and_k3s_before_seal(&client, 45).await?;
     }
     let lease = crate::sudo::acquire_in_memory_elevation(
         client,
         Role::ClusterAdmin,
         ucloud_api::DEFAULT_ELEVATION_CMD_TTL_SECS,
         reason.as_deref().unwrap_or("seal break-glass SSH"),
-        cached_passphrase,
+        enrolled,
     )
     .await?;
     let res =
         seal_cluster_with_client(&lease.elevated_client, reason, true).await;
     lease.revoke().await;
     res
+}
+
+/// Seals break-glass SSH using an already-elevated `CluClient` (reused by
+/// `clu bootstrap --connect --seal` to share a single elevation lease).
+pub async fn seal_cluster_with_elevated_client(
+    client: &CluClient,
+    reason: Option<String>,
+    force: bool,
+) -> Result<()> {
+    if !force {
+        verify_overlay_and_k3s_before_seal(client, 45).await?;
+    }
+    seal_cluster_with_client(client, reason, true).await
 }
 
 async fn seal_cluster_with_client(
@@ -631,7 +702,7 @@ pub async fn cmd_cluster_unseal(
         );
         println!(
             "Nodes will automatically re-seal TCP 22 when the window expires \
-             (or immediately via `clu cluster seal`)."
+             (or immediately via `clu sudo -- clu cluster seal`)."
         );
     } else {
         println!(
@@ -789,12 +860,19 @@ fn resolve_cleanup_org(org: Option<&str>) -> Result<String> {
         ucloud_core::validate_dns_label(name, "org_name")?;
         return Ok(name.to_string());
     }
-    if let Ok((Some(active), _)) = list_contexts() {
-        return Ok(active);
+    let (active, enrolled) = list_contexts()?;
+    if let Some(active_org) = active {
+        return Ok(active_org);
     }
-    let roots = list_local_org_roots()?;
-    match roots.len() {
-        1 => Ok(roots[0].config.org_name.clone()),
+    let mut candidates = BTreeSet::new();
+    for name in enrolled {
+        candidates.insert(name);
+    }
+    for root in list_local_org_roots()? {
+        candidates.insert(root.config.org_name);
+    }
+    match candidates.len() {
+        1 => Ok(candidates.into_iter().next().unwrap_or_default()),
         0 => bail!("no local organization found; pass `--org <org_name>`"),
         _ => bail!(
             "multiple local organizations exist; pass `--org <org_name>`"

@@ -135,11 +135,23 @@ pub fn load_active_context(
 }
 
 /// Resolves the target organization when `--org` is omitted:
-/// 1. `active-context` file if present and non-empty
-/// 2. The sole enrolled context in `contexts/` (when only 1 exists)
-/// 3. The sole `init-only` root in `roots/` (so callers get a clear
+/// 1. Active `UCLOUD_ELEVATION_ORG` session (so `clu --org foo sudo -- clu ...`
+///    targets `foo` inside child commands regardless of `active-context`)
+/// 2. `active-context` file if present and non-empty
+/// 3. The sole enrolled context in `contexts/` (when only 1 exists)
+/// 4. The sole `init-only` root in `roots/` (so callers get a clear
 ///    "not yet bootstrapped" message instead of "no active context")
 fn resolve_default_org_name(root: &Path) -> Result<String> {
+    if let Ok(elev_org) = std::env::var(crate::sudo::ENV_ELEVATION_ORG) {
+        let trimmed = elev_org.trim();
+        if !trimmed.is_empty()
+            && validate_dns_label(trimmed, "org_name").is_ok()
+            && crate::sudo::active_elevation_for_org(trimmed).is_some()
+        {
+            return Ok(trimmed.to_string());
+        }
+    }
+
     if let Ok(raw) = std::fs::read_to_string(root.join("active-context")) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -193,7 +205,8 @@ pub fn list_contexts() -> Result<(Option<String>, Vec<String>)> {
     let root = config_root()?;
     let active = std::fs::read_to_string(root.join("active-context"))
         .ok()
-        .map(|s| s.trim().to_string());
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let ctx_root = root.join("contexts");
     let mut names = Vec::new();
     if ctx_root.exists() {

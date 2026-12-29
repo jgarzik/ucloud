@@ -1,14 +1,15 @@
 //! `clu sudo` — Just-In-Time privilege elevation with `tmpfs` credential
-//! isolation and instant server-side revocation.
+//! isolation, signal-safe cleanup, and instant server-side revocation.
 
 use std::io::IsTerminal;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use dialoguer::{Input, Password, Select};
 use rand::RngExt;
+use tokio::process::Command as TokioCommand;
+use tokio::signal::unix::{signal, SignalKind};
 use ucloud_api::{
     BeginTotpEnrollResponse, CreateElevationLeaseRequest,
     CreateElevationLeaseResponse, ElevationAuthStatusResponse,
@@ -31,6 +32,13 @@ pub const ENV_ELEVATION_ROLE: &str = "UCLOUD_ELEVATION_ROLE";
 pub const ENV_ELEVATION_EXPIRES: &str = "UCLOUD_ELEVATION_EXPIRES";
 pub const ENV_ELEVATION_DIR: &str = "UCLOUD_ELEVATION_DIR";
 pub const ENV_ELEVATION_PASSPHRASE: &str = "UCLOUD_ELEVATION_PASSPHRASE";
+
+/// Outcome of a fresh step-up factor enrollment (used by `clu bootstrap` to
+/// avoid double prompts or same-window TOTP replay collisions).
+pub enum EnrolledFactorInfo {
+    Passphrase(Zeroizing<String>),
+    Totp { enrolled_unix_secs: i64 },
+}
 
 /// Active workstation elevation context detected from environment variables.
 #[derive(Debug, Clone)]
@@ -94,15 +102,11 @@ pub async fn cmd_sudo_enroll(
 /// Interactive or scripted elevation factor enrollment using an existing
 /// authenticated `CluClient` (reused by `clu sudo enroll`, `clu bootstrap`,
 /// and `clu enroll`).
-///
-/// Returns `Some(passphrase)` in a `Zeroizing` buffer when a passphrase was
-/// enrolled so callers like `clu bootstrap --ha-peers --connect --seal` can
-/// mint a short-lived in-memory lease without re-prompting.
 pub async fn enroll_elevation_with_client(
     client: &CluClient,
     factor_opt: Option<ElevationFactorKind>,
     passphrase_fd: Option<u32>,
-) -> Result<Option<Zeroizing<String>>> {
+) -> Result<EnrolledFactorInfo> {
     let status: ElevationAuthStatusResponse =
         client.get_json("/v1/elevation/auth").await?;
     if status.eligible_roles.is_empty() {
@@ -112,24 +116,27 @@ pub async fn enroll_elevation_with_client(
         );
     }
 
-    // If non-interactive passphrase is supplied via FD or env, enroll directly.
-    if let Some(secret) = read_non_interactive_passphrase(passphrase_fd)? {
-        let updated: ElevationAuthStatusResponse = client
-            .post_json(
-                "/v1/elevation/auth/enroll",
-                &EnrollElevationFactorRequest {
-                    factor: ElevationFactorKind::Passphrase,
-                    passphrase: Some(secret.to_string()),
-                    totp_code: None,
-                },
-            )
-            .await?;
-        println!(
-            "Enrolled elevation passphrase for `{}` (eligible roles: {}).",
-            updated.username,
-            format_roles(&updated.eligible_roles)
-        );
-        return Ok(Some(secret));
+    // Only consume non-interactive passphrase env/FD when the caller did NOT
+    // explicitly request `--factor totp`.
+    if factor_opt != Some(ElevationFactorKind::Totp) {
+        if let Some(secret) = read_non_interactive_passphrase(passphrase_fd)? {
+            let updated: ElevationAuthStatusResponse = client
+                .post_json(
+                    "/v1/elevation/auth/enroll",
+                    &EnrollElevationFactorRequest {
+                        factor: ElevationFactorKind::Passphrase,
+                        passphrase: Some(secret.to_string()),
+                        totp_code: None,
+                    },
+                )
+                .await?;
+            println!(
+                "Enrolled elevation passphrase for `{}` (eligible roles: {}).",
+                updated.username,
+                format_roles(&updated.eligible_roles)
+            );
+            return Ok(EnrolledFactorInfo::Passphrase(secret));
+        }
     }
 
     let chosen = choose_elevation_factor(factor_opt)?;
@@ -153,7 +160,7 @@ pub async fn enroll_elevation_with_client(
                 updated.username,
                 format_roles(&updated.eligible_roles)
             );
-            Ok(Some(pass))
+            Ok(EnrolledFactorInfo::Passphrase(pass))
         }
         ElevationFactorKind::Totp => {
             let begin: BeginTotpEnrollResponse =
@@ -179,7 +186,9 @@ pub async fn enroll_elevation_with_client(
                 updated.username,
                 format_roles(&updated.eligible_roles)
             );
-            Ok(None)
+            Ok(EnrolledFactorInfo::Totp {
+                enrolled_unix_secs: chrono::Utc::now().timestamp(),
+            })
         }
     }
 }
@@ -214,17 +223,35 @@ fn choose_elevation_factor(
 }
 
 /// Displays elevation enrollment status, lockout info, and active leases.
+/// Falls back cleanly to standing credentials if an ambient elevated shell
+/// lease has already expired or been revoked.
 pub async fn cmd_sudo_status(
     org: Option<&str>,
     endpoint: Option<String>,
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let org_name = ctx.meta.org_name.clone();
-    let client = CluClient::connect(ctx, endpoint).await?;
-    let auth: ElevationAuthStatusResponse =
-        client.get_json("/v1/elevation/auth").await?;
-    let leases: ListElevationLeasesResponse =
-        client.get_json("/v1/elevation/leases").await?;
+    let active_env = active_elevation_for_org(&org_name);
+    let client = CluClient::connect(ctx, endpoint.clone()).await?;
+    let (auth, leases, env_expired) = match (
+        client
+            .get_json::<ElevationAuthStatusResponse>("/v1/elevation/auth")
+            .await,
+        client
+            .get_json::<ListElevationLeasesResponse>("/v1/elevation/leases")
+            .await,
+    ) {
+        (Ok(a), Ok(l)) => (a, l, false),
+        _ if client.is_elevated() => {
+            let standing_ctx = load_active_context(Some(&org_name))?;
+            let standing =
+                CluClient::connect_standing(standing_ctx, endpoint).await?;
+            let a = standing.get_json("/v1/elevation/auth").await?;
+            let l = standing.get_json("/v1/elevation/leases").await?;
+            (a, l, true)
+        }
+        (Err(e), _) | (_, Err(e)) => return Err(e),
+    };
 
     println!("Principal:      {}", auth.username);
     println!("Eligible roles: {}", format_roles(&auth.eligible_roles));
@@ -244,9 +271,14 @@ pub async fn cmd_sudo_status(
             until.to_rfc3339()
         );
     }
-    if let Some(env) = active_elevation_for_org(&org_name) {
+    if let Some(env) = active_env {
+        let suffix = if env_expired {
+            " [EXPIRED/REVOKED — run `clu sudo -k` to wipe tmpfs]"
+        } else {
+            ""
+        };
         println!(
-            "Current shell:  ELEVATED (lease `{}`, role `{}`, expires {})",
+            "Current shell:  ELEVATED (lease `{}`, role `{}`, expires {}){suffix}",
             env.lease_id, env.role, env.expires
         );
     } else {
@@ -271,7 +303,8 @@ pub async fn cmd_sudo_status(
 }
 
 /// Immediately revokes an active elevation lease (or all leases owned by this
-/// user) and wipes any local `tmpfs` elevation directory.
+/// user) and wipes local `tmpfs` credentials ONLY when dropping the current
+/// shell's lease.
 pub async fn cmd_sudo_drop(
     org: Option<&str>,
     endpoint: Option<String>,
@@ -280,7 +313,14 @@ pub async fn cmd_sudo_drop(
     let ctx = load_active_context(org)?;
     let org_name = ctx.meta.org_name.clone();
     let active_env = active_elevation_for_org(&org_name);
-    let client = CluClient::connect(ctx, endpoint).await?;
+    // Use standing credentials for own-lease drops so an already-expired
+    // elevated shell cert never blocks `clu sudo -k` cleanup; allow ambient
+    // elevated credentials when an org-admin specifies another lease ID.
+    let client = if lease_id.is_some() {
+        CluClient::connect(ctx, endpoint.clone()).await?
+    } else {
+        CluClient::connect_standing(ctx, endpoint.clone()).await?
+    };
 
     let targets: Vec<String> = if let Some(id) = lease_id {
         vec![id]
@@ -300,23 +340,46 @@ pub async fn cmd_sudo_drop(
         println!("No active elevation leases to drop.");
         return Ok(());
     }
-    for id in targets {
-        let resp: RevokeResponse = client
-            .post_empty(&format!("/v1/elevation/leases/{id}/revoke"))
-            .await?;
-        println!("Dropped elevation lease `{}`.", resp.target);
+    let mut dropped_current = false;
+    for id in &targets {
+        let path = format!("/v1/elevation/leases/{id}/revoke");
+        match client.post_empty::<RevokeResponse>(&path).await {
+            Ok(resp) => {
+                println!("Dropped elevation lease `{}`.", resp.target);
+            }
+            Err(err) if client.is_elevated() => {
+                let standing_ctx = load_active_context(Some(&org_name))?;
+                let standing = CluClient::connect_standing(
+                    standing_ctx,
+                    endpoint.clone(),
+                )
+                .await?;
+                match standing.post_empty::<RevokeResponse>(&path).await {
+                    Ok(resp) => {
+                        println!("Dropped elevation lease `{}`.", resp.target);
+                    }
+                    Err(e2) => return Err(e2).context(err.to_string()),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        if active_env.as_ref().is_some_and(|e| e.lease_id == *id) {
+            dropped_current = true;
+        }
     }
-    if let Some(env) = active_env {
-        if let Some(dir) = env.dir {
-            wipe_ephemeral_dir(&dir);
+    if dropped_current {
+        if let Some(env) = active_env {
+            if let Some(dir) = env.dir {
+                wipe_ephemeral_dir(&dir);
+            }
         }
     }
     Ok(())
 }
 
 /// Runs a single command with an isolated ephemeral elevation lease (`5m`
-/// default ceiling) and immediately revokes + wipes credentials when the
-/// command exits.
+/// default ceiling) and immediately revokes + wipes credentials on exit or
+/// termination signal.
 pub async fn cmd_sudo_exec(opts: SudoOpts, command: &[String]) -> Result<i32> {
     if command.is_empty() {
         bail!("provide a command after `--` (e.g. `clu sudo -- kubectl ...`)");
@@ -327,27 +390,19 @@ pub async fn cmd_sudo_exec(opts: SudoOpts, command: &[String]) -> Result<i32> {
     };
     let session = acquire_elevation_session(&opts, ttl_secs).await?;
 
-    let mut cmd = Command::new(&command[0]);
+    let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..]);
-    apply_elevation_env(&mut cmd, &session);
+    apply_elevation_env(&mut cmd, &session, opts.endpoint.as_deref());
 
-    let status = cmd
-        .status()
-        .with_context(|| format!("executing `{}`", command[0]));
-    let exit_code = match status {
-        Ok(st) => st.code().unwrap_or(1),
-        Err(err) => {
-            session.revoke_and_cleanup().await;
-            return Err(err);
-        }
-    };
+    let exit_code =
+        run_child_with_signal_cleanup(cmd, &command[0], &session).await;
     session.revoke_and_cleanup().await;
-    Ok(exit_code)
+    exit_code
 }
 
 /// Spawns an interactive elevated subshell with isolated `tmpfs` credentials
 /// (`KUBECONFIG` + `UCLOUD_ELEVATION_*`), revoking the lease and wiping
-/// credentials immediately on exit.
+/// credentials immediately on exit or termination signal.
 pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
     let ttl_secs = match &opts.ttl {
         Some(raw) => parse_duration_secs(raw)?,
@@ -373,38 +428,75 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
         );
     }
 
-    let mut cmd = Command::new(&shell);
-    apply_elevation_env(&mut cmd, &session);
-    // Provide a clear visual indicator for bash/sh shells without breaking
-    // non-interactive invocations.
+    let mut cmd = TokioCommand::new(&shell);
+    apply_elevation_env(&mut cmd, &session, opts.endpoint.as_deref());
     let prompt = format!(
         "[ucloud:ADMIN:{} until {exp_hhmmss}] \\u@\\h:\\w\\$ ",
         session.org_name
     );
     cmd.env("PS1", prompt);
 
-    let status = cmd.status().with_context(|| format!("spawning `{shell}`"));
-    let exit_code = match status {
-        Ok(st) => st.code().unwrap_or(0),
-        Err(err) => {
-            session.revoke_and_cleanup().await;
-            return Err(err);
-        }
-    };
     let lease_id = session.lease.lease_id.clone();
+    let exit_code = run_child_with_signal_cleanup(cmd, &shell, &session).await;
     session.revoke_and_cleanup().await;
     eprintln!(
         "[ucloud:ADMIN] Revoked elevation lease `{lease_id}` and wiped tmpfs \
          credentials."
     );
-    Ok(exit_code)
+    exit_code
+}
+
+/// Spawns `cmd` and awaits its exit while handling `SIGINT`/`SIGTERM`/`SIGHUP`:
+/// - `SIGINT` (Ctrl-C) is ignored in the parent `clu sudo` wrapper so the
+///   foreground child handles it cleanly and exits, letting `clu sudo`
+///   revoke the lease and wipe `tmpfs`.
+/// - `SIGTERM` / `SIGHUP` terminates the child, awaits exit, and returns so
+///   the caller immediately revokes and wipes.
+async fn run_child_with_signal_cleanup(
+    mut cmd: TokioCommand,
+    label: &str,
+    _session: &EphemeralElevationSession,
+) -> Result<i32> {
+    let mut sigint = signal(SignalKind::interrupt())
+        .context("installing SIGINT handler")?;
+    let mut sigterm = signal(SignalKind::terminate())
+        .context("installing SIGTERM handler")?;
+    let mut sighup =
+        signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("executing `{label}`"))?;
+
+    loop {
+        tokio::select! {
+            res = child.wait() => {
+                let status = res.with_context(|| format!("waiting for `{label}`"))?;
+                return Ok(status.code().unwrap_or(1));
+            }
+            _ = sigint.recv() => {
+                // Child is in the same foreground process group and receives
+                // SIGINT directly; wait for it to finish so we revoke cleanly.
+            }
+            _ = sigterm.recv() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Ok(143);
+            }
+            _ = sighup.recv() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Ok(129);
+            }
+        }
+    }
 }
 
 /// Short-lived in-memory elevation lease (no disk or tmpfs files) used by
 /// compound commands like `clu bootstrap --ha-peers --connect --seal` and
 /// `clu wg up --seal`.
 pub struct InMemoryElevationLease {
-    standing_client: CluClient,
+    standing_client: Option<CluClient>,
     pub elevated_client: CluClient,
     lease_id: Option<String>,
 }
@@ -413,9 +505,10 @@ impl InMemoryElevationLease {
     /// Immediately revokes this in-memory lease if it was newly minted by
     /// `acquire_in_memory_elevation` (leaves ambient `clu sudo` leases intact).
     pub async fn revoke(self) {
-        if let Some(id) = self.lease_id {
-            let _ = self
-                .standing_client
+        if let (Some(standing), Some(id)) =
+            (&self.standing_client, &self.lease_id)
+        {
+            let _ = standing
                 .post_empty::<RevokeResponse>(&format!(
                     "/v1/elevation/leases/{id}/revoke"
                 ))
@@ -425,30 +518,38 @@ impl InMemoryElevationLease {
 }
 
 /// Acquires an in-memory elevation lease for `role` (or reuses an existing
-/// ambient `clu sudo` session if `client.is_elevated()` is already true).
+/// ambient `clu sudo` session if `client.is_elevated()` already meets `role`).
 pub async fn acquire_in_memory_elevation(
     client: CluClient,
     role: Role,
     ttl_secs: u64,
     reason: &str,
-    cached_passphrase: Option<&str>,
+    enrolled: Option<&EnrolledFactorInfo>,
 ) -> Result<InMemoryElevationLease> {
     if client.is_elevated() {
-        // Preserve ambient elevated session verbatim without minting or
-        // revoking a nested lease.
-        return Ok(InMemoryElevationLease {
-            standing_client: CluClient::connect_standing(
-                load_active_context(Some(&client.ctx.meta.org_name))?,
-                None,
-            )
-            .await?,
-            elevated_client: client,
-            lease_id: None,
-        });
+        let ambient_ok = active_elevation_for_org(&client.ctx.meta.org_name)
+            .and_then(|e| e.role.parse::<Role>().ok())
+            .is_some_and(|r| r >= role);
+        if ambient_ok {
+            return Ok(InMemoryElevationLease {
+                standing_client: None,
+                elevated_client: client,
+                lease_id: None,
+            });
+        }
     }
 
+    let endpoint = client.endpoint_override().map(str::to_string);
+    let standing = if client.is_elevated() {
+        let standing_ctx =
+            load_active_context(Some(&client.ctx.meta.org_name))?;
+        CluClient::connect_standing(standing_ctx, endpoint).await?
+    } else {
+        client
+    };
+
     let status: ElevationAuthStatusResponse =
-        client.get_json("/v1/elevation/auth").await?;
+        standing.get_json("/v1/elevation/auth").await?;
     if !status.enrolled {
         bail!(
             "step-up elevation auth is not enrolled for `{}`; run \
@@ -462,22 +563,42 @@ pub async fn acquire_in_memory_elevation(
             status.username
         );
     }
-    let (factor, credential) = if let Some(pass) = cached_passphrase {
-        if status.factors.contains(&ElevationFactorKind::Passphrase) {
+
+    // If TOTP was just enrolled in this exact 30-second window, wait cleanly
+    // for the next 30-second TOTP step so single-use replay protection never
+    // rejects the newly enrolled user's first follow-up elevation.
+    if let Some(EnrolledFactorInfo::Totp { enrolled_unix_secs }) = enrolled {
+        let enrolled_step = enrolled_unix_secs.div_euclid(30);
+        let now = chrono::Utc::now().timestamp();
+        if now.div_euclid(30) == enrolled_step {
+            let next_boundary = (enrolled_step + 1) * 30;
+            let wait_secs =
+                u64::try_from((next_boundary - now).max(1)).unwrap_or(1);
+            println!(
+                "Waiting {wait_secs}s for the next 30-second TOTP code \
+                 before elevating..."
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(wait_secs))
+                .await;
+        }
+    }
+
+    let (factor, credential) = match enrolled {
+        Some(EnrolledFactorInfo::Passphrase(pass))
+            if status.factors.contains(&ElevationFactorKind::Passphrase) =>
+        {
             (
                 ElevationFactorKind::Passphrase,
                 Zeroizing::new(pass.to_string()),
             )
-        } else {
-            resolve_step_up_credential(&status, None, None)?
         }
-    } else {
-        resolve_step_up_credential(&status, None, None)?
+        _ => resolve_step_up_credential(&status, None, None)?,
     };
 
-    let (csr_pem, elev_key) =
-        generate_p384_csr(&client.ctx.meta.username, &[], &[])?;
-    let resp: CreateElevationLeaseResponse = client
+    let (csr_pem, raw_key) =
+        generate_p384_csr(&standing.ctx.meta.username, &[], &[])?;
+    let elev_key = Zeroizing::new(raw_key);
+    let resp: CreateElevationLeaseResponse = standing
         .post_json(
             "/v1/elevation/leases",
             &CreateElevationLeaseRequest {
@@ -491,10 +612,12 @@ pub async fn acquire_in_memory_elevation(
             },
         )
         .await?;
-    let elevated_client = client
-        .with_override_credentials(resp.cert.chain_pem.clone(), elev_key);
+    let elevated_client = standing.with_override_credentials(
+        resp.cert.chain_pem.clone(),
+        elev_key.to_string(),
+    );
     Ok(InMemoryElevationLease {
-        standing_client: client,
+        standing_client: Some(standing),
         elevated_client,
         lease_id: Some(resp.lease.lease_id.clone()),
     })
@@ -508,6 +631,12 @@ struct EphemeralElevationSession {
     cert_path: PathBuf,
     key_path: PathBuf,
     kubeconfig_path: Option<PathBuf>,
+}
+
+impl Drop for EphemeralElevationSession {
+    fn drop(&mut self) {
+        wipe_ephemeral_dir(&self.dir);
+    }
 }
 
 impl EphemeralElevationSession {
@@ -568,7 +697,8 @@ async fn acquire_elevation_session(
 
     let (factor, credential) =
         resolve_step_up_credential(&status, opts.factor, opts.passphrase_fd)?;
-    let (csr_pem, elev_key) = generate_p384_csr(&username, &[], &[])?;
+    let (csr_pem, raw_key) = generate_p384_csr(&username, &[], &[])?;
+    let elev_key = Zeroizing::new(raw_key);
 
     let resp: CreateElevationLeaseResponse = standing_client
         .post_json(
@@ -585,38 +715,77 @@ async fn acquire_elevation_session(
         )
         .await?;
 
-    let dir = create_ephemeral_tmpfs_dir()?;
-    let cert_path = dir.join("elevated.crt");
-    let key_path = dir.join("elevated.key");
-    write_mode(&cert_path, &resp.cert.chain_pem, 0o600)?;
-    write_mode(&key_path, &elev_key, 0o600)?;
-    let kubeconfig_path = if let Some(kc) = &resp.kubeconfig_yaml {
-        let path = dir.join("kubeconfig");
-        write_mode(&path, kc, 0o600)?;
-        Some(path)
-    } else {
-        None
-    };
-
-    Ok(EphemeralElevationSession {
-        standing_client,
-        org_name,
-        lease: resp.lease.clone(),
-        dir,
-        cert_path,
-        key_path,
-        kubeconfig_path,
-    })
+    match write_ephemeral_session_files(&resp, &elev_key) {
+        Ok((dir, cert_path, key_path, kubeconfig_path)) => {
+            Ok(EphemeralElevationSession {
+                standing_client,
+                org_name,
+                lease: resp.lease.clone(),
+                dir,
+                cert_path,
+                key_path,
+                kubeconfig_path,
+            })
+        }
+        Err(err) => {
+            // Roll back the server lease immediately if local tmpfs setup fails.
+            let _ = standing_client
+                .post_empty::<RevokeResponse>(&format!(
+                    "/v1/elevation/leases/{}/revoke",
+                    resp.lease.lease_id
+                ))
+                .await;
+            Err(err)
+        }
+    }
 }
 
-fn apply_elevation_env(cmd: &mut Command, s: &EphemeralElevationSession) {
-    cmd.env(ENV_ELEVATION_CERT, &s.cert_path)
+fn write_ephemeral_session_files(
+    resp: &CreateElevationLeaseResponse,
+    elev_key: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)> {
+    let dir = create_ephemeral_tmpfs_dir()?;
+    let result = (|| -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+        let cert_path = dir.join("elevated.crt");
+        let key_path = dir.join("elevated.key");
+        write_mode(&cert_path, &resp.cert.chain_pem, 0o600)?;
+        write_mode(&key_path, elev_key, 0o600)?;
+        let kubeconfig_path = if let Some(kc) = &resp.kubeconfig_yaml {
+            let path = dir.join("kubeconfig");
+            write_mode(&path, kc, 0o600)?;
+            Some(path)
+        } else {
+            None
+        };
+        Ok((cert_path, key_path, kubeconfig_path))
+    })();
+    match result {
+        Ok((cert_path, key_path, kubeconfig_path)) => {
+            Ok((dir, cert_path, key_path, kubeconfig_path))
+        }
+        Err(err) => {
+            wipe_ephemeral_dir(&dir);
+            Err(err)
+        }
+    }
+}
+
+fn apply_elevation_env(
+    cmd: &mut TokioCommand,
+    s: &EphemeralElevationSession,
+    endpoint: Option<&str>,
+) {
+    cmd.env_remove(ENV_ELEVATION_PASSPHRASE)
+        .env(ENV_ELEVATION_CERT, &s.cert_path)
         .env(ENV_ELEVATION_KEY, &s.key_path)
         .env(ENV_ELEVATION_LEASE, &s.lease.lease_id)
         .env(ENV_ELEVATION_ORG, &s.org_name)
         .env(ENV_ELEVATION_ROLE, s.lease.elevated_role.to_string())
         .env(ENV_ELEVATION_EXPIRES, s.lease.expires_at.to_rfc3339())
         .env(ENV_ELEVATION_DIR, &s.dir);
+    if let Some(ep) = endpoint {
+        cmd.env("UCLOUD_ENDPOINT", ep);
+    }
     if let Some(kc) = &s.kubeconfig_path {
         cmd.env("KUBECONFIG", kc);
     }
@@ -627,15 +796,17 @@ fn resolve_step_up_credential(
     preferred: Option<ElevationFactorKind>,
     passphrase_fd: Option<u32>,
 ) -> Result<(ElevationFactorKind, Zeroizing<String>)> {
-    if let Some(secret) = read_non_interactive_passphrase(passphrase_fd)? {
-        if !status.factors.contains(&ElevationFactorKind::Passphrase) {
-            bail!(
-                "passphrase factor is not enrolled for `{}`; enroll it or \
-                 authenticate interactively with TOTP",
-                status.username
-            );
+    if preferred != Some(ElevationFactorKind::Totp) {
+        if let Some(secret) = read_non_interactive_passphrase(passphrase_fd)? {
+            if !status.factors.contains(&ElevationFactorKind::Passphrase) {
+                bail!(
+                    "passphrase factor is not enrolled for `{}`; enroll it or \
+                     authenticate interactively with TOTP",
+                    status.username
+                );
+            }
+            return Ok((ElevationFactorKind::Passphrase, secret));
         }
-        return Ok((ElevationFactorKind::Passphrase, secret));
     }
 
     let factor = match preferred {
@@ -734,11 +905,18 @@ fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 }
 
 fn create_ephemeral_tmpfs_dir() -> Result<PathBuf> {
-    let base = choose_ephemeral_base_dir();
+    let (base, is_tmpfs) = choose_ephemeral_base_dir();
+    if !is_tmpfs {
+        eprintln!(
+            "Warning: no private tmpfs (`$XDG_RUNTIME_DIR` or `/dev/shm`) \
+             available; writing ephemeral `clu sudo` credentials under {}",
+            base.display()
+        );
+    }
     let suffix: [u8; 8] = rand::rng().random();
     let dir = base.join(format!("ucloud-sudo-{}", hex::encode(suffix)));
     std::fs::DirBuilder::new()
-        .recursive(true)
+        .recursive(false)
         .mode(0o700)
         .create(&dir)
         .with_context(|| {
@@ -747,28 +925,41 @@ fn create_ephemeral_tmpfs_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn choose_ephemeral_base_dir() -> PathBuf {
+fn choose_ephemeral_base_dir() -> (PathBuf, bool) {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(xdg.trim());
-        if p.is_dir() {
-            return p;
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if meta.is_dir() && meta.permissions().mode().trailing_zeros() >= 6
+            {
+                return (p, true);
+            }
         }
     }
     let shm = PathBuf::from("/dev/shm");
-    if shm.is_dir() {
-        return shm;
+    if shm.is_dir() && !shm.is_symlink() {
+        return (shm, true);
     }
-    std::env::temp_dir()
+    (std::env::temp_dir(), false)
 }
 
 fn wipe_ephemeral_dir(dir: &Path) {
+    if dir.is_symlink() {
+        return;
+    }
+    let valid_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("ucloud-sudo-"));
+    if !valid_name {
+        return;
+    }
     for name in ["elevated.key", "kubeconfig", "elevated.crt"] {
         let p = dir.join(name);
-        if p.exists() {
+        if p.exists() && !p.is_symlink() {
             let _ = secure_delete_file(&p);
         }
     }
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn format_roles(roles: &[Role]) -> String {
@@ -790,16 +981,22 @@ mod tests {
     #[test]
     fn ephemeral_tmpfs_dir_has_0700_perms_and_wipes_cleanly() {
         let dir = create_ephemeral_tmpfs_dir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode =
-                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
-        }
+        let mode =
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         write_mode(&dir.join("elevated.key"), "secret-key", 0o600).unwrap();
         write_mode(&dir.join("kubeconfig"), "secret-token", 0o600).unwrap();
         wipe_ephemeral_dir(&dir);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn wipe_ephemeral_dir_refuses_non_ucloud_sudo_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let decoy = tmp.path().join("important-dir");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("elevated.key"), "keep").unwrap();
+        wipe_ephemeral_dir(&decoy);
+        assert!(decoy.join("elevated.key").exists());
     }
 }

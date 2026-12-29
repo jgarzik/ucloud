@@ -656,7 +656,7 @@ enum ContextCmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    dispatch(cli).await
+    Box::pin(dispatch(cli)).await
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
