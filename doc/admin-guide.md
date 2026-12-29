@@ -303,13 +303,13 @@ clu sudo -- clu cluster enable-ha
    CSR ceremony:
 
 ```bash
-clu sudo -- clu node add node2 \
+clu sudo --ttl 30m -- clu node add node2 \
   --role controller \
   --node-endpoint 203.0.113.12:51820 \
   --ssh ubuntu@203.0.113.12 \
   --stage-bins ./target/release
 
-clu sudo -- clu node add node3 \
+clu sudo --ttl 30m -- clu node add node3 \
   --role controller \
   --node-endpoint 203.0.113.13:51820 \
   --ssh ubuntu@203.0.113.13 \

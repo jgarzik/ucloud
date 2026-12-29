@@ -117,7 +117,7 @@ permanent one-way switch and add secondary controllers (`node2`, `node3`):
 
 ```bash
 clu sudo -- clu cluster enable-ha
-clu sudo -- clu node add node2 --role controller --ssh ubuntu@203.0.113.12
+clu sudo --ttl 30m -- clu node add node2 --role controller --ssh ubuntu@203.0.113.12
 ```
 
 ### Enroll, connect WireGuard, and deploy (user)

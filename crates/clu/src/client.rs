@@ -266,6 +266,46 @@ impl CluClient {
         bail!("all Cluster 0 endpoints unreachable: {last_err}");
     }
 
+    /// Sends a non-idempotent `POST` request (such as `/v1/elevation/leases`
+    /// carrying a single-use TOTP code). Fails over to the next endpoint ONLY
+    /// on pre-send connection errors (`err.is_connect()`), never after a
+    /// timeout or 5xx response once the request was transmitted.
+    pub async fn post_json_non_idempotent<
+        B: Serialize,
+        T: DeserializeOwned,
+    >(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let http = self.http_client()?;
+        let mut last_err = String::new();
+        for ep in self.endpoints() {
+            let url = format!("{ep}{path}");
+            match http.post(&url).json(body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    self.record_endpoint(&ep);
+                    return Ok(resp.json::<T>().await?);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    bail!("{url} returned {status}: {text}");
+                }
+                Err(err) if err.is_connect() => {
+                    last_err = format!("{url}: {err}");
+                }
+                Err(err) => {
+                    bail!(
+                        "{url}: {err} (not retrying non-idempotent request \
+                         to avoid burning single-use step-up credentials)"
+                    );
+                }
+            }
+        }
+        bail!("all Cluster 0 endpoints unreachable: {last_err}");
+    }
+
     pub async fn post_empty<T: DeserializeOwned>(
         &self,
         path: &str,

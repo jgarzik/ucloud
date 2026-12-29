@@ -76,6 +76,15 @@ pub async fn cmd_bootstrap_ceremony(
     }
     let parsed_peers =
         parse_ha_peer_specs(&opts.ha_peers, &cfg.node0.hostname, &opts.ssh)?;
+    let has_enrolled_ctx = load_active_context(Some(&cfg.org_name)).is_ok();
+    guard_implicit_bootstrap_target(
+        opts.org.as_deref(),
+        opts.kit.as_deref(),
+        &cfg.org_name,
+        !parsed_peers.is_empty(),
+        has_enrolled_ctx,
+        false,
+    )?;
     let bins_dir = resolve_stage_bins_dir(
         opts.stage_bins.as_deref(),
         &["clud", "ucloud-ctl"],
@@ -86,6 +95,16 @@ pub async fn cmd_bootstrap_ceremony(
     preflight_bootstrap_ssh(&opts.ssh, &parsed_peers)?;
 
     let primary_already_up = remote_controller_already_initialized(&opts.ssh)?;
+    if !primary_already_up {
+        guard_implicit_bootstrap_target(
+            opts.org.as_deref(),
+            opts.kit.as_deref(),
+            &cfg.org_name,
+            false,
+            has_enrolled_ctx,
+            true,
+        )?;
+    }
     let root_kp = unlock_org_root(
         &org_root.recovery_kit,
         opts.passphrase,
@@ -93,31 +112,7 @@ pub async fn cmd_bootstrap_ceremony(
     )?;
 
     let (node0_wg_ip, ctx_dir, enrolled_factor) = if primary_already_up {
-        if parsed_peers.is_empty() {
-            bail!(
-                "controller `{}` ({}) is already initialized; refusing to \
-                 re-run genesis over a live controller (add secondary \
-                 controllers with `clu node add <host> --role controller \
-                 --ssh ...`)",
-                cfg.node0.hostname,
-                opts.ssh.target
-            );
-        }
-        let existing =
-            load_active_context(Some(&cfg.org_name)).with_context(|| {
-                format!(
-                    "controller `{}` ({}) is already initialized, but no \
-                     local admin context exists for `{}`; recover admin \
-                     credentials with `clu recovery admin-cert` first",
-                    cfg.node0.hostname, opts.ssh.target, cfg.org_name
-                )
-            })?;
-        println!(
-            "Primary controller `{}` ({}) is already bootstrapped; resuming \
-             HA expansion for remaining peer(s)...",
-            cfg.node0.hostname, opts.ssh.target
-        );
-        (cfg.node0_wireguard_ip()?, existing.dir, None)
+        resume_existing_primary_for_ha(&cfg, &opts.ssh, &parsed_peers)?
     } else {
         bootstrap_primary_and_enroll(
             &org_root,
@@ -130,28 +125,20 @@ pub async fn cmd_bootstrap_ceremony(
         .await?
     };
 
-    // Reuse a SINGLE short-lived in-memory elevation lease across both
-    // `--ha-peers` and `--connect --seal` (avoiding double prompts and TOTP
-    // replay collisions).
-    let needs_bootstrap_lease =
-        !parsed_peers.is_empty() || (opts.connect && opts.seal);
-    let mut bootstrap_lease = if needs_bootstrap_lease {
-        let ctx = load_active_context(Some(&cfg.org_name))?;
-        let base_client =
-            CluClient::connect(ctx, opts.endpoint_override.clone()).await?;
-        let _ = wait_for_primary_manifest(&base_client).await?;
+    // Acquire a single 60-minute in-memory elevation lease ONLY when expanding
+    // `--ha-peers` (so `--connect` always runs before any `--seal` elevation
+    // prompt when bootstrapping a single node).
+    let mut bootstrap_lease = if parsed_peers.is_empty() {
+        None
+    } else {
         Some(
-            crate::sudo::acquire_in_memory_elevation(
-                base_client,
-                Role::OrgAdmin,
-                ucloud_api::DEFAULT_ELEVATION_SHELL_TTL_SECS,
-                "clu bootstrap post-genesis actions",
+            acquire_ha_bootstrap_lease(
+                &cfg.org_name,
+                opts.endpoint_override.clone(),
                 enrolled_factor.as_ref(),
             )
             .await?,
         )
-    } else {
-        None
     };
 
     let res = run_post_bootstrap_actions(
@@ -167,6 +154,7 @@ pub async fn cmd_bootstrap_ceremony(
         opts.connect,
         opts.seal,
         bootstrap_lease.as_mut().map(|l| &mut l.elevated_client),
+        enrolled_factor.as_ref(),
     )
     .await;
 
@@ -174,6 +162,79 @@ pub async fn cmd_bootstrap_ceremony(
         lease.revoke().await;
     }
     res
+}
+
+fn resume_existing_primary_for_ha(
+    cfg: &ClusterConfig,
+    ssh: &SshTarget,
+    parsed_peers: &[(String, String)],
+) -> Result<(Ipv4Addr, PathBuf, Option<crate::sudo::EnrolledFactorInfo>)> {
+    if parsed_peers.is_empty() {
+        bail!(
+            "controller `{}` ({}) is already initialized; refusing to \
+             re-run genesis over a live controller (add secondary \
+             controllers with `clu sudo --ttl 30m -- clu node add <host> \
+             --role controller --ssh ...`)",
+            cfg.node0.hostname,
+            ssh.target
+        );
+    }
+    let existing =
+        load_active_context(Some(&cfg.org_name)).with_context(|| {
+            format!(
+                "controller `{}` ({}) is already initialized, but no \
+                 local admin context exists for `{}`; recover admin \
+                 credentials with `clu recovery admin-cert` first",
+                cfg.node0.hostname, ssh.target, cfg.org_name
+            )
+        })?;
+    println!(
+        "Primary controller `{}` ({}) is already bootstrapped; resuming \
+         HA expansion for remaining peer(s)...",
+        cfg.node0.hostname, ssh.target
+    );
+    Ok((cfg.node0_wireguard_ip()?, existing.dir, None))
+}
+
+async fn acquire_ha_bootstrap_lease(
+    org_name: &str,
+    endpoint_override: Option<String>,
+    enrolled_factor: Option<&crate::sudo::EnrolledFactorInfo>,
+) -> Result<crate::sudo::InMemoryElevationLease> {
+    let ctx = load_active_context(Some(org_name))?;
+    let base_client = CluClient::connect(ctx, endpoint_override).await?;
+    let _ = wait_for_primary_manifest(&base_client).await?;
+    crate::sudo::acquire_in_memory_elevation(
+        base_client,
+        Role::OrgAdmin,
+        ucloud_api::MAX_ELEVATION_TTL_SECS,
+        "clu bootstrap HA expansion",
+        enrolled_factor,
+    )
+    .await
+}
+
+fn guard_implicit_bootstrap_target(
+    org_override: Option<&str>,
+    kit_path: Option<&Path>,
+    resolved_org: &str,
+    allow_ha_resume: bool,
+    has_enrolled_ctx: bool,
+    genesis_confirmed: bool,
+) -> Result<()> {
+    if org_override.is_some() || kit_path.is_some() || !has_enrolled_ctx {
+        return Ok(());
+    }
+    if allow_ha_resume && !genesis_confirmed {
+        return Ok(());
+    }
+    bail!(
+        "refusing to bootstrap `{resolved_org}` implicitly because an \
+         enrolled local context already exists for `{resolved_org}`; pass \
+         `--org <org>` explicitly to target another initialized org (or \
+         delete the existing context with `clu context delete {resolved_org}` \
+         first)"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,6 +251,7 @@ async fn run_post_bootstrap_actions(
     connect: bool,
     seal: bool,
     mut elevated_client: Option<&mut CluClient>,
+    enrolled_factor: Option<&crate::sudo::EnrolledFactorInfo>,
 ) -> Result<()> {
     if !parsed_peers.is_empty() {
         let client = elevated_client
@@ -209,8 +271,9 @@ async fn run_post_bootstrap_actions(
             format!(
                 "HA peer expansion failed (primary controller `{}` is \
                  already running; re-run this command to resume remaining \
-                 peers, or add them individually with `clu --org {} sudo -- \
-                 clu node add <host> --role controller --ssh ...`)",
+                 peers, or add them individually with `clu --org {} sudo \
+                 --ttl 30m -- clu node add <host> --role controller \
+                 --ssh ...`)",
                 cfg.node0.hostname, cfg.org_name
             )
         })?;
@@ -231,6 +294,7 @@ async fn run_post_bootstrap_actions(
         seal,
         endpoint_override,
         elevated_client.as_deref(),
+        enrolled_factor,
     )
     .await
 }
@@ -355,6 +419,7 @@ async fn finish_bootstrap_summary(
     seal: bool,
     endpoint_override: Option<String>,
     elevated_client: Option<&CluClient>,
+    enrolled_factor: Option<&crate::sudo::EnrolledFactorInfo>,
 ) -> Result<()> {
     println!(
         "\nCluster 0 `{}` bootstrapped in {mode} mode.",
@@ -386,7 +451,7 @@ async fn finish_bootstrap_summary(
             println!(
                 "Verifying WireGuard overlay + k3s health and sealing SSH..."
             );
-            if let Some(client) = elevated_client {
+            let seal_res = if let Some(client) = elevated_client {
                 crate::commands::seal_cluster_with_elevated_client(
                     client,
                     Some(
@@ -395,7 +460,7 @@ async fn finish_bootstrap_summary(
                     ),
                     false,
                 )
-                .await?;
+                .await
             } else {
                 crate::commands::cmd_cluster_seal_elevated(
                     Some(&cfg.org_name),
@@ -405,9 +470,18 @@ async fn finish_bootstrap_summary(
                             .to_string(),
                     ),
                     false,
-                    None,
+                    enrolled_factor,
                 )
-                .await?;
+                .await
+            };
+            if let Err(err) = seal_res {
+                eprintln!(
+                    "\nWarning: cluster `{}` is bootstrapped and WireGuard + \
+                     kubeconfig are connected, but sealing break-glass SSH \
+                     did not complete ({err}).\nFinish sealing once ready \
+                     with: `clu --org {} sudo -- clu cluster seal`",
+                    cfg.org_name, cfg.org_name
+                );
             }
         }
     } else {
@@ -928,7 +1002,8 @@ pub async fn cmd_cluster_enable_ha(
     );
     println!(
         "Next: add secondary controllers with \
-         `clu node add <host> --role controller --ssh ubuntu@<ip>`."
+         `clu sudo --ttl 30m -- clu node add <host> --role controller \
+         --ssh ubuntu@<ip>`."
     );
     Ok(())
 }
@@ -957,8 +1032,8 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
     let current: GlobalManifest = client.get_json("/v1/manifest").await?;
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         bail!(
-            "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
-             before adding controller nodes"
+            "Cluster 0 is in single-node mode; run `clu sudo -- clu cluster \
+             enable-ha` before adding controller nodes"
         );
     }
 
@@ -1576,5 +1651,39 @@ mod tests {
         let ok =
             resolve_bootstrap_config(&base_explicit, &override_opts).unwrap();
         assert_eq!(ok.node0.endpoint, "203.0.113.99");
+    }
+
+    #[test]
+    fn implicit_bootstrap_refuses_to_overwrite_existing_enrolled_org() {
+        // Implicit bootstrap (no --org, no --kit) against an already-enrolled
+        // org must fail unless resuming HA peers on a live primary.
+        assert!(guard_implicit_bootstrap_target(
+            None, None, "home", false, true, false
+        )
+        .is_err());
+        // With --ha-peers before checking primary, allow proceeding to check
+        // if primary is already up; if primary is NOT up (genesis), still fail.
+        assert!(guard_implicit_bootstrap_target(
+            None, None, "home", true, true, false
+        )
+        .is_ok());
+        assert!(guard_implicit_bootstrap_target(
+            None, None, "home", false, true, true
+        )
+        .is_err());
+        // Explicit --org or init-only org (no enrolled context) succeeds.
+        assert!(guard_implicit_bootstrap_target(
+            Some("home"),
+            None,
+            "home",
+            false,
+            true,
+            false
+        )
+        .is_ok());
+        assert!(guard_implicit_bootstrap_target(
+            None, None, "work", false, false, false
+        )
+        .is_ok());
     }
 }

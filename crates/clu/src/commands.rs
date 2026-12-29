@@ -652,13 +652,7 @@ async fn seal_cluster_with_client(
     force: bool,
 ) -> Result<()> {
     if !force {
-        let st: ClusterStatus = client.get_json("/v1/status").await?;
-        if !st.k3s_healthy {
-            bail!(
-                "refusing to seal break-glass SSH while k3s is unready; wait \
-                 until `clu status` shows `k3s=ready` or pass `--force`"
-            );
-        }
+        verify_overlay_and_k3s_before_seal(client, 45).await?;
     }
     let resp: ClusterSshPolicyResponse = client
         .post_json("/v1/cluster/seal", &SealClusterSshRequest { reason })

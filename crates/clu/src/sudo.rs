@@ -322,7 +322,7 @@ pub async fn cmd_sudo_drop(
         CluClient::connect_standing(ctx, endpoint.clone()).await?
     };
 
-    let targets: Vec<String> = if let Some(id) = lease_id {
+    let targets: Vec<String> = if let Some(id) = lease_id.clone() {
         vec![id]
     } else if let Some(env) = &active_env {
         vec![env.lease_id.clone()]
@@ -336,11 +336,25 @@ pub async fn cmd_sudo_drop(
             .collect()
     };
 
+    // Always wipe local tmpfs credentials FIRST when dropping the current
+    // shell's lease so an offline controller or network error can never leave
+    // stale elevated credentials sitting in tmpfs.
+    let dropping_current = active_env.as_ref().is_some_and(|env| {
+        lease_id.as_deref().is_none_or(|id| id == env.lease_id)
+    });
+    if dropping_current {
+        if let Some(env) = &active_env {
+            if let Some(dir) = &env.dir {
+                wipe_ephemeral_dir(dir);
+            }
+        }
+    }
+
     if targets.is_empty() {
         println!("No active elevation leases to drop.");
         return Ok(());
     }
-    let mut dropped_current = false;
+    let mut errors: Vec<String> = Vec::new();
     for id in &targets {
         let path = format!("/v1/elevation/leases/{id}/revoke");
         match client.post_empty::<RevokeResponse>(&path).await {
@@ -348,31 +362,47 @@ pub async fn cmd_sudo_drop(
                 println!("Dropped elevation lease `{}`.", resp.target);
             }
             Err(err) if client.is_elevated() => {
-                let standing_ctx = load_active_context(Some(&org_name))?;
-                let standing = CluClient::connect_standing(
-                    standing_ctx,
-                    endpoint.clone(),
-                )
-                .await?;
-                match standing.post_empty::<RevokeResponse>(&path).await {
-                    Ok(resp) => {
-                        println!("Dropped elevation lease `{}`.", resp.target);
+                match load_active_context(Some(&org_name)) {
+                    Ok(standing_ctx) => {
+                        match CluClient::connect_standing(
+                            standing_ctx,
+                            endpoint.clone(),
+                        )
+                        .await
+                        {
+                            Ok(standing) => {
+                                match standing
+                                    .post_empty::<RevokeResponse>(&path)
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        println!(
+                                            "Dropped elevation lease `{}`.",
+                                            resp.target
+                                        );
+                                    }
+                                    Err(e2) => errors.push(format!(
+                                        "{id}: {e2} (after {err})"
+                                    )),
+                                }
+                            }
+                            Err(e2) => errors
+                                .push(format!("{id}: {e2} (after {err})")),
+                        }
                     }
-                    Err(e2) => return Err(e2).context(err.to_string()),
+                    Err(e2) => {
+                        errors.push(format!("{id}: {e2} (after {err})"));
+                    }
                 }
             }
-            Err(err) => return Err(err),
-        }
-        if active_env.as_ref().is_some_and(|e| e.lease_id == *id) {
-            dropped_current = true;
+            Err(err) => errors.push(format!("{id}: {err}")),
         }
     }
-    if dropped_current {
-        if let Some(env) = active_env {
-            if let Some(dir) = env.dir {
-                wipe_ephemeral_dir(&dir);
-            }
-        }
+    if !errors.is_empty() {
+        bail!(
+            "failed revoking one or more elevation leases on controller: {}",
+            errors.join("; ")
+        );
     }
     Ok(())
 }
@@ -390,13 +420,21 @@ pub async fn cmd_sudo_exec(opts: SudoOpts, command: &[String]) -> Result<i32> {
     };
     let session = acquire_elevation_session(&opts, ttl_secs).await?;
 
+    let lease_id = session.lease.lease_id.clone();
+    let exp_hhmmss = session.lease.expires_at.format("%H:%M:%S UTC");
     let mut cmd = TokioCommand::new(&command[0]);
     cmd.args(&command[1..]);
     apply_elevation_env(&mut cmd, &session, opts.endpoint.as_deref());
 
     let exit_code =
         run_child_with_signal_cleanup(cmd, &command[0], &session).await;
-    session.revoke_and_cleanup().await;
+    if let Err(err) = session.revoke_and_cleanup().await {
+        eprintln!(
+            "Warning: wiped local tmpfs credentials, but failed to revoke \
+             elevation lease `{lease_id}` on controller ({err}); the lease \
+             remains active until {exp_hhmmss} unless dropped via `clu sudo -k`."
+        );
+    }
     exit_code
 }
 
@@ -421,7 +459,7 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
         "[ucloud:ADMIN] Expires at {exp_hhmmss} (non-renewable). \
          Type `exit` or run `clu sudo drop` to revoke immediately."
     );
-    if session.kubeconfig_path.is_some() {
+    if session.has_kubeconfig {
         eprintln!(
             "[ucloud:ADMIN] Isolated KUBECONFIG active in tmpfs \
              (~/.kube/config untouched)."
@@ -438,11 +476,22 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
 
     let lease_id = session.lease.lease_id.clone();
     let exit_code = run_child_with_signal_cleanup(cmd, &shell, &session).await;
-    session.revoke_and_cleanup().await;
-    eprintln!(
-        "[ucloud:ADMIN] Revoked elevation lease `{lease_id}` and wiped tmpfs \
-         credentials."
-    );
+    match session.revoke_and_cleanup().await {
+        Ok(()) => {
+            eprintln!(
+                "[ucloud:ADMIN] Revoked elevation lease `{lease_id}` and \
+                 wiped tmpfs credentials."
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "[ucloud:ADMIN] WARNING: wiped local tmpfs credentials, but \
+                 server-side revocation of lease `{lease_id}` failed ({err}); \
+                 lease remains active until {exp_hhmmss} unless revoked via \
+                 `clu sudo -k`."
+            );
+        }
+    }
     exit_code
 }
 
@@ -599,7 +648,7 @@ pub async fn acquire_in_memory_elevation(
         generate_p384_csr(&standing.ctx.meta.username, &[], &[])?;
     let elev_key = Zeroizing::new(raw_key);
     let resp: CreateElevationLeaseResponse = standing
-        .post_json(
+        .post_json_non_idempotent(
             "/v1/elevation/leases",
             &CreateElevationLeaseRequest {
                 role,
@@ -630,7 +679,8 @@ struct EphemeralElevationSession {
     dir: PathBuf,
     cert_path: PathBuf,
     key_path: PathBuf,
-    kubeconfig_path: Option<PathBuf>,
+    kubeconfig_path: PathBuf,
+    has_kubeconfig: bool,
 }
 
 impl Drop for EphemeralElevationSession {
@@ -640,8 +690,8 @@ impl Drop for EphemeralElevationSession {
 }
 
 impl EphemeralElevationSession {
-    async fn revoke_and_cleanup(self) {
-        let _ = self
+    async fn revoke_and_cleanup(self) -> Result<()> {
+        let res = self
             .standing_client
             .post_empty::<RevokeResponse>(&format!(
                 "/v1/elevation/leases/{}/revoke",
@@ -649,6 +699,7 @@ impl EphemeralElevationSession {
             ))
             .await;
         wipe_ephemeral_dir(&self.dir);
+        res.map(|_| ())
     }
 }
 
@@ -701,7 +752,7 @@ async fn acquire_elevation_session(
     let elev_key = Zeroizing::new(raw_key);
 
     let resp: CreateElevationLeaseResponse = standing_client
-        .post_json(
+        .post_json_non_idempotent(
             "/v1/elevation/leases",
             &CreateElevationLeaseRequest {
                 role,
@@ -716,7 +767,15 @@ async fn acquire_elevation_session(
         .await?;
 
     match write_ephemeral_session_files(&resp, &elev_key) {
-        Ok((dir, cert_path, key_path, kubeconfig_path)) => {
+        Ok((dir, cert_path, key_path, kubeconfig_path, has_kubeconfig)) => {
+            if !has_kubeconfig {
+                eprintln!(
+                    "Warning: controller returned no Kubernetes kubeconfig \
+                     (k3s may be unavailable); `KUBECONFIG` points to an \
+                     empty tmpfs file so `kubectl` will not fall back to \
+                     ~/.kube/config."
+                );
+            }
             Ok(EphemeralElevationSession {
                 standing_client,
                 org_name,
@@ -725,6 +784,7 @@ async fn acquire_elevation_session(
                 cert_path,
                 key_path,
                 kubeconfig_path,
+                has_kubeconfig,
             })
         }
         Err(err) => {
@@ -743,25 +803,26 @@ async fn acquire_elevation_session(
 fn write_ephemeral_session_files(
     resp: &CreateElevationLeaseResponse,
     elev_key: &str,
-) -> Result<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)> {
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, bool)> {
     let dir = create_ephemeral_tmpfs_dir()?;
-    let result = (|| -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let result = (|| -> Result<(PathBuf, PathBuf, PathBuf, bool)> {
         let cert_path = dir.join("elevated.crt");
         let key_path = dir.join("elevated.key");
+        let kubeconfig_path = dir.join("kubeconfig");
         write_mode(&cert_path, &resp.cert.chain_pem, 0o600)?;
         write_mode(&key_path, elev_key, 0o600)?;
-        let kubeconfig_path = if let Some(kc) = &resp.kubeconfig_yaml {
-            let path = dir.join("kubeconfig");
-            write_mode(&path, kc, 0o600)?;
-            Some(path)
-        } else {
-            None
+        // Always write a tmpfs kubeconfig (empty when k3s is unavailable) so
+        // `KUBECONFIG` never silently falls back to ~/.kube/config.
+        let (kc_content, has_kubeconfig) = match &resp.kubeconfig_yaml {
+            Some(kc) => (kc.as_str(), true),
+            None => ("", false),
         };
-        Ok((cert_path, key_path, kubeconfig_path))
+        write_mode(&kubeconfig_path, kc_content, 0o600)?;
+        Ok((cert_path, key_path, kubeconfig_path, has_kubeconfig))
     })();
     match result {
-        Ok((cert_path, key_path, kubeconfig_path)) => {
-            Ok((dir, cert_path, key_path, kubeconfig_path))
+        Ok((cert_path, key_path, kubeconfig_path, has_kubeconfig)) => {
+            Ok((dir, cert_path, key_path, kubeconfig_path, has_kubeconfig))
         }
         Err(err) => {
             wipe_ephemeral_dir(&dir);
@@ -782,12 +843,10 @@ fn apply_elevation_env(
         .env(ENV_ELEVATION_ORG, &s.org_name)
         .env(ENV_ELEVATION_ROLE, s.lease.elevated_role.to_string())
         .env(ENV_ELEVATION_EXPIRES, s.lease.expires_at.to_rfc3339())
-        .env(ENV_ELEVATION_DIR, &s.dir);
+        .env(ENV_ELEVATION_DIR, &s.dir)
+        .env("KUBECONFIG", &s.kubeconfig_path);
     if let Some(ep) = endpoint {
         cmd.env("UCLOUD_ENDPOINT", ep);
-    }
-    if let Some(kc) = &s.kubeconfig_path {
-        cmd.env("KUBECONFIG", kc);
     }
 }
 
@@ -998,5 +1057,43 @@ mod tests {
         std::fs::write(decoy.join("elevated.key"), "keep").unwrap();
         wipe_ephemeral_dir(&decoy);
         assert!(decoy.join("elevated.key").exists());
+    }
+
+    #[test]
+    fn ephemeral_session_writes_empty_kubeconfig_when_server_returns_none() {
+        let now = chrono::Utc::now();
+        let resp = CreateElevationLeaseResponse {
+            lease: ucloud_core::ElevationLeaseRecord {
+                lease_id: "el_test".into(),
+                principal_id: ucloud_core::PrincipalId::new(),
+                username: "alice".into(),
+                elevated_role: Role::OrgAdmin,
+                cert_serial_hex: "01:02".into(),
+                k8s_service_account: None,
+                k8s_namespace: None,
+                reason: None,
+                factor: ElevationFactorKind::Passphrase,
+                issued_at: now,
+                expires_at: now + chrono::Duration::minutes(5),
+                revoked_at: None,
+            },
+            cert: ucloud_pki::IssuedCertBundle {
+                cert_pem: "CERT".into(),
+                chain_pem: "CHAIN".into(),
+                key_pem: None,
+                serial_hex: "01:02".into(),
+                expires_at: now + chrono::Duration::minutes(5),
+            },
+            kubeconfig_yaml: None,
+        };
+        let (dir, _cert, _key, kc_path, has_kc) =
+            write_ephemeral_session_files(&resp, "KEY").unwrap();
+        assert!(!has_kc);
+        assert!(kc_path.exists());
+        assert_eq!(std::fs::read_to_string(&kc_path).unwrap(), "");
+        let mode =
+            std::fs::metadata(&kc_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        wipe_ephemeral_dir(&dir);
     }
 }
