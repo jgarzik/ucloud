@@ -92,7 +92,7 @@ pub async fn cmd_bootstrap_ceremony(
         &opts.shares,
     )?;
 
-    let (node0_wg_ip, ctx_dir) = if primary_already_up {
+    let (node0_wg_ip, ctx_dir, enrolled_passphrase) = if primary_already_up {
         if parsed_peers.is_empty() {
             bail!(
                 "controller `{}` ({}) is already initialized; refusing to \
@@ -117,7 +117,7 @@ pub async fn cmd_bootstrap_ceremony(
              HA expansion for remaining peer(s)...",
             cfg.node0.hostname, opts.ssh.target
         );
-        (cfg.node0_wireguard_ip()?, existing.dir)
+        (cfg.node0_wireguard_ip()?, existing.dir, None)
     } else {
         bootstrap_primary_and_enroll(
             &org_root,
@@ -139,6 +139,7 @@ pub async fn cmd_bootstrap_ceremony(
             &opts.ssh,
             opts.endpoint_override.clone(),
             &parsed_peers,
+            enrolled_passphrase.as_deref().map(String::as_str),
         )
         .await
         .with_context(|| {
@@ -166,6 +167,7 @@ pub async fn cmd_bootstrap_ceremony(
         opts.connect,
         opts.seal,
         opts.endpoint_override,
+        enrolled_passphrase.as_deref().map(String::as_str),
     )
     .await
 }
@@ -193,8 +195,8 @@ async fn bootstrap_primary_and_enroll(
     bins_dir: &Path,
     ssh: &SshTarget,
     endpoint_override: Option<String>,
-) -> Result<(Ipv4Addr, PathBuf)> {
-    let res = bootstrap_primary_node(
+) -> Result<(Ipv4Addr, PathBuf, Option<zeroize::Zeroizing<String>>)> {
+    let (wg_ip, ctx_dir) = bootstrap_primary_node(
         org_root,
         cfg,
         root_kp,
@@ -202,8 +204,10 @@ async fn bootstrap_primary_and_enroll(
         ssh,
         endpoint_override.clone(),
     )?;
-    enroll_founding_admin_elevation(&cfg.org_name, endpoint_override).await;
-    Ok(res)
+    let pass =
+        enroll_founding_admin_elevation(&cfg.org_name, endpoint_override)
+            .await;
+    Ok((wg_ip, ctx_dir, pass))
 }
 
 fn bootstrap_primary_node(
@@ -287,6 +291,7 @@ async fn finish_bootstrap_summary(
     connect: bool,
     seal: bool,
     endpoint_override: Option<String>,
+    cached_passphrase: Option<&str>,
 ) -> Result<()> {
     println!(
         "\nCluster 0 `{}` bootstrapped in {mode} mode.",
@@ -316,11 +321,12 @@ async fn finish_bootstrap_summary(
         .await?;
         if seal {
             println!("Verifying WireGuard + k3s health and sealing SSH...");
-            crate::commands::cmd_cluster_seal(
+            crate::commands::cmd_cluster_seal_elevated(
                 Some(&cfg.org_name),
                 endpoint_override,
                 Some("sealed via clu bootstrap --connect --seal".to_string()),
                 false,
+                cached_passphrase,
             )
             .await?;
         }
@@ -329,7 +335,7 @@ async fn finish_bootstrap_summary(
             println!(
                 "Note: `--seal` is applied only after `--connect` verifies \
                  WireGuard + k3s; run `clu --org {} wg up --seal` or \
-                 `clu --org {} cluster seal` once connected.",
+                 `clu --org {} sudo -- clu cluster seal` once connected.",
                 cfg.org_name, cfg.org_name
             );
         }
@@ -394,6 +400,7 @@ pub fn parse_ha_peer_specs(
     Ok(peers)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_ha_peers(
     org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
@@ -402,15 +409,49 @@ async fn bootstrap_ha_peers(
     base_ssh: &SshTarget,
     endpoint_override: Option<String>,
     peers: &[(String, String)],
+    cached_passphrase: Option<&str>,
 ) -> Result<()> {
     println!(
         "\nEnabling HA mode and joining {} secondary controller(s)...",
         peers.len()
     );
     let ctx = load_active_context(Some(&cfg.org_name))?;
-    let mut client = CluClient::connect(ctx, endpoint_override).await?;
-    let mut current = wait_for_primary_manifest(&client).await?;
+    let base_client = CluClient::connect(ctx, endpoint_override).await?;
+    let mut current = wait_for_primary_manifest(&base_client).await?;
+    let mut lease = crate::sudo::acquire_in_memory_elevation(
+        base_client,
+        Role::OrgAdmin,
+        ucloud_api::DEFAULT_ELEVATION_SHELL_TTL_SECS,
+        "clu bootstrap --ha-peers",
+        cached_passphrase,
+    )
+    .await?;
+    let res = bootstrap_ha_peers_elevated(
+        &mut lease.elevated_client,
+        &mut current,
+        org_root,
+        cfg,
+        root_kp,
+        bins_dir,
+        base_ssh,
+        peers,
+    )
+    .await;
+    lease.revoke().await;
+    res
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn bootstrap_ha_peers_elevated(
+    client: &mut CluClient,
+    current: &mut GlobalManifest,
+    org_root: &LocalOrgRoot,
+    cfg: &ClusterConfig,
+    root_kp: &DualRootKeypair,
+    bins_dir: &Path,
+    base_ssh: &SshTarget,
+    peers: &[(String, String)],
+) -> Result<()> {
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         let mut next_auth = current.authoritative.clone();
         next_auth.revision += 1;
@@ -427,7 +468,7 @@ async fn bootstrap_ha_peers(
             )
             .await?;
         client.ctx.update_manifest(updated.clone())?;
-        current = updated;
+        *current = updated;
     }
 
     let existing_controllers: std::collections::BTreeSet<String> = client
@@ -476,8 +517,8 @@ async fn bootstrap_ha_peers(
             hostname,
         )?;
         let (node_id, payload) = register_ha_controller_and_build_payload(
-            &mut client,
-            &current,
+            client,
+            current,
             root_kp,
             cfg,
             hostname,
@@ -487,7 +528,7 @@ async fn bootstrap_ha_peers(
             csrs,
         )
         .await?;
-        current = client.ctx.manifest.clone();
+        *current = client.ctx.manifest.clone();
         println!(
             "Stage 2b: starting HA controller `{hostname}` (wg_ip={})...",
             alloc.wireguard_ip
@@ -504,7 +545,7 @@ async fn bootstrap_ha_peers(
 async fn enroll_founding_admin_elevation(
     org_name: &str,
     endpoint_override: Option<String>,
-) {
+) -> Option<zeroize::Zeroizing<String>> {
     let has_env = crate::sudo::read_non_interactive_passphrase(None)
         .ok()
         .flatten()
@@ -514,33 +555,36 @@ async fn enroll_founding_admin_elevation(
             "\nZero Standing Privileges: run `clu --org {org_name} sudo \
              enroll` before running admin commands."
         );
-        return;
+        return None;
     }
     let Ok(ctx) = load_active_context(Some(org_name)) else {
-        return;
+        return None;
     };
     let Ok(client) = CluClient::connect_standing(ctx, endpoint_override).await
     else {
-        return;
+        return None;
     };
     if wait_for_primary_manifest(&client).await.is_err() {
         println!(
             "\nNote: controller API not yet reachable; run `clu --org \
              {org_name} sudo enroll` once connected."
         );
-        return;
+        return None;
     }
     println!(
         "\nZero Standing Privileges: configuring `clu sudo` step-up auth for \
          founding admin..."
     );
-    if let Err(err) =
-        crate::sudo::enroll_elevation_with_client(&client, None, None).await
+    match crate::sudo::enroll_elevation_with_client(&client, None, None).await
     {
-        eprintln!(
-            "Warning: could not enroll step-up auth during bootstrap ({err}); \
-             run `clu --org {org_name} sudo enroll` manually."
-        );
+        Ok(pass) => pass,
+        Err(err) => {
+            eprintln!(
+                "Warning: could not enroll step-up auth during bootstrap \
+                 ({err}); run `clu --org {org_name} sudo enroll` manually."
+            );
+            None
+        }
     }
 }
 

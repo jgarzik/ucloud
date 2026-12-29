@@ -86,17 +86,23 @@ pub async fn cmd_sudo_enroll(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    enroll_elevation_with_client(&client, factor, passphrase_fd).await
+    let _ =
+        enroll_elevation_with_client(&client, factor, passphrase_fd).await?;
+    Ok(())
 }
 
 /// Interactive or scripted elevation factor enrollment using an existing
 /// authenticated `CluClient` (reused by `clu sudo enroll`, `clu bootstrap`,
 /// and `clu enroll`).
+///
+/// Returns `Some(passphrase)` in a `Zeroizing` buffer when a passphrase was
+/// enrolled so callers like `clu bootstrap --ha-peers --connect --seal` can
+/// mint a short-lived in-memory lease without re-prompting.
 pub async fn enroll_elevation_with_client(
     client: &CluClient,
     factor_opt: Option<ElevationFactorKind>,
     passphrase_fd: Option<u32>,
-) -> Result<()> {
+) -> Result<Option<Zeroizing<String>>> {
     let status: ElevationAuthStatusResponse =
         client.get_json("/v1/elevation/auth").await?;
     if status.eligible_roles.is_empty() {
@@ -123,7 +129,7 @@ pub async fn enroll_elevation_with_client(
             updated.username,
             format_roles(&updated.eligible_roles)
         );
-        return Ok(());
+        return Ok(Some(secret));
     }
 
     let chosen = choose_elevation_factor(factor_opt)?;
@@ -147,6 +153,7 @@ pub async fn enroll_elevation_with_client(
                 updated.username,
                 format_roles(&updated.eligible_roles)
             );
+            Ok(Some(pass))
         }
         ElevationFactorKind::Totp => {
             let begin: BeginTotpEnrollResponse =
@@ -172,9 +179,9 @@ pub async fn enroll_elevation_with_client(
                 updated.username,
                 format_roles(&updated.eligible_roles)
             );
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 fn choose_elevation_factor(
@@ -391,6 +398,106 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
          credentials."
     );
     Ok(exit_code)
+}
+
+/// Short-lived in-memory elevation lease (no disk or tmpfs files) used by
+/// compound commands like `clu bootstrap --ha-peers --connect --seal` and
+/// `clu wg up --seal`.
+pub struct InMemoryElevationLease {
+    standing_client: CluClient,
+    pub elevated_client: CluClient,
+    lease_id: Option<String>,
+}
+
+impl InMemoryElevationLease {
+    /// Immediately revokes this in-memory lease if it was newly minted by
+    /// `acquire_in_memory_elevation` (leaves ambient `clu sudo` leases intact).
+    pub async fn revoke(self) {
+        if let Some(id) = self.lease_id {
+            let _ = self
+                .standing_client
+                .post_empty::<RevokeResponse>(&format!(
+                    "/v1/elevation/leases/{id}/revoke"
+                ))
+                .await;
+        }
+    }
+}
+
+/// Acquires an in-memory elevation lease for `role` (or reuses an existing
+/// ambient `clu sudo` session if `client.is_elevated()` is already true).
+pub async fn acquire_in_memory_elevation(
+    client: CluClient,
+    role: Role,
+    ttl_secs: u64,
+    reason: &str,
+    cached_passphrase: Option<&str>,
+) -> Result<InMemoryElevationLease> {
+    if client.is_elevated() {
+        // Preserve ambient elevated session verbatim without minting or
+        // revoking a nested lease.
+        return Ok(InMemoryElevationLease {
+            standing_client: CluClient::connect_standing(
+                load_active_context(Some(&client.ctx.meta.org_name))?,
+                None,
+            )
+            .await?,
+            elevated_client: client,
+            lease_id: None,
+        });
+    }
+
+    let status: ElevationAuthStatusResponse =
+        client.get_json("/v1/elevation/auth").await?;
+    if !status.enrolled {
+        bail!(
+            "step-up elevation auth is not enrolled for `{}`; run \
+             `clu sudo enroll` first",
+            status.username
+        );
+    }
+    if !status.eligible_roles.contains(&role) {
+        bail!(
+            "principal `{}` is not eligible to elevate to `{role}`",
+            status.username
+        );
+    }
+    let (factor, credential) = if let Some(pass) = cached_passphrase {
+        if status.factors.contains(&ElevationFactorKind::Passphrase) {
+            (
+                ElevationFactorKind::Passphrase,
+                Zeroizing::new(pass.to_string()),
+            )
+        } else {
+            resolve_step_up_credential(&status, None, None)?
+        }
+    } else {
+        resolve_step_up_credential(&status, None, None)?
+    };
+
+    let (csr_pem, elev_key) =
+        generate_p384_csr(&client.ctx.meta.username, &[], &[])?;
+    let resp: CreateElevationLeaseResponse = client
+        .post_json(
+            "/v1/elevation/leases",
+            &CreateElevationLeaseRequest {
+                role,
+                ttl_secs: Some(ttl_secs),
+                reason: Some(reason.to_string()),
+                factor,
+                credential: credential.to_string(),
+                csr_pem,
+                include_kubeconfig: false,
+            },
+        )
+        .await?;
+    let elevated_client = client
+        .with_override_credentials(resp.cert.chain_pem.clone(), elev_key);
+    Ok(InMemoryElevationLease {
+        standing_client: client,
+        elevated_client,
+        lease_id: Some(resp.lease.lease_id),
+    })
 }
 
 struct EphemeralElevationSession {

@@ -56,6 +56,35 @@ impl CluClient {
         Ok(client)
     }
 
+    /// Returns `true` when this client is authenticated with an active
+    /// ephemeral elevation certificate (`clu sudo` or in-memory lease).
+    pub fn is_elevated(&self) -> bool {
+        self.elevation_creds.is_some()
+    }
+
+    /// Returns a cloned client pinned to an ephemeral in-memory elevated cert
+    /// and private key without modifying on-disk standing credentials.
+    pub fn with_override_credentials(
+        &self,
+        cert_chain_pem: String,
+        key_pem: String,
+    ) -> Self {
+        Self {
+            ctx: LoadedContext {
+                dir: self.ctx.dir.clone(),
+                meta: self.ctx.meta.clone(),
+                manifest: self.ctx.manifest.clone(),
+                cert_chain_pem: self.ctx.cert_chain_pem.clone(),
+                key_pem: self.ctx.key_pem.clone(),
+            },
+            endpoint_override: self.endpoint_override.clone(),
+            last_endpoint: std::sync::Mutex::new(
+                self.last_successful_endpoint(),
+            ),
+            elevation_creds: Some((cert_chain_pem, key_pem)),
+        }
+    }
+
     /// Returns the last Cluster 0 endpoint URL that succeeded on this client.
     pub fn last_successful_endpoint(&self) -> Option<String> {
         self.last_endpoint.lock().ok().and_then(|g| g.clone())

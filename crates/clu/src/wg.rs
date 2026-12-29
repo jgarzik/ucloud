@@ -238,11 +238,12 @@ pub async fn cmd_wg_up(
     );
     if seal {
         println!("Verifying WireGuard + k3s health before sealing SSH...");
-        crate::commands::cmd_cluster_seal(
+        crate::commands::cmd_cluster_seal_elevated(
             org,
             endpoint,
             Some("sealed via clu wg up --seal".to_string()),
             false,
+            None,
         )
         .await?;
     }

@@ -453,8 +453,9 @@ pub async fn cmd_enroll(
                 &resp.manifest.authoritative.org_name,
             ))?;
             let client = CluClient::connect_standing(ctx, None).await?;
-            crate::sudo::enroll_elevation_with_client(&client, None, None)
-                .await?;
+            let _ =
+                crate::sudo::enroll_elevation_with_client(&client, None, None)
+                    .await?;
         } else {
             println!(
                 "Note: enroll your `clu sudo` step-up factor before running \
@@ -520,7 +521,7 @@ pub async fn cmd_status(
             None => "sealed (TCP 22 dropped cluster-wide)".to_string(),
         }
     } else {
-        "open (run `clu cluster seal` once WireGuard + k3s are verified)"
+        "open (run `clu sudo -- clu cluster seal` once WireGuard + k3s are verified)"
             .to_string()
     };
     println!("SSH Policy:   {ssh_note}");
@@ -536,6 +537,49 @@ pub async fn cmd_cluster_seal(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
+    seal_cluster_with_client(&client, reason, force).await
+}
+
+/// Seals break-glass SSH cluster-wide, automatically acquiring (and
+/// immediately revoking) a short-lived in-memory elevation lease when not
+/// already running under `clu sudo`.
+pub async fn cmd_cluster_seal_elevated(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    reason: Option<String>,
+    force: bool,
+    cached_passphrase: Option<&str>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    if !force {
+        let st: ClusterStatus = client.get_json("/v1/status").await?;
+        if !st.k3s_healthy {
+            bail!(
+                "refusing to seal break-glass SSH while k3s is unready; wait \
+                 until `clu status` shows `k3s=ready` or pass `--force`"
+            );
+        }
+    }
+    let lease = crate::sudo::acquire_in_memory_elevation(
+        client,
+        Role::ClusterAdmin,
+        ucloud_api::DEFAULT_ELEVATION_CMD_TTL_SECS,
+        reason.as_deref().unwrap_or("seal break-glass SSH"),
+        cached_passphrase,
+    )
+    .await?;
+    let res =
+        seal_cluster_with_client(&lease.elevated_client, reason, true).await;
+    lease.revoke().await;
+    res
+}
+
+async fn seal_cluster_with_client(
+    client: &CluClient,
+    reason: Option<String>,
+    force: bool,
+) -> Result<()> {
     if !force {
         let st: ClusterStatus = client.get_json("/v1/status").await?;
         if !st.k3s_healthy {
@@ -554,8 +598,8 @@ pub async fn cmd_cluster_seal(
     );
     println!(
         "All nodes will drop inbound TCP 22 on their next heartbeat \
-         (~15s). Use `clu cluster unseal --ttl 30m` for time-boxed \
-         emergency access."
+         (~15s). Use `clu sudo -- clu cluster unseal --ttl 30m` for \
+         time-boxed emergency access."
     );
     Ok(())
 }
