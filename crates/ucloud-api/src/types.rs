@@ -12,6 +12,7 @@ use ucloud_core::{
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{DualCmsSignature, IssuedCertBundle};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -283,14 +284,15 @@ pub struct ElevationAuthStatusResponse {
     pub locked_until: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct BeginTotpEnrollResponse {
     pub secret_b32: String,
     pub otpauth_uri: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct EnrollElevationFactorRequest {
+    #[zeroize(skip)]
     pub factor: ElevationFactorKind,
     /// Passphrase (>= 12 chars) when `factor == Passphrase`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,13 +303,15 @@ pub struct EnrollElevationFactorRequest {
     pub totp_code: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CreateElevationLeaseRequest {
+    #[zeroize(skip)]
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[zeroize(skip)]
     pub factor: ElevationFactorKind,
     pub credential: String,
     pub csr_pem: String,
@@ -319,8 +323,9 @@ const fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CreateElevationLeaseResponse {
+    #[zeroize(skip)]
     pub lease: ElevationLeaseRecord,
     pub cert: IssuedCertBundle,
     #[serde(default, skip_serializing_if = "Option::is_none")]

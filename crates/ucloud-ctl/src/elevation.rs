@@ -8,6 +8,9 @@
 //! Additional mechanisms (e.g. FIDO2/WebAuthn or OIDC) implement
 //! [`ElevationVerifier`] and register into [`ElevationAuthRegistry`].
 
+use std::fmt;
+use std::sync::LazyLock;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::hmac;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -16,9 +19,15 @@ use chrono::{DateTime, Duration, Utc};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use ucloud_api::{ELEVATION_LOCKOUT_SECS, ELEVATION_MAX_FAILED_ATTEMPTS};
 use ucloud_core::ElevationFactorKind;
 use zeroize::{Zeroize, Zeroizing};
+
+/// Bounds concurrent Argon2id derivations (each allocates 64 MiB) so request
+/// bursts cannot stall Tokio worker threads or trigger OOM.
+static ARGON2_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(4));
 
 /// Minimum length for an elevation passphrase.
 pub const MIN_ELEVATION_PASSPHRASE_LEN: usize = 12;
@@ -36,7 +45,7 @@ pub const TOTP_DIGITS: u32 = 6;
 const TOTP_SKEW_STEPS: i64 = 1;
 
 /// Stored per-principal step-up authentication material in `ucloud-etcd`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct StoredElevationAuth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<StoredArgon2Hash>,
@@ -54,6 +63,28 @@ pub struct StoredElevationAuth {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+impl fmt::Debug for StoredElevationAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredElevationAuth")
+            .field("passphrase_set", &self.passphrase.is_some())
+            .field("totp_set", &self.totp.is_some())
+            .field("pending_totp_set", &self.pending_totp_secret_b32.is_some())
+            .field("failed_attempts", &self.failed_attempts)
+            .field("lockout_count", &self.lockout_count)
+            .field("locked_until", &self.locked_until)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Drop for StoredElevationAuth {
+    fn drop(&mut self) {
+        if let Some(pending) = &mut self.pending_totp_secret_b32 {
+            pending.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredArgon2Hash {
     pub m_cost_kib: u32,
@@ -63,13 +94,22 @@ pub struct StoredArgon2Hash {
     pub hash_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredTotpSecret {
     pub secret_b32: String,
     /// Last accepted 30-second step index to prevent code replay within the
     /// same window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_step: Option<i64>,
+}
+
+impl fmt::Debug for StoredTotpSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredTotpSecret")
+            .field("secret_b32", &"<redacted>")
+            .field("last_used_step", &self.last_used_step)
+            .finish()
+    }
 }
 
 impl StoredElevationAuth {
@@ -271,6 +311,47 @@ impl ElevationVerifier for TotpVerifier {
             ),
         }
     }
+}
+
+/// Runs Argon2id passphrase hashing on a bounded blocking thread pool.
+pub async fn hash_elevation_passphrase_async(
+    passphrase: String,
+) -> Result<StoredArgon2Hash, String> {
+    let pass = Zeroizing::new(passphrase);
+    let _permit = ARGON2_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| "Argon2 concurrency limiter closed".to_string())?;
+    tokio::task::spawn_blocking(move || hash_elevation_passphrase(&pass))
+        .await
+        .map_err(|e| format!("Argon2 task join error: {e}"))?
+}
+
+/// Runs step-up verification off the Tokio async reactor (with bounded
+/// concurrency for memory-hard Argon2id derivations).
+pub async fn verify_elevation_async(
+    factor: ElevationFactorKind,
+    record: StoredElevationAuth,
+    credential: String,
+    now: DateTime<Utc>,
+) -> VerifyOutcome {
+    let cred = Zeroizing::new(credential);
+    if factor == ElevationFactorKind::Passphrase {
+        let Ok(_permit) = ARGON2_PERMITS.acquire().await else {
+            return VerifyOutcome::Invalid(
+                "Argon2 concurrency limiter closed".into(),
+            );
+        };
+        return tokio::task::spawn_blocking(move || {
+            ElevationAuthRegistry::default()
+                .verify(factor, &record, &cred, now)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            VerifyOutcome::Invalid("Argon2 verification task failed".into())
+        });
+    }
+    ElevationAuthRegistry::default().verify(factor, &record, &cred, now)
 }
 
 /// Hashes a new elevation passphrase using Argon2id with a fresh 16-byte salt.
@@ -477,13 +558,11 @@ mod tests {
         assert_eq!(decoded.as_slice(), secret);
 
         let registry = ElevationAuthRegistry::default();
-        let mut stored = StoredElevationAuth {
-            totp: Some(StoredTotpSecret {
-                secret_b32: b32,
-                last_used_step: None,
-            }),
-            ..Default::default()
-        };
+        let mut stored = StoredElevationAuth::default();
+        stored.totp = Some(StoredTotpSecret {
+            secret_b32: b32,
+            last_used_step: None,
+        });
         let ts = DateTime::from_timestamp(1_234_567_890, 0).unwrap();
         let step = match registry.verify(
             ElevationFactorKind::Totp,
@@ -510,10 +589,8 @@ mod tests {
         assert!(hash_elevation_passphrase("too-short").is_err());
         let hash =
             hash_elevation_passphrase("correct-horse-battery-staple").unwrap();
-        let mut stored = StoredElevationAuth {
-            passphrase: Some(hash),
-            ..Default::default()
-        };
+        let mut stored = StoredElevationAuth::default();
+        stored.passphrase = Some(hash);
         let registry = ElevationAuthRegistry::default();
         let now = Utc::now();
 

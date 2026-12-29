@@ -2762,6 +2762,7 @@ dependencies = [
  "ucloud-core",
  "ucloud-manifest",
  "ucloud-pki",
+ "zeroize",
 ]
 
 [[package]]

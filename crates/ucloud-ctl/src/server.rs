@@ -60,9 +60,9 @@ use uuid::Uuid;
 
 use crate::acme;
 use crate::elevation::{
-    generate_totp_enrollment, hash_elevation_passphrase, verify_totp_b32_code,
-    ElevationAuthRegistry, StoredElevationAuth, StoredTotpSecret,
-    VerifyOutcome,
+    generate_totp_enrollment, hash_elevation_passphrase_async,
+    verify_elevation_async, verify_totp_b32_code, StoredElevationAuth,
+    StoredTotpSecret, VerifyOutcome,
 };
 use crate::k8s::{
     delete_k8s_node, issue_elevated_kubeconfig_token,
@@ -671,7 +671,7 @@ async fn seal_cluster_ssh(
         sealed: true,
         unsealed_until: None,
         updated_by: Some(caller.username.clone()),
-        reason: req.reason,
+        reason: req.reason.clone(),
         updated_at: Some(Utc::now()),
     };
     put_json(state.store(), "/ucloud/ssh_policy", &policy).await?;
@@ -709,7 +709,7 @@ async fn unseal_cluster_ssh(
         sealed: true,
         unsealed_until: Some(until),
         updated_by: Some(caller.username.clone()),
-        reason: req.reason,
+        reason: req.reason.clone(),
         updated_at: Some(now),
     };
     put_json(state.store(), "/ucloud/ssh_policy", &policy).await?;
@@ -1852,6 +1852,19 @@ async fn get_elevation_auth_status(
     }))
 }
 
+async fn cas_put_elevation_auth(
+    state: &AppState,
+    key: &str,
+    expected_rev: i64,
+    auth: &StoredElevationAuth,
+) -> Result<bool, CtlError> {
+    if expected_rev == 0 {
+        create_json_if_absent(state.store(), key, auth).await
+    } else {
+        compare_and_put_json(state.store(), key, expected_rev, auth).await
+    }
+}
+
 async fn begin_totp_enroll(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -1866,8 +1879,10 @@ async fn begin_totp_enroll(
     }
 
     let key = format!("/ucloud/elevation-auth/{}", principal.username);
-    let mut auth: StoredElevationAuth =
-        get_json(state.store(), &key).await?.unwrap_or_default();
+    let (mut auth, rev) =
+        get_json_with_rev::<StoredElevationAuth>(state.store(), &key)
+            .await?
+            .unwrap_or_default();
     if auth.is_enrolled() && caller.elevation_lease_id.is_none() {
         return Err(CtlError::Forbidden(
             "changing an already-enrolled elevation factor requires an active \
@@ -1882,7 +1897,11 @@ async fn begin_totp_enroll(
     );
     auth.pending_totp_secret_b32 = Some(secret_b32.clone());
     auth.updated_at = Some(Utc::now());
-    put_json(state.store(), &key, &auth).await?;
+    if !cas_put_elevation_auth(&state, &key, rev, &auth).await? {
+        return Err(CtlError::Conflict(
+            "concurrent elevation auth update; please retry".into(),
+        ));
+    }
 
     Ok(Json(BeginTotpEnrollResponse {
         secret_b32,
@@ -1905,8 +1924,10 @@ async fn enroll_elevation_factor(
     }
 
     let key = format!("/ucloud/elevation-auth/{}", principal.username);
-    let mut auth: StoredElevationAuth =
-        get_json(state.store(), &key).await?.unwrap_or_default();
+    let (mut auth, rev) =
+        get_json_with_rev::<StoredElevationAuth>(state.store(), &key)
+            .await?
+            .unwrap_or_default();
     if auth.is_enrolled() && caller.elevation_lease_id.is_none() {
         return Err(CtlError::Forbidden(
             "modifying an already-enrolled elevation factor requires an \
@@ -1918,15 +1939,17 @@ async fn enroll_elevation_factor(
     let now = Utc::now();
     match req.factor {
         ElevationFactorKind::Passphrase => {
-            let pass = req.passphrase.as_deref().ok_or_else(|| {
+            let pass = req.passphrase.clone().ok_or_else(|| {
                 CtlError::BadRequest(
                     "passphrase is required for `passphrase` enrollment"
                         .into(),
                 )
             })?;
-            let hashed = hash_elevation_passphrase(pass)
+            let hashed = hash_elevation_passphrase_async(pass)
+                .await
                 .map_err(CtlError::BadRequest)?;
             auth.passphrase = Some(hashed);
+            auth.pending_totp_secret_b32 = None;
         }
         ElevationFactorKind::Totp => {
             let pending =
@@ -1960,7 +1983,11 @@ async fn enroll_elevation_factor(
         }
     }
     auth.record_success(now);
-    put_json(state.store(), &key, &auth).await?;
+    if !cas_put_elevation_auth(&state, &key, rev, &auth).await? {
+        return Err(CtlError::Conflict(
+            "concurrent elevation auth update; please retry".into(),
+        ));
+    }
     info!(
         username = %principal.username,
         factor = %req.factor,
@@ -1983,8 +2010,10 @@ async fn verify_elevation_step_up(
     credential: &str,
 ) -> Result<(), CtlError> {
     let key = format!("/ucloud/elevation-auth/{username}");
-    let mut auth: StoredElevationAuth =
-        get_json(state.store(), &key).await?.unwrap_or_default();
+    let (mut auth, rev) =
+        get_json_with_rev::<StoredElevationAuth>(state.store(), &key)
+            .await?
+            .unwrap_or_default();
     let now = Utc::now();
     if let Some(until) = auth.active_lockout(now) {
         return Err(CtlError::TooManyRequests(format!(
@@ -1995,8 +2024,14 @@ async fn verify_elevation_step_up(
         )));
     }
 
-    let registry = ElevationAuthRegistry::default();
-    match registry.verify(factor, &auth, credential, now) {
+    match verify_elevation_async(
+        factor,
+        auth.clone(),
+        credential.to_string(),
+        now,
+    )
+    .await
+    {
         VerifyOutcome::Verified { matched_totp_step } => {
             if let (Some(step), Some(totp)) =
                 (matched_totp_step, auth.totp.as_mut())
@@ -2004,7 +2039,16 @@ async fn verify_elevation_step_up(
                 totp.last_used_step = Some(step);
             }
             auth.record_success(now);
-            put_json(state.store(), &key, &auth).await?;
+            if !cas_put_elevation_auth(state, &key, rev, &auth).await? {
+                if matched_totp_step.is_some() {
+                    return Err(CtlError::Unauthenticated(
+                        "concurrent TOTP code use rejected".into(),
+                    ));
+                }
+                return Err(CtlError::Conflict(
+                    "concurrent elevation auth update; please retry".into(),
+                ));
+            }
             Ok(())
         }
         VerifyOutcome::NotEnrolled => Err(CtlError::BadRequest(format!(
@@ -2012,9 +2056,8 @@ async fn verify_elevation_step_up(
              enroll with `clu sudo enroll`"
         ))),
         VerifyOutcome::Invalid(reason) => {
-            auth.record_failure(now);
-            let locked = auth.active_lockout(now);
-            put_json(state.store(), &key, &auth).await?;
+            let locked =
+                record_elevation_failure_cas(state, &key, now).await?;
             if let Some(until) = locked {
                 Err(CtlError::TooManyRequests(format!(
                     "{reason}; elevation locked until {}",
@@ -2025,6 +2068,25 @@ async fn verify_elevation_step_up(
             }
         }
     }
+}
+
+async fn record_elevation_failure_cas(
+    state: &AppState,
+    key: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<chrono::DateTime<Utc>>, CtlError> {
+    for _ in 0..8 {
+        let (mut cur, rev) =
+            get_json_with_rev::<StoredElevationAuth>(state.store(), key)
+                .await?
+                .unwrap_or_default();
+        cur.record_failure(now);
+        let locked = cur.active_lockout(now);
+        if cas_put_elevation_auth(state, key, rev, &cur).await? {
+            return Ok(locked);
+        }
+    }
+    Ok(None)
 }
 
 async fn provision_elevated_k8s_lease(
@@ -2119,7 +2181,7 @@ async fn create_elevation_lease(
         cert_serial_hex: cert.serial_hex.clone(),
         k8s_service_account: k8s_sa.clone(),
         k8s_namespace: k8s_ns.clone(),
-        reason: req.reason,
+        reason: req.reason.clone(),
         factor: req.factor,
         issued_at: now,
         expires_at: cert.expires_at,

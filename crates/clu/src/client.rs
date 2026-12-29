@@ -3,6 +3,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use ucloud_api::{build_mtls_client, CertRenewRequest};
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle};
+use zeroize::Zeroize;
 
 use crate::context::LoadedContext;
 
@@ -13,6 +14,16 @@ pub struct CluClient {
     last_endpoint: std::sync::Mutex<Option<String>>,
     /// Optional ephemeral elevated cert/key override (`clu sudo`).
     elevation_creds: Option<(String, String)>,
+}
+
+impl Drop for CluClient {
+    fn drop(&mut self) {
+        if let Some((cert, key)) = &mut self.elevation_creds {
+            cert.zeroize();
+            key.zeroize();
+        }
+        self.ctx.key_pem.zeroize();
+    }
 }
 
 impl CluClient {

@@ -496,7 +496,7 @@ pub async fn acquire_in_memory_elevation(
     Ok(InMemoryElevationLease {
         standing_client: client,
         elevated_client,
-        lease_id: Some(resp.lease.lease_id),
+        lease_id: Some(resp.lease.lease_id.clone()),
     })
 }
 
@@ -601,7 +601,7 @@ async fn acquire_elevation_session(
     Ok(EphemeralElevationSession {
         standing_client,
         org_name,
-        lease: resp.lease,
+        lease: resp.lease.clone(),
         dir,
         cert_path,
         key_path,
