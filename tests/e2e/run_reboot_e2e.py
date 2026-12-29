@@ -267,6 +267,9 @@ def wait_for_stage1(name: str, port: int, key_path: Path) -> None:
     raise RuntimeError(f"timed out waiting for Stage 1 on {name}")
 
 
+E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
+
+
 def run_clu(
     bin_dir: Path, cfg_dir: Path, args: list[str], check: bool = True
 ) -> subprocess.CompletedProcess[str]:
@@ -276,7 +279,24 @@ def run_clu(
             "UCLOUD_CONFIG_DIR": str(cfg_dir),
             "UCLOUD_SSH_KNOWN_HOSTS": "/dev/null",
             "UCLOUD_SSH_INSECURE_SKIP_VERIFY": "1",
+            "UCLOUD_ELEVATION_PASSPHRASE": E2E_SUDO_PASS,
         },
+        check=check,
+    )
+
+
+def run_clu_sudo(
+    bin_dir: Path,
+    cfg_dir: Path,
+    endpoint: str,
+    sub_args: list[str],
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    clu_bin = str(bin_dir / "clu")
+    return run_clu(
+        bin_dir,
+        cfg_dir,
+        ["--endpoint", endpoint, "sudo", "--", clu_bin, "--endpoint", endpoint, *sub_args],
         check=check,
     )
 
@@ -514,12 +534,11 @@ def main() -> int:
                 RECOVERY_PASS,
             ],
         )
-        run_clu(
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
+            endpoint,
             [
-                "--endpoint",
-                endpoint,
                 "node",
                 "add",
                 "worker-1",
@@ -550,12 +569,11 @@ def main() -> int:
         log(f"initial boot_ids: node1={boot_n1_before} worker-1={boot_w1_before}")
 
         log("4. pausing maintenance & creating /var/run/reboot-required on BOTH nodes")
-        run_clu(
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
+            endpoint,
             [
-                "--endpoint",
-                endpoint,
                 "maintenance",
                 "pause",
                 "--reason",
@@ -597,10 +615,11 @@ def main() -> int:
         assert read_boot_id(worker1_ssh, key_path) == boot_w1_before
 
         log("5. resuming maintenance -> verifying strictly serial live OS reboots")
-        run_clu(
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
-            ["--endpoint", endpoint, "maintenance", "resume"],
+            endpoint,
+            ["maintenance", "resume"],
         )
 
         # Wait until BOTH nodes complete real reboots (new boot_id), recover,

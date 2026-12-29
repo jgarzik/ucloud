@@ -91,30 +91,33 @@ and `ucloud-ctl` are auto-discovered beside `clu`, in `~/.local/lib/ucloud`,
 or on `$PATH`):
 
 ```bash
-clu bootstrap --org acme --ssh ubuntu@203.0.113.10 --connect
+clu bootstrap --org acme --ssh ubuntu@203.0.113.10 --connect --seal
 ```
 
 Or bootstrap a 3-controller HA cluster in a single Org Root unlock:
 
 ```bash
 clu bootstrap --org acme --ssh ubuntu@203.0.113.10 \
-  --ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12 --connect
+  --ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12 --connect --seal
 ```
 
-Check cluster health, add a developer, and add a worker node:
+`clu bootstrap` automatically enrolls your `clu sudo` step-up factor
+(Argon2id passphrase or RFC 6238 TOTP). Check cluster health standing
+(Zero Standing Privileges), then elevate via `clu sudo` for mutating admin
+operations:
 
 ```bash
 clu status
-clu user add bob --role developer
-clu node add worker-1 --ssh ubuntu@203.0.113.20
+clu sudo -- clu user add bob --role developer
+clu sudo -- clu node add worker-1 --ssh ubuntu@203.0.113.20
 ```
 
 If you started single-node and later want multi-controller HA, flip the
 permanent one-way switch and add secondary controllers (`node2`, `node3`):
 
 ```bash
-clu cluster enable-ha
-clu node add node2 --role controller --ssh ubuntu@203.0.113.12
+clu sudo -- clu cluster enable-ha
+clu sudo -- clu node add node2 --role controller --ssh ubuntu@203.0.113.12
 ```
 
 ### Enroll, connect WireGuard, and deploy (user)

@@ -245,11 +245,12 @@ What happens under the hood:
    shreds `/tmp/ucloud-stage/`.
 
 Verify Cluster 0 is active, then connect your admin workstation to WireGuard
-and fetch your `cluster-admin` Kubernetes `kubeconfig`:
+and fetch your standing (`ucloud-cluster-viewer` + personal namespace)
+Kubernetes `kubeconfig`:
 
 ```bash
 clu status
-clu wg up
+clu wg up --seal
 clu kubeconfig
 ```
 
@@ -265,7 +266,7 @@ Cluster 0 remains in `single-node` mode as worker nodes join.
 ### SSH push via local Ansible (reachable hosts)
 
 ```bash
-clu node add worker-1 \
+clu sudo -- clu node add worker-1 \
   --role worker \
   --node-endpoint 203.0.113.11:51820 \
   --ssh ubuntu@203.0.113.11 \
@@ -278,7 +279,7 @@ Omit `--ssh` to emit `cloud-init.yaml`, `join.sh`, and `join-bundle.json`
 into `--out-dir`:
 
 ```bash
-clu node add pi-edge-1 --role worker --out-dir ./pi-edge-1
+clu sudo -- clu node add pi-edge-1 --role worker --out-dir ./pi-edge-1
 ```
 
 Each worker generates its own WireGuard, ECDSA P-384, and ML-KEM-1024 keys
@@ -295,20 +296,20 @@ recommended for Raft quorum tolerance):
    local Org Root unlock):
 
 ```bash
-clu cluster enable-ha
+clu sudo -- clu cluster enable-ha
 ```
 
 2. Join `node2` and `node3` as HA controllers using the Stage 2 local-Ansible
    CSR ceremony:
 
 ```bash
-clu node add node2 \
+clu sudo -- clu node add node2 \
   --role controller \
   --node-endpoint 203.0.113.12:51820 \
   --ssh ubuntu@203.0.113.12 \
   --stage-bins ./target/release
 
-clu node add node3 \
+clu sudo -- clu node add node3 \
   --role controller \
   --node-endpoint 203.0.113.13:51820 \
   --ssh ubuntu@203.0.113.13 \
@@ -333,37 +334,38 @@ clu node list
 Add a human developer:
 
 ```bash
-clu user add bob --role developer --email bob@acme.example
+clu sudo -- clu user add bob --role developer --email bob@acme.example
 ```
 
 Add a constrained AI maintenance agent:
 
 ```bash
-clu user add patch-bot --kind agent --role maintenance-agent --out bot.invite
+clu sudo -- clu user add patch-bot --kind agent --role maintenance-agent --out bot.invite
 ```
 
 Built-in roles: `viewer`, `developer`, `maintenance-agent`, `operator`,
 `cluster-admin`, `org-admin`. Only human `org-admin` principals can authorize
-governance updates or run `clu cluster enable-ha`.
+governance updates, manage users, or run `clu cluster enable-ha` (non-human
+principals cannot be assigned `org-admin` or `cluster-admin`).
 
 Re-issue a single-use 24h invite for an existing active user (onboarding a
 second workstation or recovering from an expired client certificate without
 revoking their identity):
 
 ```bash
-clu user invite bob --out bob-laptop2.invite
+clu sudo -- clu user invite bob --out bob-laptop2.invite
 ```
 
-List or immediately revoke principals, workstation WireGuard devices, and
-nodes:
+List (standing) or immediately revoke (elevated) principals, workstation
+WireGuard devices, and nodes:
 
 ```bash
 clu user list
-clu user revoke bob
+clu sudo -- clu user revoke bob
 clu wg list
-clu wg revoke <device-id>
+clu sudo -- clu wg revoke <device-id>
 clu node list
-clu node revoke <node-id>
+clu sudo -- clu node revoke <node-id>
 ```
 
 Revoking a user cascades immediately across all three layers: mTLS API
@@ -408,11 +410,11 @@ Admin commands:
 
 ```bash
 clu maintenance status
-clu maintenance pause --reason "release freeze"
-clu maintenance resume
-clu maintenance resume --clear-locks
-clu node reboot worker-1
-clu node reboot node2 --force
+clu sudo -- clu maintenance pause --reason "release freeze"
+clu sudo -- clu maintenance resume
+clu sudo -- clu maintenance resume --clear-locks
+clu sudo -- clu node reboot worker-1
+clu sudo -- clu node reboot node2 --force
 ```
 
 ## Zero Standing Privileges (`clu sudo`) & Break-Glass SSH Seal
@@ -425,7 +427,7 @@ administrators across both `ucloud-ctl` and Kubernetes (`k3s`):
   and receive read-only `ClusterRole/ucloud-cluster-viewer` observability
   (`kubectl get nodes`, `kubectl top`, `get pods -A`, `pods/log`, `events`,
   `cert-manager` status — explicitly excluding `Secrets`, `exec`, and all
-  writes) plus `edit` in their own `u-<user>` namespace.
+  writes) plus `admin` in their own `u-<user>` namespace.
 - **Step-up elevation (`clu sudo`):** Mutating admin APIs (`user add/revoke`,
   `node add/reboot/revoke`, `maintenance pause/resume`, `cluster seal/unseal`,
   `enable-ha`) and Kubernetes `cluster-admin` require an active server-verified

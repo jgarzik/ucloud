@@ -293,6 +293,9 @@ def wait_for_stage1_ready(
     raise RuntimeError(f"timed out waiting for Stage 1 cloud-init on {name}")
 
 
+E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
+
+
 def run_clu(
     bin_dir: Path,
     cfg_dir: Path,
@@ -305,7 +308,24 @@ def run_clu(
             "UCLOUD_CONFIG_DIR": str(cfg_dir),
             "UCLOUD_SSH_KNOWN_HOSTS": "/dev/null",
             "UCLOUD_SSH_INSECURE_SKIP_VERIFY": "1",
+            "UCLOUD_ELEVATION_PASSPHRASE": E2E_SUDO_PASS,
         },
+        check=check,
+    )
+
+
+def run_clu_sudo(
+    bin_dir: Path,
+    cfg_dir: Path,
+    endpoint: str,
+    sub_args: list[str],
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    clu_bin = str(bin_dir / "clu")
+    return run_clu(
+        bin_dir,
+        cfg_dir,
+        ["--endpoint", endpoint, "sudo", "--", clu_bin, "--endpoint", endpoint, *sub_args],
         check=check,
     )
 
@@ -613,12 +633,11 @@ def main() -> int:
 
         # Join worker-1 in single-node mode via Stage 2 local Ansible.
         log("joining worker-1 via Stage 2 local Ansible (single-node mode)")
-        run_clu(
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
+            endpoint1,
             [
-                "--endpoint",
-                endpoint1,
                 "node",
                 "add",
                 "worker-1",
@@ -650,12 +669,11 @@ def main() -> int:
         # Cluster 0 MUST still be single-node; controller add MUST fail.
         st_w = run_clu(bin_dir, admin_cfg, ["--endpoint", endpoint1, "status"])
         assert "HA Mode:      single-node" in st_w.stdout
-        blocked = run_clu(
+        blocked = run_clu_sudo(
             bin_dir,
             admin_cfg,
+            endpoint1,
             [
-                "--endpoint",
-                endpoint1,
                 "node",
                 "add",
                 "node2",
@@ -680,13 +698,12 @@ def main() -> int:
         assert "clu cluster enable-ha" in blocked.stderr
 
         # Flip permanent one-way HA switch.
-        log("flipping permanent one-way HA switch (`clu cluster enable-ha`)")
-        run_clu(
+        log("flipping permanent one-way HA switch (`clu sudo -- clu cluster enable-ha`)")
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
+            endpoint1,
             [
-                "--endpoint",
-                endpoint1,
                 "cluster",
                 "enable-ha",
                 "--yes",
@@ -701,12 +718,11 @@ def main() -> int:
             ("node3", NODE3_LAN_IP, node3_ssh),
         ]:
             log(f"joining HA controller {ctrl_name} via Stage 2 CSR ceremony")
-            run_clu(
+            run_clu_sudo(
                 bin_dir,
                 admin_cfg,
+                endpoint1,
                 [
-                    "--endpoint",
-                    endpoint1,
                     "node",
                     "add",
                     ctrl_name,
@@ -793,12 +809,11 @@ def main() -> int:
         # create carol via failover endpoint, enroll on node3, issue cert on node2!
         log("verifying live writes & multi-CA auth while node1 is powered off")
         carol_invite = work / "carol.invite"
-        run_clu(
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
+            ha_endpoints,
             [
-                "--endpoint",
-                ha_endpoints,
                 "user",
                 "add",
                 "carol",

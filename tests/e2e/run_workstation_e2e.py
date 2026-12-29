@@ -290,6 +290,9 @@ def wait_for_ready(name: str, port: int, key_path: Path, probe: str) -> None:
     raise RuntimeError(f"timed out waiting for {name}")
 
 
+E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
+
+
 def run_clu(
     bin_dir: Path, cfg_dir: Path, args: list[str], check: bool = True
 ) -> subprocess.CompletedProcess[str]:
@@ -299,7 +302,24 @@ def run_clu(
             "UCLOUD_CONFIG_DIR": str(cfg_dir),
             "UCLOUD_SSH_KNOWN_HOSTS": "/dev/null",
             "UCLOUD_SSH_INSECURE_SKIP_VERIFY": "1",
+            "UCLOUD_ELEVATION_PASSPHRASE": E2E_SUDO_PASS,
         },
+        check=check,
+    )
+
+
+def run_clu_sudo(
+    bin_dir: Path,
+    cfg_dir: Path,
+    endpoint: str,
+    sub_args: list[str],
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    clu_bin = str(bin_dir / "clu")
+    return run_clu(
+        bin_dir,
+        cfg_dir,
+        ["--endpoint", endpoint, "sudo", "--", clu_bin, "--endpoint", endpoint, *sub_args],
         check=check,
     )
 
@@ -544,12 +564,21 @@ def main() -> int:
         # 2. DEVELOPER `bob` ENROLL + FIRST-TIME WIREGUARD + KUBECONFIG + RBAC
         log("2. Testing developer `bob` enroll + `clu wg up` + `clu kubeconfig` + RBAC")
         bob_invite = work / "bob.invite"
-        run_clu(
+        # Verify standing admin cert without `clu sudo` is rejected (403).
+        standing_denied = run_clu(
             bin_dir,
             admin_cfg,
+            ["--endpoint", endpoint1, "user", "add", "bob", "--role", "developer"],
+            check=False,
+        )
+        assert standing_denied.returncode != 0, (
+            "standing admin user add must fail under ZSP"
+        )
+        run_clu_sudo(
+            bin_dir,
+            admin_cfg,
+            endpoint1,
             [
-                "--endpoint",
-                endpoint1,
                 "user",
                 "add",
                 "bob",
@@ -655,12 +684,11 @@ def main() -> int:
         # 3. RE-INVITE EXISTING ACTIVE USER (2ND WORKSTATION / EXPIRED CERT)
         log("3. Testing `clu user invite bob` for second workstation enrollment")
         bob_reinv = work / "bob-reinv.invite"
-        run_clu(
+        run_clu_sudo(
             bin_dir,
             admin_cfg,
+            endpoint1,
             [
-                "--endpoint",
-                endpoint1,
                 "user",
                 "invite",
                 "bob",
@@ -678,9 +706,7 @@ def main() -> int:
 
         # 4. TRIPLE-LAYER CASCADE REVOCATION (`clu user revoke bob`)
         log("4. Testing triple-layer cascade revocation (`clu user revoke bob`)")
-        run_clu(
-            bin_dir, admin_cfg, ["--endpoint", endpoint1, "user", "revoke", "bob"]
-        )
+        run_clu_sudo(bin_dir, admin_cfg, endpoint1, ["user", "revoke", "bob"])
 
         # Layer 1: API mTLS rejected immediately.
         rev_api = ssh_exec(
