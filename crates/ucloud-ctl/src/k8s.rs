@@ -352,6 +352,7 @@ pub fn render_kubeconfig_yaml(
 ) -> String {
     let ca_b64 = B64.encode(root_ca_pem.as_bytes());
     let ctx_name = format!("ucloud-{org_name}");
+    let scoped_user = format!("{username}@{ctx_name}");
     format!(
         concat!(
             "apiVersion: v1\n",
@@ -366,18 +367,18 @@ pub fn render_kubeconfig_yaml(
             "    context:\n",
             "      cluster: {ctx_name}\n",
             "      namespace: {namespace}\n",
-            "      user: {username}\n",
+            "      user: {scoped_user}\n",
             "current-context: {ctx_name}\n",
             "users:\n",
-            "  - name: {username}\n",
+            "  - name: {scoped_user}\n",
             "    user:\n",
             "      token: {bearer_token}\n",
         ),
         ctx_name = ctx_name,
+        scoped_user = scoped_user,
         server_url = server_url,
         ca_b64 = ca_b64,
         namespace = namespace,
-        username = username,
         bearer_token = bearer_token,
     )
 }
@@ -553,6 +554,8 @@ mod tests {
         assert!(kc.contains("clusters:\n  - name: ucloud-acme\n"));
         assert!(kc.contains("      server: https://10.90.0.1:6443\n"));
         assert!(kc.contains("      namespace: u-bob\n"));
+        assert!(kc.contains("      user: bob@ucloud-acme\n"));
+        assert!(kc.contains("users:\n  - name: bob@ucloud-acme\n"));
         assert!(kc.contains("      token: eyJhbGciOi...\n"));
     }
 }

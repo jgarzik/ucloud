@@ -221,12 +221,14 @@ async fn finish_bootstrap_summary(
             Some(&cfg.org_name),
             endpoint_override.clone(),
             None,
+            false,
         )
         .await?;
         crate::wg::cmd_kubeconfig(
             Some(&cfg.org_name),
             endpoint_override,
             None,
+            false,
         )
         .await?;
     } else {

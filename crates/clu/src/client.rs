@@ -10,6 +10,7 @@ use crate::context::LoadedContext;
 pub struct CluClient {
     pub ctx: LoadedContext,
     endpoint_override: Option<String>,
+    last_endpoint: std::sync::Mutex<Option<String>>,
 }
 
 impl CluClient {
@@ -22,11 +23,23 @@ impl CluClient {
         let mut client = Self {
             ctx,
             endpoint_override: ep_override,
+            last_endpoint: std::sync::Mutex::new(None),
         };
         if client.ctx.needs_auto_renewal() {
             let _ = client.renew_self_cert().await;
         }
         Ok(client)
+    }
+
+    /// Returns the last Cluster 0 endpoint URL that succeeded on this client.
+    pub fn last_successful_endpoint(&self) -> Option<String> {
+        self.last_endpoint.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn record_endpoint(&self, ep: &str) {
+        if let Ok(mut guard) = self.last_endpoint.lock() {
+            *guard = Some(ep.to_string());
+        }
     }
 
     pub fn endpoints(&self) -> Vec<String> {
@@ -75,6 +88,7 @@ impl CluClient {
             let url = format!("{ep}{path}");
             match http.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
+                    self.record_endpoint(&ep);
                     return Ok(resp.json::<T>().await?);
                 }
                 Ok(resp) if is_failover_status(resp.status()) => {
@@ -106,6 +120,7 @@ impl CluClient {
             let url = format!("{ep}{path}");
             match http.post(&url).json(body).send().await {
                 Ok(resp) if resp.status().is_success() => {
+                    self.record_endpoint(&ep);
                     return Ok(resp.json::<T>().await?);
                 }
                 Ok(resp) if is_failover_status(resp.status()) => {
@@ -136,6 +151,7 @@ impl CluClient {
             let url = format!("{ep}{path}");
             match http.post(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
+                    self.record_endpoint(&ep);
                     return Ok(resp.json::<T>().await?);
                 }
                 Ok(resp) if is_failover_status(resp.status()) => {

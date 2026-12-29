@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::Result;
 use ipnet::Ipv4Net;
 use rand::RngExt;
-use ucloud_core::NetworkConfig;
+use ucloud_core::{cidrs_overlap, NetworkConfig};
 
 use crate::context::config_root;
 use crate::vault::LocalOrgRoot;
@@ -15,6 +15,22 @@ use crate::vault::LocalOrgRoot;
 pub struct HostRoute {
     pub net: Ipv4Net,
     pub iface: String,
+}
+
+/// Overlap between a desired cluster WireGuard route and an active host route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteConflict {
+    pub requested: Ipv4Net,
+    pub existing: Ipv4Net,
+    pub iface: String,
+}
+
+impl RouteConflict {
+    /// Returns `true` when the conflicting interface is another Ulti-cloud
+    /// WireGuard tunnel (`uc-*`).
+    pub fn is_ucloud_interface(&self) -> bool {
+        self.iface.starts_with("uc-") || self.iface == "ucloud0"
+    }
 }
 
 /// Allocates a fresh random `10.<64..=254>.0.0/16` supernet (`/20` WG, `/20`
@@ -194,6 +210,31 @@ pub fn parse_ip_route_output(output: &str) -> Vec<HostRoute> {
     routes
 }
 
+/// Checks whether any requested WireGuard route overlaps an active route on a
+/// *different* host interface (`iface != own_iface`).
+pub fn find_route_conflicts(
+    requested: &[Ipv4Net],
+    own_iface: &str,
+    host_routes: &[HostRoute],
+) -> Vec<RouteConflict> {
+    let mut conflicts = Vec::new();
+    for &req in requested {
+        for hr in host_routes {
+            if hr.iface == own_iface {
+                continue;
+            }
+            if cidrs_overlap(req, hr.net) {
+                conflicts.push(RouteConflict {
+                    requested: req,
+                    existing: hr.net,
+                    iface: hr.iface.clone(),
+                });
+            }
+        }
+    }
+    conflicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +264,28 @@ mod tests {
         assert_eq!(routes[0].net.to_string(), "192.168.1.0/24");
         assert_eq!(routes[1].iface, "uc-home");
         assert_eq!(routes[1].net.to_string(), "10.90.0.0/16");
+    }
+
+    #[test]
+    fn detects_conflicts_on_other_interfaces_but_ignores_own() {
+        let host_routes = vec![
+            HostRoute {
+                net: "10.90.0.0/20".parse().unwrap(),
+                iface: "uc-home".to_string(),
+            },
+            HostRoute {
+                net: "10.143.0.0/20".parse().unwrap(),
+                iface: "uc-work".to_string(),
+            },
+        ];
+        let req = vec!["10.90.0.0/16".parse().unwrap()];
+        let c_work = find_route_conflicts(&req, "uc-work", &host_routes);
+        assert_eq!(c_work.len(), 1);
+        assert_eq!(c_work[0].iface, "uc-home");
+        assert!(c_work[0].is_ucloud_interface());
+
+        let c_self = find_route_conflicts(&req, "uc-home", &host_routes);
+        assert_eq!(c_self, Vec::new());
     }
 
     #[test]

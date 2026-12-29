@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::IsTerminal;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use dialoguer::Confirm;
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use ucloud_api::{
     KubeconfigResponse, RegisterWgDeviceRequest, RegisterWgDeviceResponse,
@@ -14,7 +18,12 @@ use ucloud_pki::{PqPskKeypair, WireGuardKeypair};
 use zeroize::Zeroize;
 
 use crate::client::CluClient;
-use crate::context::{load_active_context, write_mode};
+use crate::context::{config_root, load_active_context, write_mode};
+use crate::kubeconfig::merge_kubeconfig_file;
+use crate::net::{
+    find_route_conflicts, parse_wg_allowed_ips, read_host_ipv4_routes,
+    RouteConflict,
+};
 
 /// Locally persisted workstation WireGuard keypair and interface metadata.
 #[derive(Clone, Serialize, Deserialize)]
@@ -121,11 +130,17 @@ pub async fn cmd_wg_config(
         .map(|ct| pq_kp.decapsulate_wg_psk(ct))
         .transpose()?;
 
+    let preferred_host = client
+        .last_successful_endpoint()
+        .as_deref()
+        .and_then(extract_url_host);
+    let ordered_relays =
+        prioritize_live_relay(&resp.relay_peers, preferred_host.as_deref());
     let conf = render_workstation_wg_conf(
         resp.device.wireguard_ip,
         resp.wireguard_prefix_len,
         &priv_key,
-        &resp.relay_peers,
+        &ordered_relays,
         &resp.routes,
         psk.as_deref().map(String::as_str),
     );
@@ -162,12 +177,26 @@ pub async fn cmd_wg_config(
 }
 
 /// Registers this workstation with Cluster 0 and brings up the WireGuard tunnel.
+///
+/// Pre-checks active host routes for CIDR overlaps before invoking `wg-quick`.
+/// If another Ulti-cloud tunnel (`uc-*`) overlaps, `--replace` (or an
+/// interactive confirmation) tears down the conflicting `uc-*` tunnel first;
+/// overlaps with non-ucloud interfaces always fail safely.
 pub async fn cmd_wg_up(
     org: Option<&str>,
     endpoint: Option<String>,
     device_name: Option<String>,
+    replace: bool,
 ) -> Result<()> {
     let state = cmd_wg_config(org, endpoint, device_name, None).await?;
+    let conf_text = std::fs::read_to_string(&state.config_path)?;
+    let requested_routes: Vec<Ipv4Net> = parse_wg_allowed_ips(&conf_text);
+    resolve_route_conflicts(
+        &requested_routes,
+        &state.interface_name,
+        replace,
+    )?;
+
     let conf_str = state
         .config_path
         .to_str()
@@ -182,6 +211,139 @@ pub async fn cmd_wg_up(
         state.interface_name, state.wireguard_ip, state.wireguard_prefix_len
     );
     Ok(())
+}
+
+fn resolve_route_conflicts(
+    requested_routes: &[Ipv4Net],
+    own_iface: &str,
+    replace: bool,
+) -> Result<()> {
+    let conflicts = find_route_conflicts(
+        requested_routes,
+        own_iface,
+        &read_host_ipv4_routes(),
+    );
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+
+    let non_ucloud: Vec<&RouteConflict> = conflicts
+        .iter()
+        .filter(|c| !c.is_ucloud_interface())
+        .collect();
+    if !non_ucloud.is_empty() {
+        let details = format_conflicts(&non_ucloud);
+        bail!(
+            "refusing to bring up `{own_iface}`: cluster routes overlap \
+             active non-Ulti-cloud host interface(s): {details}"
+        );
+    }
+
+    let uc_ifaces: BTreeSet<String> =
+        conflicts.iter().map(|c| c.iface.clone()).collect();
+    let uc_list: Vec<String> = uc_ifaces.into_iter().collect();
+    let details = format_conflicts(&conflicts.iter().collect::<Vec<_>>());
+
+    let allow_replace = if replace {
+        true
+    } else if std::io::stdin().is_terminal() {
+        Confirm::new()
+            .with_prompt(format!(
+                "Route overlap with existing Ulti-cloud tunnel(s) ({details}). \
+                 Bring down {} and bring up `{own_iface}`?",
+                uc_list.join(", ")
+            ))
+            .default(false)
+            .interact()?
+    } else {
+        false
+    };
+
+    if !allow_replace {
+        bail!(
+            "cannot bring up `{own_iface}`: routes overlap active Ulti-cloud \
+             tunnel(s) ({details}); re-run with `--replace` or run `clu wg \
+             down` on the conflicting org first"
+        );
+    }
+
+    for iface in &uc_list {
+        println!("Bringing down conflicting tunnel `{iface}`...");
+        teardown_ucloud_interface(iface)?;
+    }
+    Ok(())
+}
+
+fn format_conflicts(conflicts: &[&RouteConflict]) -> String {
+    conflicts
+        .iter()
+        .map(|c| {
+            format!("{} overlaps {} on {}", c.requested, c.existing, c.iface)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn teardown_ucloud_interface(iface: &str) -> Result<()> {
+    if let Ok(root) = config_root() {
+        let ctx_root = root.join("contexts");
+        if let Ok(entries) = std::fs::read_dir(&ctx_root) {
+            for entry in entries.flatten() {
+                if let Some(st) = load_local_wg_state(&entry.path()) {
+                    if st.interface_name == iface {
+                        if let Some(conf_str) = st.config_path.to_str() {
+                            return run_wg_quick("down", conf_str);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    run_wg_quick("down", iface)
+}
+
+/// Orders `relay_peers` so the verified live controller matching
+/// `preferred_host` (if any) appears first and receives the cluster CIDR
+/// `AllowedIPs` routes.
+pub fn prioritize_live_relay(
+    relays: &[WireGuardPeer],
+    preferred_host: Option<&str>,
+) -> Vec<WireGuardPeer> {
+    let mut ordered = relays.to_vec();
+    let Some(host) = preferred_host else {
+        return ordered;
+    };
+    if let Some(pos) = ordered.iter().position(|p| {
+        p.wireguard_ip.to_string() == host
+            || p.endpoint
+                .as_deref()
+                .and_then(|ep| ep.rsplit_once(':').map(|(h, _)| h))
+                == Some(host)
+    }) {
+        if pos > 0 {
+            let live = ordered.remove(pos);
+            ordered.insert(0, live);
+        }
+    }
+    ordered
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = rest.split('/').next()?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
 /// Tears down the local Ulti-cloud WireGuard tunnel.
@@ -266,26 +428,63 @@ pub async fn cmd_wg_revoke(
 }
 
 /// Fetches a short-lived Kubernetes `kubeconfig` pinned to the org Root CA.
+///
+/// Writes `~/.config/ucloud/contexts/<org>/kubeconfig` and safely merges the
+/// org-scoped `ucloud-<org>` context into `~/.kube/config` by default (pass
+/// `--no-merge` to opt out, or `--out <path>` to target a specific file).
 pub async fn cmd_kubeconfig(
     org: Option<&str>,
     endpoint: Option<String>,
     out_path: Option<PathBuf>,
+    no_merge: bool,
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
-    let default_path = ctx.dir.join("kubeconfig");
+    let org_name = ctx.meta.org_name.clone();
+    let per_org_path = ctx.dir.join("kubeconfig");
     let client = CluClient::connect(ctx, endpoint).await?;
     let resp: KubeconfigResponse = client.post_empty("/v1/kubeconfig").await?;
 
-    let target = out_path.unwrap_or(default_path);
-    write_mode(&target, &resp.kubeconfig_yaml, 0o600)?;
+    if let Some(target) = out_path {
+        if no_merge {
+            write_mode(&target, &resp.kubeconfig_yaml, 0o600)?;
+        } else {
+            merge_kubeconfig_file(&target, &resp.kubeconfig_yaml)?;
+        }
+        println!(
+            "Wrote kubeconfig (context `ucloud-{org_name}`, namespace `{}`, \
+             server `{}`, TTL {}h) to {}",
+            resp.namespace,
+            resp.server_url,
+            resp.expires_in_secs / 3600,
+            target.display()
+        );
+        return Ok(());
+    }
+
+    write_mode(&per_org_path, &resp.kubeconfig_yaml, 0o600)?;
     println!(
-        "Wrote kubeconfig (namespace `{}`, server `{}`, TTL {}h) to {}",
+        "Wrote kubeconfig (context `ucloud-{org_name}`, namespace `{}`, \
+         server `{}`, TTL {}h) to {}",
         resp.namespace,
         resp.server_url,
         resp.expires_in_secs / 3600,
-        target.display()
+        per_org_path.display()
     );
-    println!("Run: export KUBECONFIG={}", target.display());
+
+    if !no_merge {
+        if let Ok(home) = std::env::var("HOME") {
+            let default_kube =
+                PathBuf::from(home).join(".kube").join("config");
+            merge_kubeconfig_file(&default_kube, &resp.kubeconfig_yaml)?;
+            println!(
+                "Merged context `ucloud-{org_name}` into {} (set as current-context).",
+                default_kube.display()
+            );
+            println!("Run: kubectl --context ucloud-{org_name} get pods");
+            return Ok(());
+        }
+    }
+    println!("Run: export KUBECONFIG={}", per_org_path.display());
     Ok(())
 }
 
@@ -364,4 +563,62 @@ fn running_as_root() -> bool {
         .arg("-u")
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prioritizes_responding_live_relay_for_ha_failover() {
+        let p1 = WireGuardPeer {
+            node_id: NodeId::new(),
+            hostname: "node1".to_string(),
+            public_key: "PUBKEY_NODE1".to_string(),
+            preshared_key_id: None,
+            wireguard_ip: "10.143.0.1".parse().unwrap(),
+            endpoint: Some("203.0.113.10:51820".to_string()),
+            is_relay: true,
+            is_workstation: false,
+        };
+        let p2 = WireGuardPeer {
+            node_id: NodeId::new(),
+            hostname: "node2".to_string(),
+            public_key: "PUBKEY_NODE2".to_string(),
+            preshared_key_id: None,
+            wireguard_ip: "10.143.0.2".parse().unwrap(),
+            endpoint: Some("203.0.113.11:51820".to_string()),
+            is_relay: true,
+            is_workstation: false,
+        };
+        let ordered = prioritize_live_relay(
+            &[p1.clone(), p2.clone()],
+            Some("203.0.113.11"),
+        );
+        assert_eq!(ordered[0].hostname, "node2");
+        assert_eq!(ordered[1].hostname, "node1");
+
+        let conf = render_workstation_wg_conf(
+            "10.143.0.5".parse().unwrap(),
+            20,
+            "LOCAL_PRIV",
+            &ordered,
+            &[
+                "10.143.0.0/20".to_string(),
+                "10.143.16.0/20".to_string(),
+                "10.143.128.0/17".to_string(),
+            ],
+            Some("PQ_PSK"),
+        );
+        // node2 (live relay) receives all cluster routes; node1 gets /32 only.
+        let n2_pos = conf.find("PUBKEY_NODE2").unwrap();
+        let n1_pos = conf.find("PUBKEY_NODE1").unwrap();
+        let routes_pos = conf
+            .find(
+                "AllowedIPs = 10.143.0.0/20, 10.143.16.0/20, 10.143.128.0/17",
+            )
+            .unwrap();
+        assert!(n2_pos < routes_pos && routes_pos < n1_pos);
+        assert!(conf.contains("AllowedIPs = 10.143.0.1/32"));
+    }
 }

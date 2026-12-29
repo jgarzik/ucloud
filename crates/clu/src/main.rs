@@ -4,6 +4,7 @@ mod client;
 mod commands;
 mod context;
 mod interview;
+mod kubeconfig;
 mod net;
 mod vault;
 mod wg;
@@ -154,10 +155,15 @@ enum Command {
     },
 
     /// Fetch a short-lived Kubernetes kubeconfig pinned to the org Root CA.
+    /// Writes to the context directory and safely merges `ucloud-<org>` into
+    /// `~/.kube/config` by default (pass `--no-merge` to opt out).
     Kubeconfig {
-        /// Output path for kubeconfig (defaults to context kubeconfig file).
+        /// Output path for kubeconfig (merges into this file unless `--no-merge`).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Do not merge into `~/.kube/config` (or overwrite `--out` directly).
+        #[arg(long)]
+        no_merge: bool,
     },
 
     /// Inspect, verify, and synchronize the Global Manifest.
@@ -384,6 +390,10 @@ enum WgCmd {
     Up {
         #[arg(long)]
         device: Option<String>,
+        /// Automatically tear down another overlapping `uc-*` tunnel before
+        /// bringing this tunnel up.
+        #[arg(long)]
+        replace: bool,
     },
     /// Tear down the local WireGuard tunnel.
     Down,
@@ -572,8 +582,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Wg { action } => {
             dispatch_wg(action, cli.org.as_deref(), cli.endpoint).await
         }
-        Command::Kubeconfig { out } => {
-            wg::cmd_kubeconfig(cli.org.as_deref(), cli.endpoint, out).await
+        Command::Kubeconfig { out, no_merge } => {
+            wg::cmd_kubeconfig(cli.org.as_deref(), cli.endpoint, out, no_merge)
+                .await
         }
         Command::Manifest { action } => {
             dispatch_manifest(action, cli.org.as_deref(), cli.endpoint).await
@@ -738,7 +749,9 @@ async fn dispatch_wg(
             let _ = wg::cmd_wg_config(org, endpoint, device, out).await?;
             Ok(())
         }
-        WgCmd::Up { device } => wg::cmd_wg_up(org, endpoint, device).await,
+        WgCmd::Up { device, replace } => {
+            wg::cmd_wg_up(org, endpoint, device, replace).await
+        }
         WgCmd::Down => wg::cmd_wg_down(org),
         WgCmd::Status => wg::cmd_wg_status(org),
         WgCmd::List => wg::cmd_wg_list(org, endpoint).await,

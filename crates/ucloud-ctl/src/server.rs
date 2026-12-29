@@ -1423,13 +1423,18 @@ async fn register_wg_device(
     .await?;
 
     let manifest = state.refresh_manifest_cache().await?;
-    let relay_peers = manifest
+    let mut relay_peers: Vec<_> = manifest
         .bootstrap_cache
         .wireguard_peers
         .iter()
         .filter(|p| p.is_relay)
         .cloned()
         .collect();
+    // Place the live responding controller first so workstations pin primary
+    // cluster CIDR routes (`AllowedIPs`) to a verified healthy HA relay.
+    if let Some(self_id) = state.local_node_id() {
+        relay_peers.sort_by_key(|p| usize::from(p.node_id != *self_id));
+    }
     let net = &state.config().network;
     let routes = vec![
         net.wireguard_cidr.to_string(),
