@@ -192,6 +192,7 @@ fn run_init_stage1(
         force,
     )?;
 
+    let _ = set_active_context(&cfg.org_name);
     print_init_stage1_summary(
         cfg,
         &artifacts,

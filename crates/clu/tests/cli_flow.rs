@@ -926,6 +926,15 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
         "clu init lab",
     );
 
+    // `clu init` must automatically make the newly created org active so
+    // subsequent commands (`context show`, `bootstrap`, etc.) target it
+    // without requiring an extra `clu context use` step.
+    let list_immediately = run_clu(&cfg_dir, &["context", "list"]);
+    assert_ok(&list_immediately, "clu context list right after init");
+    assert!(
+        String::from_utf8_lossy(&list_immediately.stdout).contains("* lab")
+    );
+
     // `clu context use lab` must succeed for an `init-only` org, mark `* lab`
     // in `clu context list`, make `clu context show` default to `lab`, and
     // give an actionable not-yet-bootstrapped message on `clu status`.
