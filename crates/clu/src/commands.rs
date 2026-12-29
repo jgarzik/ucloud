@@ -1,10 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use dialoguer::Password;
+use dialoguer::{Confirm, Password};
 use ucloud_api::{
     build_pinned_client, CreateNodeRequest, CreateNodeResponse,
     CreateUserRequest, CreateUserResponse, IssueServiceCertRequest,
@@ -34,9 +35,12 @@ use crate::context::{
     set_active_context, write_mode,
 };
 use crate::interview::run_interview;
-use crate::net::allocate_auto_network;
+use crate::net::{
+    allocate_auto_network, parse_wg_allowed_ips, read_host_ipv4_routes,
+};
 use crate::vault::{
-    confirm_mnemonic_quiz, org_root_path, save_local_org_root, LocalOrgRoot,
+    confirm_mnemonic_quiz, lingering_plaintext_backups, list_local_org_roots,
+    org_root_path, save_local_org_root, secure_delete_file, LocalOrgRoot,
 };
 
 pub struct InitOpts {
@@ -352,6 +356,7 @@ pub async fn cmd_status(
             "pending"
         }
     );
+    warn_if_plaintext_backups_linger(&st.org_name);
     Ok(())
 }
 
@@ -423,6 +428,95 @@ pub fn cmd_recovery_verify(
     println!("  Suite:       {}", pub_key.suite);
     println!("  Fingerprint: {}", pub_key.fingerprint_sha384);
     Ok(())
+}
+
+/// Securely overwrites and deletes lingering plaintext `paper-backup.txt` and
+/// `shamir-share-*.txt` files for an organization (and optionally removes the
+/// local encrypted `roots/<org>.root.json` for offline-only custody).
+pub fn cmd_recovery_cleanup(
+    org: Option<&str>,
+    yes: bool,
+    remove_local_root: bool,
+) -> Result<()> {
+    let org_name = resolve_cleanup_org(org)?;
+    let mut targets = lingering_plaintext_backups(&org_name);
+    let local_root_file = org_root_path(&org_name)?;
+    if remove_local_root && local_root_file.exists() {
+        targets.push(local_root_file.clone());
+    }
+    if targets.is_empty() {
+        println!(
+            "No lingering plaintext recovery files found for `{org_name}`."
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Files scheduled for secure deletion (zero-overwrite + unlink) for `{org_name}`:"
+    );
+    for t in &targets {
+        println!("  - {}", t.display());
+    }
+    if remove_local_root && local_root_file.exists() {
+        println!(
+            "Note: removing local Org Root requires passing `--kit <path>` \
+             from offline storage for future governance ceremonies."
+        );
+    }
+    if !yes {
+        let confirmed = Confirm::new()
+            .with_prompt(
+                "Confirm you have verified an offline backup and want to \
+                 securely delete these local files?",
+            )
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            bail!("aborted by operator");
+        }
+    }
+    for t in &targets {
+        secure_delete_file(t)?;
+    }
+    println!(
+        "Securely deleted {} recovery file(s) for `{org_name}`.",
+        targets.len()
+    );
+    Ok(())
+}
+
+fn resolve_cleanup_org(org: Option<&str>) -> Result<String> {
+    if let Some(name) = org {
+        ucloud_core::validate_dns_label(name, "org_name")?;
+        return Ok(name.to_string());
+    }
+    if let Ok((Some(active), _)) = list_contexts() {
+        return Ok(active);
+    }
+    let roots = list_local_org_roots()?;
+    match roots.len() {
+        1 => Ok(roots[0].config.org_name.clone()),
+        0 => bail!("no local organization found; pass `--org <org_name>`"),
+        _ => bail!(
+            "multiple local organizations exist; pass `--org <org_name>`"
+        ),
+    }
+}
+
+fn warn_if_plaintext_backups_linger(org_name: &str) {
+    let lingering = lingering_plaintext_backups(org_name);
+    if !lingering.is_empty() {
+        let names: Vec<String> = lingering
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .map(str::to_string)
+            .collect();
+        eprintln!(
+            "Warning: plaintext recovery file(s) still on disk for `{org_name}` \
+             ({}). Move offline and run `clu recovery cleanup --org {org_name}`.",
+            names.join(", ")
+        );
+    }
 }
 
 pub async fn cmd_user_add(
@@ -562,6 +656,7 @@ pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
     } else {
         println!("WireGuard:    not configured (run `clu wg up` or `clu wg config`)");
     }
+    warn_if_plaintext_backups_linger(&ctx.meta.org_name);
     Ok(())
 }
 
@@ -578,6 +673,7 @@ pub struct NodeAddOpts {
     pub ssh_key: Option<PathBuf>,
     pub stage_bins_dir: Option<PathBuf>,
     pub binary_base_url: Option<String>,
+    pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
     pub shares: Vec<String>,
 }
@@ -601,6 +697,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
                 ssh_key: opts.ssh_key,
             },
             stage_bins: opts.stage_bins_dir,
+            kit: opts.kit,
             passphrase: opts.passphrase,
             shares: opts.shares,
         })
@@ -826,6 +923,7 @@ pub async fn cmd_node_revoke(
     org: Option<&str>,
     endpoint: Option<String>,
     node_ref: &str,
+    kit_path: Option<&Path>,
     passphrase: Option<String>,
     shares: &[String],
 ) -> Result<()> {
@@ -841,6 +939,7 @@ pub async fn cmd_node_revoke(
                 org,
                 endpoint,
                 &target.node_id,
+                kit_path,
                 passphrase,
                 shares,
             )
@@ -956,20 +1055,146 @@ pub async fn cmd_cert_revoke(
 }
 
 pub fn cmd_context_list() -> Result<()> {
-    let (active, names) = list_contexts()?;
-    if names.is_empty() {
-        println!("No contexts configured. Run `clu init` or `clu enroll`.");
+    let (active, ctx_names) = list_contexts()?;
+    let roots = list_local_org_roots()?;
+    let root_map: BTreeMap<String, LocalOrgRoot> = roots
+        .into_iter()
+        .map(|r| (r.config.org_name.clone(), r))
+        .collect();
+    let ctx_set: BTreeSet<String> = ctx_names.into_iter().collect();
+    let all_orgs: BTreeSet<String> = ctx_set
+        .union(&root_map.keys().cloned().collect())
+        .cloned()
+        .collect();
+
+    if all_orgs.is_empty() {
+        println!(
+            "No organizations configured. Run `clu init` or `clu enroll`."
+        );
         return Ok(());
     }
-    for name in names {
-        let marker = if active.as_deref() == Some(name.as_str()) {
-            "*"
+
+    let active_ifaces: BTreeSet<String> = read_host_ipv4_routes()
+        .into_iter()
+        .map(|r| r.iface)
+        .collect();
+
+    println!(
+        "  {:<14} {:<22} {:<16} {:<18} {:<10} NOTES",
+        "ORG", "STATE", "NETWORK", "WIREGUARD", "CERT"
+    );
+    for org in all_orgs {
+        let is_active = active.as_deref() == Some(org.as_str());
+        let marker = if is_active { "*" } else { " " };
+        let loaded_ctx = if ctx_set.contains(&org) {
+            load_active_context(Some(&org)).ok()
         } else {
-            " "
+            None
         };
-        println!("{marker} {name}");
+        let local_root = root_map.get(&org);
+
+        let state_col = match &loaded_ctx {
+            Some(c) => format!("enrolled ({})", c.meta.role),
+            None => "init-only".to_string(),
+        };
+        let net_col =
+            format_org_network(&org, local_root, loaded_ctx.as_ref());
+        let wg_col = format_org_wg(loaded_ctx.as_ref(), &active_ifaces);
+        let cert_col = format_org_cert(loaded_ctx.as_ref());
+
+        let mut notes = Vec::new();
+        if loaded_ctx.is_none() {
+            notes.push(format!("run `clu bootstrap --org {org} --ssh ...`"));
+        }
+        if local_root.is_none() && loaded_ctx.is_some() {
+            notes.push("root offline".to_string());
+        }
+        if !lingering_plaintext_backups(&org).is_empty() {
+            notes.push(format!(
+                "WARN: plaintext backup on disk (`clu recovery cleanup --org {org}`)"
+            ));
+        }
+        let notes_col = if notes.is_empty() {
+            "-".to_string()
+        } else {
+            notes.join("; ")
+        };
+
+        println!(
+            "{marker} {org:<14} {state_col:<22} {net_col:<16} {wg_col:<18} \
+             {cert_col:<10} {notes_col}"
+        );
     }
     Ok(())
+}
+
+fn format_org_network(
+    _org: &str,
+    local_root: Option<&LocalOrgRoot>,
+    ctx: Option<&crate::context::LoadedContext>,
+) -> String {
+    if let Some(root) = local_root {
+        let net = &root.config.network;
+        let wg = net.wireguard_cidr.network().octets();
+        let svc = net.service_cidr.network().octets();
+        let pod = net.pod_cidr.network().octets();
+        if wg[0] == 10
+            && svc[0] == 10
+            && pod[0] == 10
+            && wg[1] == svc[1]
+            && wg[1] == pod[1]
+        {
+            return format!("10.{}.0.0/16", wg[1]);
+        }
+        return net.wireguard_cidr.to_string();
+    }
+    if let Some(c) = ctx {
+        if let Some(wg) = crate::wg::load_local_wg_state(&c.dir) {
+            if let Ok(conf) = std::fs::read_to_string(&wg.config_path) {
+                if let Some(first) = parse_wg_allowed_ips(&conf).first() {
+                    return first.to_string();
+                }
+            }
+            return format!("{}/{}", wg.wireguard_ip, wg.wireguard_prefix_len);
+        }
+    }
+    "-".to_string()
+}
+
+fn format_org_wg(
+    ctx: Option<&crate::context::LoadedContext>,
+    active_ifaces: &BTreeSet<String>,
+) -> String {
+    let Some(c) = ctx else {
+        return "-".to_string();
+    };
+    let Some(wg) = crate::wg::load_local_wg_state(&c.dir) else {
+        return "not configured".to_string();
+    };
+    let is_up = active_ifaces.contains(&wg.interface_name)
+        || Path::new("/sys/class/net")
+            .join(&wg.interface_name)
+            .exists();
+    if is_up {
+        format!("up ({})", wg.interface_name)
+    } else {
+        format!("down ({})", wg.interface_name)
+    }
+}
+
+fn format_org_cert(ctx: Option<&crate::context::LoadedContext>) -> String {
+    let Some(c) = ctx else {
+        return "-".to_string();
+    };
+    let rem = c.meta.cert_expires_at - chrono::Utc::now();
+    let hours = rem.num_hours();
+    if hours <= 0 {
+        "EXPIRED".to_string()
+    } else if hours >= 48 {
+        format!("{}d {}h", hours / 24, hours % 24)
+    } else {
+        format!("{hours}h")
+    }
 }
 
 pub fn cmd_context_use(org_name: &str) -> Result<()> {

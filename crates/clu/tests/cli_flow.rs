@@ -636,4 +636,103 @@ fn clu_init_multi_org_offline_auto_allocates_disjoint_cidrs() {
             );
         }
     }
+
+    // Unified `clu context list` must display both init-only orgs, their
+    // allocated networks, and lingering plaintext backup warnings.
+    let list_before = run_clu(&cfg_dir, &["context", "list"]);
+    assert_ok(&list_before, "clu context list (init-only)");
+    let list_before_text = String::from_utf8_lossy(&list_before.stdout);
+    assert!(list_before_text.contains("home"));
+    assert!(list_before_text.contains("work"));
+    assert!(list_before_text.contains("init-only"));
+    assert!(list_before_text.contains("WARN: plaintext backup"));
+
+    // Clean up plaintext paper backup for `home` and verify warning clears.
+    let cleanup =
+        run_clu(&cfg_dir, &["recovery", "cleanup", "--org", "home", "--yes"]);
+    assert_ok(&cleanup, "clu recovery cleanup home");
+    assert!(!cfg_dir
+        .join("init")
+        .join("home")
+        .join("paper-backup.txt")
+        .exists());
+    let list_after = run_clu(&cfg_dir, &["context", "list"]);
+    assert_ok(&list_after, "clu context list after cleanup");
+    let home_line = String::from_utf8_lossy(&list_after.stdout)
+        .lines()
+        .find(|l| l.contains("home"))
+        .unwrap()
+        .to_string();
+    assert!(
+        !home_line.contains("WARN: plaintext backup"),
+        "expected home warning cleared, got: {home_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_kit_enables_ha_and_recovers_admin_without_local_root() {
+    let work = TempDir::new().unwrap();
+    let admin_cfg = work.path().join("admin-cfg");
+    let init_out = seed_test_org_for_cli(work.path(), &admin_cfg);
+    let (endpoint, server) =
+        spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+
+    // Remove the local Org Root record to simulate offline-only custody on a
+    // daily-driver workstation.
+    let cleanup = run_clu(
+        &admin_cfg,
+        &[
+            "recovery",
+            "cleanup",
+            "--org",
+            "acme",
+            "--yes",
+            "--remove-local-root",
+        ],
+    );
+    assert_ok(&cleanup, "clu recovery cleanup --remove-local-root");
+    assert!(!admin_cfg.join("roots").join("acme.root.json").exists());
+
+    // `clu context list` should report `root offline`.
+    let ctx_list = run_clu(&admin_cfg, &["context", "list"]);
+    assert_ok(&ctx_list, "clu context list root offline");
+    assert!(String::from_utf8_lossy(&ctx_list.stdout).contains("root offline"));
+
+    // Governance ceremony succeeds by passing `--kit` from offline storage.
+    let kit_path = init_out.join("recovery-kit.ucloud-recovery.json");
+    let ha_on = run_clu(
+        &admin_cfg,
+        &[
+            "--endpoint",
+            &endpoint,
+            "cluster",
+            "enable-ha",
+            "--yes",
+            "--kit",
+            kit_path.to_str().unwrap(),
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert_ok(&ha_on, "clu cluster enable-ha --kit");
+
+    // Break-glass admin cert recovery also works purely from `--kit`.
+    let recovered = run_clu(
+        &admin_cfg,
+        &[
+            "--endpoint",
+            &endpoint,
+            "recovery",
+            "admin-cert",
+            "--kit",
+            kit_path.to_str().unwrap(),
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert_ok(&recovered, "clu recovery admin-cert --kit");
+    assert!(String::from_utf8_lossy(&recovered.stdout)
+        .contains("Recovered org-admin certificate for `alice`"));
+
+    server.abort();
 }

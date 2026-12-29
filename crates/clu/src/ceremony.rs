@@ -1,5 +1,5 @@
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -36,7 +36,8 @@ use crate::ansible::{
 use crate::client::CluClient;
 use crate::context::{load_active_context, save_context, write_mode};
 use crate::vault::{
-    load_local_org_root, save_local_org_root, unlock_org_root, LocalOrgRoot,
+    load_org_root_or_kit, load_recovery_kit, save_local_org_root,
+    unlock_org_root, LocalOrgRoot,
 };
 
 pub struct BootstrapCeremonyOpts {
@@ -45,6 +46,7 @@ pub struct BootstrapCeremonyOpts {
     pub hostname_override: Option<String>,
     pub node_endpoint: Option<String>,
     pub stage_bins: Option<PathBuf>,
+    pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
     pub shares: Vec<String>,
     pub endpoint_override: Option<String>,
@@ -54,8 +56,15 @@ pub struct BootstrapCeremonyOpts {
 ///
 /// Zero controller CA private keys or admin private keys cross the wire.
 pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
-    let org_root = load_local_org_root(opts.org.as_deref())?;
+    let (mut org_root, from_local_store) =
+        load_org_root_or_kit(opts.kit.as_deref(), opts.org.as_deref())?;
     let cfg = resolve_bootstrap_config(&org_root.config, &opts);
+    if cfg.node0.endpoint.trim().is_empty() {
+        bail!(
+            "could not determine Node 0 external IP/hostname; pass \
+             `--node-endpoint <ip-or-hostname>`"
+        );
+    }
     let root_kp = unlock_org_root(
         &org_root.recovery_kit,
         opts.passphrase,
@@ -102,29 +111,16 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
 
     let (admin_csr_pem, admin_key_pem) =
         generate_p384_csr(&cfg.admin_username, &[], &[])?;
-    let admin_principal_id = PrincipalId::new();
-    let k3s_token_bytes: [u8; 32] = rand::rng().random();
-    let k3s_agent_token_bytes: [u8; 32] = rand::rng().random();
-    let eab_key_bytes: [u8; 32] = rand::rng().random();
-    let payload = ControllerApplyPayload {
-        version: 1,
-        config: cfg.clone(),
-        manifest: manifest.clone(),
-        node_id: node0_id,
-        hostname: cfg.node0.hostname.clone(),
-        wireguard_ip: node0_wg_ip,
-        wireguard_prefix_len: cfg.network.wireguard_cidr.prefix_len(),
-        external_endpoint: cfg.node0.endpoint.clone(),
-        identity_ca_cert_pem: id_ca_cert,
-        infra_ca_cert_pem: infra_ca_cert,
-        k3s_token: hex::encode(k3s_token_bytes),
-        k3s_agent_token: hex::encode(k3s_agent_token_bytes),
-        acme_eab_kid: format!("ucloud-eab-{}", org_root.org_id),
-        acme_eab_hmac_key_b64url: URL_SAFE_NO_PAD.encode(eab_key_bytes),
-        ha_join: None,
-        admin_csr_pem: Some(admin_csr_pem),
-        admin_principal_id: Some(admin_principal_id),
-    };
+    let payload = build_genesis_apply_payload(
+        &org_root,
+        &cfg,
+        &manifest,
+        node0_id,
+        node0_wg_ip,
+        id_ca_cert,
+        infra_ca_cert,
+        admin_csr_pem,
+    );
 
     println!(
         "Stage 2b: applying signed CA certs and starting Cluster 0 on `{}`...",
@@ -143,6 +139,10 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
         opts.endpoint_override,
         true,
     )?;
+    if from_local_store && org_root.config != cfg {
+        org_root.config = cfg.clone();
+        let _ = save_local_org_root(&org_root, true);
+    }
 
     println!(
         "\nCluster 0 `{}` bootstrapped in single-node mode.",
@@ -153,6 +153,41 @@ pub fn cmd_bootstrap_ceremony(opts: BootstrapCeremonyOpts) -> Result<()> {
     println!("  Local context: {}", ctx_dir.display());
     println!("Next: run `clu status` to verify Cluster 0 health.");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_genesis_apply_payload(
+    org_root: &LocalOrgRoot,
+    cfg: &ClusterConfig,
+    manifest: &GlobalManifest,
+    node0_id: NodeId,
+    node0_wg_ip: Ipv4Addr,
+    identity_ca_cert_pem: String,
+    infra_ca_cert_pem: String,
+    admin_csr_pem: String,
+) -> ControllerApplyPayload {
+    let k3s_token_bytes: [u8; 32] = rand::rng().random();
+    let k3s_agent_token_bytes: [u8; 32] = rand::rng().random();
+    let eab_key_bytes: [u8; 32] = rand::rng().random();
+    ControllerApplyPayload {
+        version: 1,
+        config: cfg.clone(),
+        manifest: manifest.clone(),
+        node_id: node0_id,
+        hostname: cfg.node0.hostname.clone(),
+        wireguard_ip: node0_wg_ip,
+        wireguard_prefix_len: cfg.network.wireguard_cidr.prefix_len(),
+        external_endpoint: cfg.node0.endpoint.clone(),
+        identity_ca_cert_pem,
+        infra_ca_cert_pem,
+        k3s_token: hex::encode(k3s_token_bytes),
+        k3s_agent_token: hex::encode(k3s_agent_token_bytes),
+        acme_eab_kid: format!("ucloud-eab-{}", org_root.org_id),
+        acme_eab_hmac_key_b64url: URL_SAFE_NO_PAD.encode(eab_key_bytes),
+        ha_join: None,
+        admin_csr_pem: Some(admin_csr_pem),
+        admin_principal_id: Some(PrincipalId::new()),
+    }
 }
 
 fn resolve_bootstrap_config(
@@ -299,13 +334,14 @@ fn build_genesis_manifest(
 pub async fn cmd_cluster_enable_ha(
     org: Option<&str>,
     endpoint: Option<String>,
+    kit_path: Option<&Path>,
     passphrase: Option<String>,
     shares: &[String],
     yes: bool,
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let org_name = ctx.meta.org_name.clone();
-    let org_root = load_local_org_root(Some(&org_name))?;
+    let recovery_kit = load_recovery_kit(kit_path, Some(&org_name))?;
     let mut client = CluClient::connect(ctx, endpoint).await?;
 
     let current: GlobalManifest = client.get_json("/v1/manifest").await?;
@@ -330,7 +366,7 @@ pub async fn cmd_cluster_enable_ha(
         }
     }
 
-    let root_kp = unlock_org_root(&org_root.recovery_kit, passphrase, shares)?;
+    let root_kp = unlock_org_root(&recovery_kit, passphrase, shares)?;
     let mut next_auth = current.authoritative.clone();
     next_auth.revision += 1;
     next_auth.governance.ha_mode = HaMode::Ha;
@@ -367,6 +403,7 @@ pub struct ControllerAddOpts {
     pub node_endpoint: Option<String>,
     pub ssh: SshTarget,
     pub stage_bins: Option<PathBuf>,
+    pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
     pub shares: Vec<String>,
 }
@@ -376,7 +413,8 @@ pub struct ControllerAddOpts {
 pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
     let ctx = load_active_context(opts.org.as_deref())?;
     let org_name = ctx.meta.org_name.clone();
-    let org_root = load_local_org_root(Some(&org_name))?;
+    let (org_root, _) =
+        load_org_root_or_kit(opts.kit.as_deref(), Some(&org_name))?;
     let mut client = CluClient::connect(ctx, opts.endpoint).await?;
 
     let current: GlobalManifest = client.get_json("/v1/manifest").await?;
@@ -577,16 +615,17 @@ pub async fn cmd_controller_revoke(
     org: Option<&str>,
     endpoint: Option<String>,
     node_id: &NodeId,
+    kit_path: Option<&Path>,
     passphrase: Option<String>,
     shares: &[String],
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let org_name = ctx.meta.org_name.clone();
-    let org_root = load_local_org_root(Some(&org_name))?;
+    let recovery_kit = load_recovery_kit(kit_path, Some(&org_name))?;
     let mut client = CluClient::connect(ctx, endpoint).await?;
 
     let current: GlobalManifest = client.get_json("/v1/manifest").await?;
-    let root_kp = unlock_org_root(&org_root.recovery_kit, passphrase, shares)?;
+    let root_kp = unlock_org_root(&recovery_kit, passphrase, shares)?;
     let mut next_auth = current.authoritative.clone();
     next_auth.revision += 1;
     for entry in &mut next_auth.identity_cas {
@@ -711,18 +750,32 @@ pub async fn cmd_recovery_admin_cert(
     org: Option<&str>,
     username: Option<&str>,
     endpoint: Option<String>,
+    kit_path: Option<&Path>,
     passphrase: Option<String>,
     shares: &[String],
 ) -> Result<()> {
-    let org_root = load_local_org_root(org)?;
-    let root_kp = unlock_org_root(&org_root.recovery_kit, passphrase, shares)?;
-    let admin_user = username.unwrap_or(&org_root.config.admin_username);
-    let (csr_pem, key_pem) = generate_p384_csr(admin_user, &[], &[])?;
+    let local_root = load_org_root_or_kit(None, org).ok().map(|(r, _)| r);
+    let recovery_kit = load_recovery_kit(kit_path, org)?;
+    let root_kp = unlock_org_root(&recovery_kit, passphrase, shares)?;
+
+    let existing_ctx = load_active_context(Some(&recovery_kit.org_name)).ok();
+    let admin_user = username
+        .map(str::to_string)
+        .or_else(|| existing_ctx.as_ref().map(|c| c.meta.username.clone()))
+        .or_else(|| {
+            local_root.as_ref().map(|r| r.config.admin_username.clone())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not determine admin username; pass `--username <user>`"
+            )
+        })?;
+    let (csr_pem, key_pem) = generate_p384_csr(&admin_user, &[], &[])?;
 
     let nonce_bytes: [u8; 24] = rand::rng().random();
     let payload = AdminRecoveryPayload {
-        org_id: org_root.org_id.clone(),
-        username: admin_user.to_string(),
+        org_id: recovery_kit.org_id.clone(),
+        username: admin_user.clone(),
         csr_pem,
         nonce: hex::encode(nonce_bytes),
         issued_at: Utc::now(),
@@ -732,45 +785,23 @@ pub async fn cmd_recovery_admin_cert(
     msg.extend_from_slice(payload_json.as_bytes());
     let signature = sign_dual_cms(
         &msg,
-        &[(&root_kp, org_root.root_ca_cert_pem.as_str())],
+        &[(&root_kp, recovery_kit.root_ca_cert_pem.as_str())],
     )?;
     let req = AdminRecoveryRequest {
         payload_json,
         signature,
     };
 
-    let existing_ctx =
-        load_active_context(Some(&org_root.config.org_name)).ok();
     let ca_pem = existing_ctx.as_ref().map_or_else(
-        || org_root.root_ca_cert_pem.clone(),
+        || recovery_kit.root_ca_cert_pem.clone(),
         |c| c.manifest.ca_bundle_pem(),
     );
-    let mut endpoints = Vec::new();
-    if let Some(ep) = &endpoint {
-        endpoints.push(ep.trim_end_matches('/').to_string());
-    }
-    if let Some(ctx) = &existing_ctx {
-        for ep in &ctx.manifest.bootstrap_cache.cluster0_endpoints {
-            let clean = ep.trim_end_matches('/').to_string();
-            if !endpoints.contains(&clean) {
-                endpoints.push(clean);
-            }
-        }
-    }
-    if endpoints.is_empty() {
-        let wg_ip = org_root.config.node0_wireguard_ip()?;
-        endpoints.push(format!(
-            "https://{wg_ip}:{}",
-            org_root.config.network.api_port
-        ));
-        if org_root.config.network.expose_external_api {
-            endpoints.push(format!(
-                "https://{}:{}",
-                org_root.config.node0.endpoint,
-                org_root.config.network.api_port
-            ));
-        }
-    }
+    let endpoints = collect_admin_recovery_endpoints(
+        endpoint.as_deref(),
+        existing_ctx.as_ref(),
+        local_root.as_ref(),
+        &recovery_kit.org_name,
+    )?;
 
     let client = build_pinned_client(&ca_pem)?;
     let mut last_err = String::new();
@@ -799,7 +830,7 @@ pub async fn cmd_recovery_admin_cert(
         &resp.manifest,
         &resp.cert,
         &key_pem,
-        admin_user,
+        &admin_user,
         Role::OrgAdmin,
         &resp.k8s_namespace,
         endpoint,
@@ -811,6 +842,51 @@ pub async fn cmd_recovery_admin_cert(
     );
     println!("Updated context: {}", ctx_dir.display());
     Ok(())
+}
+
+fn collect_admin_recovery_endpoints(
+    endpoint: Option<&str>,
+    existing_ctx: Option<&crate::context::LoadedContext>,
+    local_root: Option<&LocalOrgRoot>,
+    org_name: &str,
+) -> Result<Vec<String>> {
+    let mut endpoints = Vec::new();
+    if let Some(ep) = endpoint {
+        endpoints.push(ep.trim_end_matches('/').to_string());
+    }
+    if let Some(ctx) = existing_ctx {
+        for ep in &ctx.manifest.bootstrap_cache.cluster0_endpoints {
+            let clean = ep.trim_end_matches('/').to_string();
+            if !endpoints.contains(&clean) {
+                endpoints.push(clean);
+            }
+        }
+    }
+    if endpoints.is_empty() {
+        if let Some(org_root) = local_root {
+            let wg_ip = org_root.config.node0_wireguard_ip()?;
+            endpoints.push(format!(
+                "https://{wg_ip}:{}",
+                org_root.config.network.api_port
+            ));
+            if org_root.config.network.expose_external_api
+                && !org_root.config.node0.endpoint.is_empty()
+            {
+                endpoints.push(format!(
+                    "https://{}:{}",
+                    org_root.config.node0.endpoint,
+                    org_root.config.network.api_port
+                ));
+            }
+        }
+    }
+    if endpoints.is_empty() {
+        bail!(
+            "no Cluster 0 endpoint known for `{org_name}`; pass \
+             `--endpoint https://<host>:8443`"
+        );
+    }
+    Ok(endpoints)
 }
 
 fn resolve_controller_endpoint(

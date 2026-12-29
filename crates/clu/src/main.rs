@@ -101,6 +101,11 @@ enum Command {
         #[arg(long)]
         stage_bins: Option<PathBuf>,
 
+        /// Path to an offline recovery kit (or `.root.json`) when the Org Root
+        /// is not stored in `~/.config/ucloud/roots/`.
+        #[arg(long)]
+        kit: Option<PathBuf>,
+
         /// Org Root passphrase (prefer UCLOUD_RECOVERY_PASSPHRASE or prompt).
         #[arg(long)]
         passphrase: Option<String>,
@@ -199,6 +204,9 @@ enum ManifestCmd {
 enum ClusterCmd {
     /// Permanently switch Cluster 0 from single-node to HA mode (one-way).
     EnableHa {
+        /// Offline recovery kit path (optional if Org Root is stored locally).
+        #[arg(long)]
+        kit: Option<PathBuf>,
         #[arg(long)]
         passphrase: Option<String>,
         #[arg(long = "share")]
@@ -249,10 +257,25 @@ enum RecoveryCmd {
         /// Target org-admin username (defaults to the founding admin).
         #[arg(long)]
         username: Option<String>,
+        /// Offline recovery kit path (optional if Org Root is stored locally).
+        #[arg(long)]
+        kit: Option<PathBuf>,
         #[arg(long)]
         passphrase: Option<String>,
         #[arg(long = "share")]
         shares: Vec<String>,
+    },
+    /// Securely wipe lingering plaintext `paper-backup.txt` and Shamir share
+    /// files after verifying an offline backup (optionally removing the local
+    /// encrypted root file for offline-only custody).
+    Cleanup {
+        /// Skip confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Also remove `~/.config/ucloud/roots/<org>.root.json` so governance
+        /// ceremonies require passing `--kit <offline-path>`.
+        #[arg(long)]
+        remove_local_root: bool,
     },
 }
 
@@ -386,6 +409,9 @@ enum NodeCmd {
         stage_bins: Option<PathBuf>,
         #[arg(long)]
         binary_base_url: Option<String>,
+        /// Offline recovery kit path (for controller ceremonies when root is offline).
+        #[arg(long)]
+        kit: Option<PathBuf>,
         #[arg(long)]
         passphrase: Option<String>,
         #[arg(long = "share")]
@@ -407,6 +433,9 @@ enum NodeCmd {
     /// Revoke a node (workers directly; controllers via Org-Root CA revocation).
     Revoke {
         node_id: String,
+        /// Offline recovery kit path (for controller revocations when root is offline).
+        #[arg(long)]
+        kit: Option<PathBuf>,
         #[arg(long)]
         passphrase: Option<String>,
         #[arg(long = "share")]
@@ -494,6 +523,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             hostname,
             node_endpoint,
             stage_bins,
+            kit,
             passphrase,
             shares,
         } => ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
@@ -506,6 +536,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             hostname_override: hostname,
             node_endpoint,
             stage_bins,
+            kit,
             passphrase,
             shares,
             endpoint_override: cli.endpoint,
@@ -561,12 +592,18 @@ async fn dispatch_cluster(
 ) -> Result<()> {
     match action {
         ClusterCmd::EnableHa {
+            kit,
             passphrase,
             shares,
             yes,
         } => {
             ceremony::cmd_cluster_enable_ha(
-                org, endpoint, passphrase, &shares, yes,
+                org,
+                endpoint,
+                kit.as_deref(),
+                passphrase,
+                &shares,
+                yes,
             )
             .await
         }
@@ -618,6 +655,7 @@ async fn dispatch_recovery(
         ),
         RecoveryCmd::AdminCert {
             username,
+            kit,
             passphrase,
             shares,
         } => {
@@ -625,11 +663,16 @@ async fn dispatch_recovery(
                 org,
                 username.as_deref(),
                 endpoint,
+                kit.as_deref(),
                 passphrase,
                 &shares,
             )
             .await
         }
+        RecoveryCmd::Cleanup {
+            yes,
+            remove_local_root,
+        } => commands::cmd_recovery_cleanup(org, yes, remove_local_root),
     }
 }
 
@@ -704,6 +747,7 @@ async fn dispatch_node(
             ssh_key,
             stage_bins,
             binary_base_url,
+            kit,
             passphrase,
             shares,
         } => {
@@ -720,6 +764,7 @@ async fn dispatch_node(
                 ssh_key,
                 stage_bins_dir: stage_bins,
                 binary_base_url,
+                kit,
                 passphrase,
                 shares,
             })
@@ -744,6 +789,7 @@ async fn dispatch_node(
         }
         NodeCmd::Revoke {
             node_id,
+            kit,
             passphrase,
             shares,
         } => {
@@ -751,6 +797,7 @@ async fn dispatch_node(
                 org.as_deref(),
                 endpoint,
                 &node_id,
+                kit.as_deref(),
                 passphrase,
                 &shares,
             )
