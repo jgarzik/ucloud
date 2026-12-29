@@ -16,8 +16,8 @@ use ucloud_api::{
 };
 use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
 use ucloud_core::{
-    ClusterConfig, ClusterId, HaMode, NetworkId, NodeId, OrgId, PrincipalId,
-    Role, WireGuardPeer,
+    ClusterConfig, ClusterId, HaMode, NetworkId, NodeId, NodeRecord, NodeRole,
+    OrgId, PrincipalId, Role, WireGuardPeer,
 };
 use ucloud_manifest::{
     AuthoritativeSection, BootstrapCacheSection, ClusterDirectoryEntry,
@@ -30,8 +30,9 @@ use ucloud_pki::{
 };
 
 use crate::ansible::{
-    resolve_stage_bins_dir, run_stage2_controller_finish,
-    run_stage2_controller_prep, SshTarget,
+    remote_controller_already_initialized, resolve_stage_bins_dir,
+    run_stage2_controller_finish, run_stage2_controller_prep,
+    ssh_check_reachable, SshTarget,
 };
 use crate::client::CluClient;
 use crate::context::{load_active_context, save_context, write_mode};
@@ -58,12 +59,14 @@ pub struct BootstrapCeremonyOpts {
 /// one-unlock multi-controller `--ha-peers` expansion and `--connect`).
 ///
 /// Zero controller CA private keys or admin private keys cross the wire.
+/// Refuses to overwrite an already-initialized primary controller (or safely
+/// resumes HA peer expansion when re-run with `--ha-peers`).
 pub async fn cmd_bootstrap_ceremony(
     opts: BootstrapCeremonyOpts,
 ) -> Result<()> {
-    let (mut org_root, from_local_store) =
+    let (org_root, _) =
         load_org_root_or_kit(opts.kit.as_deref(), opts.org.as_deref())?;
-    let cfg = resolve_bootstrap_config(&org_root.config, &opts);
+    let cfg = resolve_bootstrap_config(&org_root.config, &opts)?;
     if cfg.node0.endpoint.trim().is_empty() {
         bail!(
             "could not determine Node 0 external IP/hostname; pass \
@@ -71,26 +74,59 @@ pub async fn cmd_bootstrap_ceremony(
         );
     }
     let parsed_peers =
-        parse_ha_peer_specs(&opts.ha_peers, &cfg.node0.hostname)?;
-    let root_kp = unlock_org_root(
-        &org_root.recovery_kit,
-        opts.passphrase,
-        &opts.shares,
-    )?;
+        parse_ha_peer_specs(&opts.ha_peers, &cfg.node0.hostname, &opts.ssh)?;
     let bins_dir = resolve_stage_bins_dir(
         opts.stage_bins.as_deref(),
         &["clud", "ucloud-ctl"],
     )?;
 
-    let (node0_wg_ip, ctx_dir) = bootstrap_primary_node(
-        &mut org_root,
-        from_local_store,
-        &cfg,
-        &root_kp,
-        &bins_dir,
-        &opts.ssh,
-        opts.endpoint_override.clone(),
+    // Pre-flight SSH reachability to primary and every HA peer before
+    // unlocking the Org Root or mutating node1.
+    preflight_bootstrap_ssh(&opts.ssh, &parsed_peers)?;
+
+    let primary_already_up = remote_controller_already_initialized(&opts.ssh)?;
+    let root_kp = unlock_org_root(
+        &org_root.recovery_kit,
+        opts.passphrase,
+        &opts.shares,
     )?;
+
+    let (node0_wg_ip, ctx_dir) = if primary_already_up {
+        if parsed_peers.is_empty() {
+            bail!(
+                "controller `{}` ({}) is already initialized; refusing to \
+                 re-run genesis over a live controller (add secondary \
+                 controllers with `clu node add <host> --role controller \
+                 --ssh ...`)",
+                cfg.node0.hostname,
+                opts.ssh.target
+            );
+        }
+        let existing =
+            load_active_context(Some(&cfg.org_name)).with_context(|| {
+                format!(
+                    "controller `{}` ({}) is already initialized, but no \
+                     local admin context exists for `{}`; recover admin \
+                     credentials with `clu recovery admin-cert` first",
+                    cfg.node0.hostname, opts.ssh.target, cfg.org_name
+                )
+            })?;
+        println!(
+            "Primary controller `{}` ({}) is already bootstrapped; resuming \
+             HA expansion for remaining peer(s)...",
+            cfg.node0.hostname, opts.ssh.target
+        );
+        (cfg.node0_wireguard_ip()?, existing.dir)
+    } else {
+        bootstrap_primary_node(
+            &org_root,
+            &cfg,
+            &root_kp,
+            &bins_dir,
+            &opts.ssh,
+            opts.endpoint_override.clone(),
+        )?
+    };
 
     if !parsed_peers.is_empty() {
         bootstrap_ha_peers(
@@ -102,7 +138,16 @@ pub async fn cmd_bootstrap_ceremony(
             opts.endpoint_override.clone(),
             &parsed_peers,
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "HA peer expansion failed (primary controller `{}` is \
+                 already running; re-run this command to resume remaining \
+                 peers, or add them individually with `clu --org {} node add \
+                 <host> --role controller --ssh ...`)",
+                cfg.node0.hostname, cfg.org_name
+            )
+        })?;
     }
 
     let mode = if parsed_peers.is_empty() {
@@ -122,9 +167,24 @@ pub async fn cmd_bootstrap_ceremony(
     .await
 }
 
+fn preflight_bootstrap_ssh(
+    primary: &SshTarget,
+    peers: &[(String, String)],
+) -> Result<()> {
+    ssh_check_reachable(primary)?;
+    for (_, peer_target) in peers {
+        let peer_ssh = SshTarget {
+            target: peer_target.clone(),
+            port: primary.port,
+            ssh_key: primary.ssh_key.clone(),
+        };
+        ssh_check_reachable(&peer_ssh)?;
+    }
+    Ok(())
+}
+
 fn bootstrap_primary_node(
-    org_root: &mut LocalOrgRoot,
-    from_local_store: bool,
+    org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
     root_kp: &DualRootKeypair,
     bins_dir: &Path,
@@ -191,10 +251,6 @@ fn bootstrap_primary_node(
         endpoint_override,
         true,
     )?;
-    if from_local_store && org_root.config != *cfg {
-        org_root.config = cfg.clone();
-        let _ = save_local_org_root(org_root, true);
-    }
     Ok((node0_wg_ip, ctx_dir))
 }
 
@@ -242,15 +298,22 @@ async fn finish_bootstrap_summary(
 }
 
 /// Parses `--ha-peers` entries of the form `user@host` (auto-named `node2`,
-/// `node3`, ...) or `hostname=user@host`, rejecting duplicate hostnames or
-/// collisions with the primary controller hostname.
+/// `node3`, ...) or `hostname=user@host`, rejecting duplicate hostnames and
+/// duplicate SSH `(host, port)` targets (including the primary controller).
 pub fn parse_ha_peer_specs(
     raw: &[String],
     primary_hostname: &str,
+    primary_ssh: &SshTarget,
 ) -> Result<Vec<(String, String)>> {
     let mut peers = Vec::new();
     let mut seen_hosts = std::collections::BTreeSet::new();
+    let mut seen_endpoints = std::collections::BTreeSet::new();
     seen_hosts.insert(primary_hostname.to_string());
+    seen_endpoints.insert((
+        extract_ssh_host(&primary_ssh.target).to_ascii_lowercase(),
+        primary_ssh.port,
+    ));
+
     for (idx, item) in raw.iter().enumerate() {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -270,6 +333,17 @@ pub fn parse_ha_peer_specs(
         }
         if ssh_target.is_empty() {
             bail!("empty SSH target in `--ha-peers` entry `{item}`");
+        }
+        let norm_host = extract_ssh_host(&ssh_target).to_ascii_lowercase();
+        if norm_host.is_empty() {
+            bail!("empty SSH host in `--ha-peers` entry `{item}`");
+        }
+        if !seen_endpoints.insert((norm_host.clone(), primary_ssh.port)) {
+            bail!(
+                "duplicate SSH host `{norm_host}` (port {}) in `--ha-peers` \
+                 (matches primary `--ssh` or another peer)",
+                primary_ssh.port
+            );
         }
         peers.push((hostname, ssh_target));
     }
@@ -291,28 +365,7 @@ async fn bootstrap_ha_peers(
     );
     let ctx = load_active_context(Some(&cfg.org_name))?;
     let mut client = CluClient::connect(ctx, endpoint_override).await?;
-
-    // Wait briefly for primary `ucloud-ctl` to finish binding after Stage 2b.
-    let mut current: Option<GlobalManifest> = None;
-    let mut last_err = String::new();
-    for _ in 0..15 {
-        match client.get_json::<GlobalManifest>("/v1/manifest").await {
-            Ok(m) => {
-                current = Some(m);
-                break;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        }
-    }
-    let mut current = current.ok_or_else(|| {
-        anyhow::anyhow!(
-            "primary controller did not become reachable for HA expansion: \
-             {last_err}"
-        )
-    })?;
+    let mut current = wait_for_primary_manifest(&client).await?;
 
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         let mut next_auth = current.authoritative.clone();
@@ -333,7 +386,22 @@ async fn bootstrap_ha_peers(
         current = updated;
     }
 
+    let existing_controllers: std::collections::BTreeSet<String> = client
+        .get_json::<Vec<NodeRecord>>("/v1/nodes")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.role == NodeRole::Controller)
+        .map(|n| n.hostname)
+        .collect();
+
     for (hostname, ssh_target) in peers {
+        if existing_controllers.contains(hostname) {
+            println!(
+                "HA controller `{hostname}` is already registered in Cluster 0; skipping."
+            );
+            continue;
+        }
         let peer_ssh = SshTarget {
             target: ssh_target.clone(),
             port: base_ssh.port,
@@ -389,6 +457,25 @@ async fn bootstrap_ha_peers(
     Ok(())
 }
 
+async fn wait_for_primary_manifest(
+    client: &CluClient,
+) -> Result<GlobalManifest> {
+    let mut last_err = String::new();
+    for _ in 0..15 {
+        match client.get_json::<GlobalManifest>("/v1/manifest").await {
+            Ok(m) => return Ok(m),
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+    bail!(
+        "primary controller did not become reachable for HA expansion: \
+         {last_err}"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_genesis_apply_payload(
     org_root: &LocalOrgRoot,
@@ -427,24 +514,40 @@ fn build_genesis_apply_payload(
 fn resolve_bootstrap_config(
     base: &ClusterConfig,
     opts: &BootstrapCeremonyOpts,
-) -> ClusterConfig {
+) -> Result<ClusterConfig> {
     let mut cfg = base.clone();
     if let Some(h) = &opts.hostname_override {
         cfg.node0.hostname.clone_from(h);
     }
     if let Some(ep) = &opts.node_endpoint {
         cfg.node0.endpoint = strip_port(ep).to_string();
-    } else {
-        let ext_host = extract_ssh_host(&opts.ssh.target);
-        let adopt_ssh_host = cfg.node0.endpoint.is_empty()
-            || (cfg.node0.endpoint == "192.168.77.10"
-                && ext_host != "127.0.0.1"
-                && ext_host != "localhost");
-        if !ext_host.is_empty() && adopt_ssh_host {
+        return Ok(cfg);
+    }
+    let ext_host = extract_ssh_host(&opts.ssh.target);
+    let is_loopback = ext_host.eq_ignore_ascii_case("localhost")
+        || ext_host == "127.0.0.1"
+        || ext_host == "::1"
+        || ext_host == "[::1]";
+    let is_placeholder =
+        cfg.node0.endpoint.is_empty() || cfg.node0.endpoint == "192.168.77.10";
+
+    if is_placeholder {
+        if !ext_host.is_empty() && !is_loopback {
             cfg.node0.endpoint = ext_host;
         }
+    } else if !ext_host.is_empty()
+        && !is_loopback
+        && !cfg.node0.endpoint.eq_ignore_ascii_case(&ext_host)
+    {
+        bail!(
+            "configured node0.endpoint `{}` differs from SSH host `{ext_host}`; \
+             pass `--node-endpoint {ext_host}` (or `--node-endpoint {}`) \
+             explicitly to confirm which address to advertise in the manifest",
+            cfg.node0.endpoint,
+            cfg.node0.endpoint
+        );
     }
-    cfg
+    Ok(cfg)
 }
 
 fn sign_controller_sub_cas(
@@ -1152,11 +1255,16 @@ mod tests {
 
     #[test]
     fn parses_ha_peer_specs_with_default_and_explicit_hostnames() {
+        let primary = SshTarget {
+            target: "ubuntu@203.0.113.10".to_string(),
+            port: 22,
+            ssh_key: None,
+        };
         let specs = vec![
             "ubuntu@203.0.113.11".to_string(),
             "ctrl-c=ubuntu@203.0.113.12".to_string(),
         ];
-        let parsed = parse_ha_peer_specs(&specs, "node1").unwrap();
+        let parsed = parse_ha_peer_specs(&specs, "node1", &primary).unwrap();
         assert_eq!(
             parsed,
             vec![
@@ -1166,15 +1274,75 @@ mod tests {
         );
 
         let bad = vec!["BAD_HOST=ubuntu@203.0.113.13".to_string()];
-        assert!(parse_ha_peer_specs(&bad, "node1").is_err());
+        assert!(parse_ha_peer_specs(&bad, "node1", &primary).is_err());
 
         let dup_primary = vec!["node1=ubuntu@203.0.113.11".to_string()];
-        assert!(parse_ha_peer_specs(&dup_primary, "node1").is_err());
+        assert!(parse_ha_peer_specs(&dup_primary, "node1", &primary).is_err());
 
         let dup_peer = vec![
             "ctrl-b=ubuntu@203.0.113.11".to_string(),
             "ctrl-b=ubuntu@203.0.113.12".to_string(),
         ];
-        assert!(parse_ha_peer_specs(&dup_peer, "node1").is_err());
+        assert!(parse_ha_peer_specs(&dup_peer, "node1", &primary).is_err());
+
+        // Reject peer targeting primary's own host or duplicating another peer's host.
+        let same_as_primary = vec!["ubuntu@203.0.113.10".to_string()];
+        assert!(
+            parse_ha_peer_specs(&same_as_primary, "node1", &primary).is_err()
+        );
+
+        let dup_ssh_host = vec![
+            "ubuntu@203.0.113.11".to_string(),
+            "root@203.0.113.11".to_string(),
+        ];
+        assert!(parse_ha_peer_specs(&dup_ssh_host, "node1", &primary).is_err());
+    }
+
+    #[test]
+    fn resolve_bootstrap_config_excludes_loopback_and_rejects_mismatched_endpoint(
+    ) {
+        let base_empty = ClusterConfig::with_defaults("acme", "alice", "");
+        let loopback_opts = BootstrapCeremonyOpts {
+            org: Some("acme".to_string()),
+            ssh: SshTarget {
+                target: "ubuntu@127.0.0.1".to_string(),
+                port: 2222,
+                ssh_key: None,
+            },
+            hostname_override: None,
+            node_endpoint: None,
+            ha_peers: Vec::new(),
+            connect: false,
+            stage_bins: None,
+            kit: None,
+            passphrase: None,
+            shares: Vec::new(),
+            endpoint_override: None,
+        };
+        let resolved =
+            resolve_bootstrap_config(&base_empty, &loopback_opts).unwrap();
+        assert_eq!(resolved.node0.endpoint, "");
+
+        let base_explicit =
+            ClusterConfig::with_defaults("acme", "alice", "203.0.113.10");
+        let new_host_opts = BootstrapCeremonyOpts {
+            ssh: SshTarget {
+                target: "ubuntu@203.0.113.99".to_string(),
+                port: 22,
+                ssh_key: None,
+            },
+            ..loopback_opts
+        };
+        assert!(
+            resolve_bootstrap_config(&base_explicit, &new_host_opts).is_err()
+        );
+
+        let override_opts = BootstrapCeremonyOpts {
+            node_endpoint: Some("203.0.113.99".to_string()),
+            ..new_host_opts
+        };
+        let ok =
+            resolve_bootstrap_config(&base_explicit, &override_opts).unwrap();
+        assert_eq!(ok.node0.endpoint, "203.0.113.99");
     }
 }

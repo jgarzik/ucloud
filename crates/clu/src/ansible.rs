@@ -93,8 +93,9 @@ pub fn find_stage_bins_in_dirs(
 
 /// Ensures Stage 1 host prerequisites (`ansible-core`, `wireguard-tools`,
 /// `nftables`, `curl`, `ca-certificates`, `unattended-upgrades`, `jq`) are
-/// installed on a plain Ubuntu 24.04 LTS host. Instant no-op when Stage 1
-/// `cloud-init.yaml` was already applied.
+/// installed on a plain Ubuntu 24.04 LTS host. Waits for `cloud-init` and dpkg
+/// locks to avoid races on freshly booted VMs; instant no-op when already
+/// installed.
 pub fn ensure_stage1_prereqs(ssh: &SshTarget) -> Result<()> {
     let cmd = "if ! command -v ansible-playbook >/dev/null 2>&1 \
         || ! command -v wg >/dev/null 2>&1 \
@@ -102,12 +103,56 @@ pub fn ensure_stage1_prereqs(ssh: &SshTarget) -> Result<()> {
         || ! command -v jq >/dev/null 2>&1 \
         || ! command -v curl >/dev/null 2>&1; then \
         echo 'Installing missing Stage 1 packages on Ubuntu host...' >&2 && \
-        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        (command -v cloud-init >/dev/null 2>&1 && sudo cloud-init status --wait >/dev/null 2>&1 || true) && \
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq && \
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
           ansible-core curl ca-certificates wireguard-tools nftables \
           unattended-upgrades jq; \
         fi";
     ssh_run(ssh, cmd).context("installing Stage 1 host prerequisites over SSH")
+}
+
+/// Verifies SSH connectivity to `ssh` with a bounded timeout before mutating
+/// any controller host.
+pub fn ssh_check_reachable(ssh: &SshTarget) -> Result<()> {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        &ssh.port.to_string(),
+    ]);
+    apply_ssh_host_opts(&mut cmd);
+    if let Some(key) = &ssh.ssh_key {
+        cmd.arg("-i").arg(key);
+    }
+    cmd.arg(&ssh.target).arg("true");
+    let status = cmd.status().with_context(|| {
+        format!("checking SSH reachability to {}", ssh.target)
+    })?;
+    if !status.success() {
+        bail!(
+            "SSH preflight check failed for {} (port {}); verify SSH access \
+             before bootstrapping",
+            ssh.target,
+            ssh.port
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when `ssh` already hosts an initialized Cluster 0 controller
+/// (`/etc/ucloud/manifest.json` exists or `ucloud-ctl.service` is active).
+pub fn remote_controller_already_initialized(ssh: &SshTarget) -> Result<bool> {
+    let out = ssh_run_capture(
+        ssh,
+        "if sudo test -f /etc/ucloud/manifest.json \
+            || systemctl is-active --quiet ucloud-ctl.service 2>/dev/null; \
+         then echo yes; else echo no; fi",
+    )?;
+    Ok(out.trim() == "yes")
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String> {

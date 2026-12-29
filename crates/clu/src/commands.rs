@@ -751,10 +751,25 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             port: opts.ssh_port,
             ssh_key: opts.ssh_key.clone(),
         };
-        if let Ok(bins_dir) =
-            resolve_stage_bins_dir(opts.stage_bins_dir.as_deref(), &["clud"])
-        {
-            run_stage2_worker(&ssh, &bins_dir, &resp.join_bundle)?;
+        // When `--binary-base-url` is specified without explicit `--stage-bins`,
+        // always run the pull-join script so cross-architecture downloads are
+        // never silently overridden by a local workstation `clud` binary.
+        let use_local_bins =
+            opts.stage_bins_dir.is_some() || src.base_url.is_none();
+        if use_local_bins {
+            if let Ok(bins_dir) = resolve_stage_bins_dir(
+                opts.stage_bins_dir.as_deref(),
+                &["clud"],
+            ) {
+                run_stage2_worker(&ssh, &bins_dir, &resp.join_bundle)?;
+            } else {
+                run_remote_script(
+                    ssh_target,
+                    opts.ssh_port,
+                    opts.ssh_key.as_deref(),
+                    &join_script,
+                )?;
+            }
         } else {
             run_remote_script(
                 ssh_target,
