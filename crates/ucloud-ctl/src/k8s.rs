@@ -176,6 +176,7 @@ pub async fn revoke_user_k8s_access(
             "delete",
             "clusterrolebinding",
             &format!("ucloud-admin-{}", principal.username),
+            &format!("ucloud-viewer-{}", principal.username),
             "--ignore-not-found",
             "--request-timeout=15s",
         ])
@@ -383,6 +384,77 @@ pub fn render_kubeconfig_yaml(
     )
 }
 
+pub const CLUSTER_VIEWER_ROLE_NAME: &str = "ucloud-cluster-viewer";
+
+/// Renders the standing read-only `ClusterRole/ucloud-cluster-viewer`.
+///
+/// Grants read-only cluster observability (nodes, namespaces, pods, logs,
+/// events, deployments, metrics, cert-manager status) so operators and
+/// admin-eligible humans can monitor cluster health without elevating.
+/// Explicitly excludes `secrets`, `pods/exec`, `pods/attach`,
+/// `pods/portforward`, and all mutating verbs.
+pub fn render_cluster_viewer_role_yaml() -> &'static str {
+    concat!(
+        "apiVersion: rbac.authorization.k8s.io/v1\n",
+        "kind: ClusterRole\n",
+        "metadata:\n",
+        "  name: ucloud-cluster-viewer\n",
+        "rules:\n",
+        "  - apiGroups: [\"\"]\n",
+        "    resources:\n",
+        "      - nodes\n",
+        "      - namespaces\n",
+        "      - pods\n",
+        "      - pods/log\n",
+        "      - pods/status\n",
+        "      - services\n",
+        "      - endpoints\n",
+        "      - events\n",
+        "      - configmaps\n",
+        "      - persistentvolumes\n",
+        "      - persistentvolumeclaims\n",
+        "      - resourcequotas\n",
+        "      - limitranges\n",
+        "      - replicationcontrollers\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"apps\"]\n",
+        "    resources:\n",
+        "      - deployments\n",
+        "      - daemonsets\n",
+        "      - replicasets\n",
+        "      - statefulsets\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"batch\"]\n",
+        "    resources: [\"jobs\", \"cronjobs\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"networking.k8s.io\"]\n",
+        "    resources: [\"ingresses\", \"networkpolicies\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"autoscaling\"]\n",
+        "    resources: [\"horizontalpodautoscalers\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"policy\"]\n",
+        "    resources: [\"poddisruptionbudgets\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"discovery.k8s.io\"]\n",
+        "    resources: [\"endpointslices\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"metrics.k8s.io\"]\n",
+        "    resources: [\"nodes\", \"pods\"]\n",
+        "    verbs: [\"get\", \"list\"]\n",
+        "  - apiGroups: [\"cert-manager.io\"]\n",
+        "    resources:\n",
+        "      - certificates\n",
+        "      - certificaterequests\n",
+        "      - issuers\n",
+        "      - clusterissuers\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"storage.k8s.io\"]\n",
+        "    resources: [\"storageclasses\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
+    )
+}
+
 pub fn render_user_k8s_yaml(
     principal: &PrincipalRecord,
     quotas: &UserQuotaDefaults,
@@ -464,6 +536,46 @@ pub fn render_user_k8s_yaml(
         pods = quotas.max_pods,
     );
 
+    append_user_cluster_bindings(&mut yaml, principal);
+    yaml
+}
+
+fn append_user_cluster_bindings(
+    yaml: &mut String,
+    principal: &PrincipalRecord,
+) {
+    let user = &principal.username;
+    let ns = &principal.k8s_namespace;
+    if matches!(
+        principal.role,
+        Role::OrgAdmin | Role::ClusterAdmin | Role::Operator
+    ) {
+        let _ = write!(
+            yaml,
+            concat!(
+                "---\n",
+                "{viewer_role}",
+                "---\n",
+                "apiVersion: rbac.authorization.k8s.io/v1\n",
+                "kind: ClusterRoleBinding\n",
+                "metadata:\n",
+                "  name: ucloud-viewer-{user}\n",
+                "subjects:\n",
+                "  - kind: ServiceAccount\n",
+                "    name: ucloud-user\n",
+                "    namespace: {ns}\n",
+                "roleRef:\n",
+                "  kind: ClusterRole\n",
+                "  name: {viewer_role_name}\n",
+                "  apiGroup: rbac.authorization.k8s.io\n",
+            ),
+            viewer_role = render_cluster_viewer_role_yaml(),
+            viewer_role_name = CLUSTER_VIEWER_ROLE_NAME,
+            user = user,
+            ns = ns,
+        );
+    }
+
     if matches!(principal.role, Role::OrgAdmin | Role::ClusterAdmin) {
         let _ = write!(
             yaml,
@@ -486,7 +598,6 @@ pub fn render_user_k8s_yaml(
             ns = ns,
         );
     }
-    yaml
 }
 
 async fn apply_yaml(kubeconfig: &Path, yaml: &str) -> Result<(), String> {
@@ -553,9 +664,62 @@ mod tests {
         let admin_yaml =
             render_user_k8s_yaml(&admin, &UserQuotaDefaults::default());
         assert!(admin_yaml.contains("kind: ClusterRoleBinding\n"));
+        assert!(admin_yaml.contains("  name: ucloud-viewer-alice\n"));
         assert!(admin_yaml.contains("  name: ucloud-admin-alice\n"));
         assert!(admin_yaml.contains("kind: LimitRange\n"));
         assert!(admin_yaml.contains("  name: ucloud-default-limits\n"));
+    }
+
+    #[test]
+    fn cluster_viewer_role_is_strictly_read_only_and_scoped_by_role() {
+        let role_yaml = render_cluster_viewer_role_yaml();
+        assert!(role_yaml.contains("name: ucloud-cluster-viewer"));
+        assert!(role_yaml.contains("metrics.k8s.io"));
+        assert!(role_yaml.contains("pods/log"));
+        assert!(role_yaml.contains("events"));
+        for forbidden in [
+            "secrets",
+            "pods/exec",
+            "pods/attach",
+            "pods/portforward",
+            "create",
+            "update",
+            "patch",
+            "delete",
+            "impersonate",
+        ] {
+            assert!(
+                !role_yaml.contains(forbidden),
+                "ucloud-cluster-viewer must not grant `{forbidden}`"
+            );
+        }
+
+        let make = |username: &str, role: Role| PrincipalRecord {
+            principal_id: PrincipalId::new(),
+            username: username.to_string(),
+            email: None,
+            kind: PrincipalKind::Human,
+            role,
+            k8s_namespace: format!("u-{username}"),
+            constraints: PolicyConstraints::default(),
+            revoked: false,
+            created_at: Utc::now(),
+            revoked_at: None,
+        };
+
+        let op_yaml = render_user_k8s_yaml(
+            &make("op1", Role::Operator),
+            &UserQuotaDefaults::default(),
+        );
+        assert!(op_yaml.contains("  name: ucloud-viewer-op1\n"));
+        assert!(!op_yaml.contains("ucloud-admin-op1"));
+
+        let viewer_yaml = render_user_k8s_yaml(
+            &make("v1", Role::Viewer),
+            &UserQuotaDefaults::default(),
+        );
+        assert!(!viewer_yaml.contains("ucloud-viewer-v1"));
+        assert!(!viewer_yaml.contains("kind: ClusterRoleBinding"));
     }
 
     #[test]
