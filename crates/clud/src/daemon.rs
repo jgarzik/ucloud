@@ -61,11 +61,28 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
         "clud node daemon active"
     );
 
+    let mut needs_startup_reconcile = true;
     loop {
-        if let Err(err) =
-            heartbeat_once(&driver, state_dir, &state_path, &mut state).await
+        match heartbeat_once(
+            &driver,
+            state_dir,
+            &state_path,
+            &mut state,
+            needs_startup_reconcile,
+        )
+        .await
         {
-            warn!(error = %err, "heartbeat reconciliation failed; will retry");
+            Ok(reconciled) => {
+                if reconciled {
+                    needs_startup_reconcile = false;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "heartbeat reconciliation failed; will retry"
+                );
+            }
         }
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
     }
@@ -76,7 +93,8 @@ async fn heartbeat_once(
     state_dir: &Path,
     state_path: &Path,
     state: &mut NodeStateFile,
-) -> Result<()> {
+    force_reconcile: bool,
+) -> Result<bool> {
     let manifest_path = state_dir.join("manifest.json");
     let current_manifest =
         GlobalManifest::from_json(&std::fs::read_to_string(&manifest_path)?)?;
@@ -124,6 +142,7 @@ async fn heartbeat_once(
             &current_manifest,
             state,
             body,
+            force_reconcile,
         )?;
         if cert_needs_renewal(&cert_pem, Utc::now()) {
             if let Err(err) =
@@ -132,9 +151,9 @@ async fn heartbeat_once(
                 warn!(error = %err, "automatic node certificate renewal failed");
             }
         }
-        return Ok(());
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn renew_node_cert(
@@ -178,6 +197,7 @@ fn apply_heartbeat_response(
     current_manifest: &GlobalManifest,
     state: &mut NodeStateFile,
     body: NodeHeartbeatResponse,
+    force_reconcile: bool,
 ) -> Result<()> {
     // Authoritative replacement (not insert-only merge) so revoked peer PSKs
     // are pruned immediately and never cause endless wg0 rewrites.
@@ -187,43 +207,29 @@ fn apply_heartbeat_response(
         || body.manifest.authoritative.revision
             > current_manifest.authoritative.revision;
 
-    let mut state_dirty = false;
-    if psks_changed {
-        state.peer_psks = body.peer_psks;
-        state_dirty = true;
-    }
-
-    if let Some(policy) = body.maintenance_policy {
-        if state.applied_maintenance_policy.as_ref() != Some(&policy) {
-            driver.configure_unattended_upgrades(&policy)?;
-            state.applied_maintenance_policy = Some(policy);
-            state_dirty = true;
+    // Apply all OS mutations BEFORE committing updated state.json and
+    // manifest.json so any transient failure (for example wg syncconf or
+    // nftables error) is automatically retried on the next heartbeat.
+    let policy_changed = body
+        .maintenance_policy
+        .as_ref()
+        .is_some_and(|p| state.applied_maintenance_policy.as_ref() != Some(p));
+    if policy_changed {
+        if let Some(policy) = &body.maintenance_policy {
+            driver.configure_unattended_upgrades(policy)?;
         }
     }
 
-    if state_dirty {
-        write_file_mode(
-            state_path,
-            &serde_json::to_string_pretty(state)?,
-            0o600,
-        )?;
-    }
-
-    if manifest_advanced || psks_changed {
-        write_file_mode(
-            manifest_path,
-            &body.manifest.to_pretty_json()?,
-            0o644,
-        )?;
+    if force_reconcile || manifest_advanced || psks_changed {
         driver.configure_wireguard(
             state.wireguard_ip,
             state.wireguard_prefix_len,
             state.wireguard_port,
             &state.wireguard_private_key,
             &body.wireguard_peers,
-            &state.peer_psks,
+            &body.peer_psks,
         )?;
-        if manifest_advanced {
+        if force_reconcile || manifest_advanced {
             let (controller_wg_ips, cluster_node_wg_ips) =
                 firewall_peer_sets(&body.wireguard_peers);
             driver.apply_firewall(&FirewallSpec {
@@ -236,6 +242,31 @@ fn apply_heartbeat_response(
                 cluster_node_wg_ips,
             })?;
         }
+    }
+
+    // Commit state.json and manifest.json only AFTER OS reconciliation succeeds.
+    if manifest_advanced {
+        write_file_mode(
+            manifest_path,
+            &body.manifest.to_pretty_json()?,
+            0o644,
+        )?;
+    }
+    let mut state_dirty = false;
+    if psks_changed {
+        state.peer_psks = body.peer_psks;
+        state_dirty = true;
+    }
+    if policy_changed {
+        state.applied_maintenance_policy = body.maintenance_policy;
+        state_dirty = true;
+    }
+    if state_dirty {
+        write_file_mode(
+            state_path,
+            &serde_json::to_string_pretty(state)?,
+            0o600,
+        )?;
     }
 
     if body.reboot_lease_granted {
@@ -259,6 +290,7 @@ mod tests {
 
     struct CountingDriver {
         wg_calls: AtomicUsize,
+        fail_wg_calls: AtomicUsize,
     }
 
     impl OsDriver for CountingDriver {
@@ -284,6 +316,10 @@ mod tests {
             _: &BTreeMap<NodeId, String>,
         ) -> Result<()> {
             self.wg_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_wg_calls.load(Ordering::SeqCst) > 0 {
+                self.fail_wg_calls.fetch_sub(1, Ordering::SeqCst);
+                anyhow::bail!("simulated wg syncconf failure");
+            }
             Ok(())
         }
         fn install_systemd_unit(&self, _: &str, _: &str) -> Result<()> {
@@ -337,6 +373,7 @@ mod tests {
         };
         let driver = CountingDriver {
             wg_calls: AtomicUsize::new(0),
+            fail_wg_calls: AtomicUsize::new(0),
         };
         let empty_hb = || NodeHeartbeatResponse {
             manifest: init.manifest.clone(),
@@ -356,6 +393,7 @@ mod tests {
             &init.manifest,
             &mut state,
             empty_hb(),
+            false,
         )
         .unwrap();
         assert!(state.peer_psks.is_empty());
@@ -369,9 +407,87 @@ mod tests {
             &init.manifest,
             &mut state,
             empty_hb(),
+            false,
         )
         .unwrap();
         assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failed_wg_reconcile_does_not_commit_state_so_next_heartbeat_retries() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-retry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("manifest.json");
+        let state_path = tmp.join("state.json");
+        std::fs::write(
+            &manifest_path,
+            init.manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let peer_id = NodeId::new();
+        let mut next_psks = BTreeMap::new();
+        next_psks.insert(peer_id, "NEW_PSK".to_string());
+
+        let mut state = NodeStateFile {
+            node_id: init.bootstrap_bundle.node0_id.clone(),
+            hostname: "node1".into(),
+            role: NodeRole::Controller,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_prefix_len: 16,
+            wireguard_port: 51820,
+            wireguard_private_key: "PRIV".into(),
+            peer_psks: BTreeMap::new(),
+            applied_maintenance_policy: Some(cfg.maintenance),
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: false,
+        };
+        let driver = CountingDriver {
+            wg_calls: AtomicUsize::new(0),
+            fail_wg_calls: AtomicUsize::new(1),
+        };
+        let hb = || NodeHeartbeatResponse {
+            manifest: init.manifest.clone(),
+            wireguard_peers: Vec::new(),
+            peer_psks: next_psks.clone(),
+            reboot_lease_granted: false,
+            reboot_lock_id: None,
+            maintenance_policy: None,
+        };
+
+        // 1st attempt fails inside configure_wireguard.
+        let res1 = apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            hb(),
+            false,
+        );
+        assert!(res1.is_err());
+        assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 1);
+
+        // 2nd attempt MUST still see the pending PSK delta and retry wg0!
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            hb(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.peer_psks, next_psks);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
