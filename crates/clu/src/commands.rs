@@ -41,8 +41,8 @@ use crate::net::{
 use crate::vault::{
     confirm_mnemonic_quiz, init_search_dirs, lingering_plaintext_backups,
     lingering_plaintext_backups_in, lingering_recovery_kits_in,
-    list_local_org_roots, org_root_path, save_local_org_root,
-    secure_delete_file, LocalOrgRoot,
+    list_local_org_roots, load_local_org_root, org_root_path,
+    save_local_org_root, secure_delete_file, LocalOrgRoot,
 };
 
 pub struct InitOpts {
@@ -1335,6 +1335,354 @@ pub fn cmd_context_use(org_name: &str) -> Result<()> {
     set_active_context(org_name)?;
     println!("Switched active context to `{org_name}`");
     Ok(())
+}
+
+/// Displays detailed offline information (IDs, CIDRs, policies, endpoints,
+/// WireGuard/cert state, and local file paths) for a local organization.
+pub fn cmd_context_show(
+    org_arg: Option<&str>,
+    global_org: Option<&str>,
+) -> Result<()> {
+    let org_name = resolve_cleanup_org(org_arg.or(global_org))?;
+    let (active, _) = list_contexts()?;
+    let is_active = active.as_deref() == Some(org_name.as_str());
+    let local_root = load_local_org_root(Some(&org_name)).ok();
+    let loaded_ctx = load_active_context(Some(&org_name)).ok();
+    if local_root.is_none() && loaded_ctx.is_none() {
+        bail!(
+            "organization `{org_name}` not found locally; run `clu context list`"
+        );
+    }
+
+    let domain = loaded_ctx
+        .as_ref()
+        .map(|c| c.manifest.authoritative.org_domain.as_str())
+        .or_else(|| local_root.as_ref().map(|r| r.config.org_domain.as_str()))
+        .unwrap_or("-");
+    let state = match (&loaded_ctx, is_active) {
+        (Some(c), true) => format!("enrolled ({}, active)", c.meta.role),
+        (Some(c), false) => format!("enrolled ({})", c.meta.role),
+        (None, _) => "init-only (not bootstrapped)".to_string(),
+    };
+    println!("Organization:  {org_name} ({domain})");
+    println!("State:         {state}");
+
+    if let Some(c) = &loaded_ctx {
+        let a = &c.manifest.authoritative;
+        println!("Org ID:        {}", a.org_id);
+        println!("Network ID:    {}", a.network_id);
+        println!("Cluster 0 ID:  {}", a.cluster0_id);
+        println!("Crypto suite:  {}", a.root_public_key.suite);
+        println!("Root FP:       {}", a.root_public_key.fingerprint_sha384);
+    } else if let Some(r) = &local_root {
+        println!("Org ID:        {}", r.org_id);
+        println!("Network ID:    {}", r.network_id);
+        println!("Cluster 0 ID:  {}", r.cluster0_id);
+        println!("Crypto suite:  {}", r.recovery_kit.root_public_key.suite);
+        println!(
+            "Root FP:       {}",
+            r.recovery_kit.root_public_key.fingerprint_sha384
+        );
+    }
+
+    if let Some(r) = &local_root {
+        print_local_root_details(r);
+    }
+    if let Some(c) = &loaded_ctx {
+        print_enrolled_context_details(c);
+    }
+    print_org_local_paths(
+        &org_name,
+        local_root.as_ref(),
+        loaded_ctx.as_ref(),
+    )?;
+    warn_if_plaintext_backups_linger(&org_name);
+    Ok(())
+}
+
+fn print_local_root_details(r: &LocalOrgRoot) {
+    let rec = match (
+        r.recovery_kit.shamir_threshold,
+        r.recovery_kit.shamir_shares,
+    ) {
+        (Some(m), Some(n)) => format!("Shamir {m}-of-{n}"),
+        _ => "Passphrase (Argon2id + ChaCha20Poly1305)".to_string(),
+    };
+    let n = &r.config.network;
+    let ep = if r.config.node0.endpoint.is_empty() {
+        "(decided at bootstrap)"
+    } else {
+        r.config.node0.endpoint.as_str()
+    };
+    println!("Recovery:      {rec}");
+    println!("Admin user:    {}", r.config.admin_username);
+    println!("Network:       {}", n.supernet_summary());
+    println!(
+        "  Ports:       wg=udp/{}, api=tcp/{} (external={}, public_ingress={})",
+        n.wireguard_port,
+        n.api_port,
+        n.expose_external_api,
+        n.expose_public_ingress
+    );
+    println!(
+        "Maintenance:   window={} UTC, upgrades={}, auto_reboot={}, max_concurrent={}",
+        r.config.maintenance.window_utc,
+        r.config.maintenance.unattended_upgrades,
+        r.config.maintenance.auto_reboot,
+        r.config.maintenance.max_concurrent_nodes
+    );
+    println!(
+        "Node 0 config: hostname={}, endpoint={ep}, ssh_user={}",
+        r.config.node0.hostname, r.config.node0.ssh_user
+    );
+}
+
+fn print_enrolled_context_details(c: &crate::context::LoadedContext) {
+    let active_ifaces: BTreeSet<String> = read_host_ipv4_routes()
+        .into_iter()
+        .map(|r| r.iface)
+        .collect();
+    println!(
+        "Principal:     {} (role: {}, namespace: {})",
+        c.meta.username, c.meta.role, c.meta.k8s_namespace
+    );
+    println!(
+        "Client cert:   expires {} ({})",
+        c.meta.cert_expires_at,
+        format_org_cert(Some(c))
+    );
+    println!(
+        "Manifest:      auth rev {}, cache rev {}, endpoints: {}",
+        c.manifest.authoritative.revision,
+        c.manifest.bootstrap_cache.revision,
+        c.manifest.bootstrap_cache.cluster0_endpoints.join(", ")
+    );
+    println!("WireGuard:     {}", format_org_wg(Some(c), &active_ifaces));
+    let kc_path = c.dir.join("kubeconfig");
+    println!(
+        "Kubeconfig:    {}",
+        if kc_path.exists() {
+            kc_path.display().to_string()
+        } else {
+            "not fetched (run `clu kubeconfig`)".to_string()
+        }
+    );
+}
+
+fn print_org_local_paths(
+    org_name: &str,
+    local_root: Option<&LocalOrgRoot>,
+    loaded_ctx: Option<&crate::context::LoadedContext>,
+) -> Result<()> {
+    let root_path = org_root_path(org_name)?;
+    println!("Local files:");
+    println!(
+        "  Root record: {}",
+        if local_root.is_some() {
+            root_path.display().to_string()
+        } else {
+            "offline / not stored locally".to_string()
+        }
+    );
+    let existing_init_dirs: Vec<String> = init_search_dirs(org_name, None)
+        .into_iter()
+        .filter(|d| d.exists())
+        .map(|d| d.display().to_string())
+        .collect();
+    println!(
+        "  Init dir(s): {}",
+        if existing_init_dirs.is_empty() {
+            "-".to_string()
+        } else {
+            existing_init_dirs.join(", ")
+        }
+    );
+    println!(
+        "  Context dir: {}",
+        loaded_ctx
+            .map_or_else(|| "-".to_string(), |c| c.dir.display().to_string())
+    );
+    Ok(())
+}
+
+/// Deletes local workstation state for an organization.
+///
+/// For `init-only` orgs, removes the local Org Root and init artifacts.
+/// For `enrolled` orgs, removes the local context directory (refusing if its
+/// WireGuard tunnel is currently UP) and only deletes the local Org Root /
+/// init artifacts when `--purge-root` is passed.
+pub fn cmd_context_delete(
+    org_name: &str,
+    purge_root: bool,
+    yes: bool,
+) -> Result<()> {
+    ucloud_core::validate_dns_label(org_name, "org_name")?;
+    let root = config_root()?;
+    let ctx_dir = root.join("contexts").join(org_name);
+    let root_file = org_root_path(org_name)?;
+    let init_dirs = init_search_dirs(org_name, None);
+
+    let has_ctx = ctx_dir.exists();
+    let has_root = root_file.exists();
+    let init_files = collect_known_init_files(&init_dirs);
+    if !has_ctx && !has_root && init_files.is_empty() {
+        bail!(
+            "organization `{org_name}` not found locally; run `clu context list`"
+        );
+    }
+
+    ensure_wg_tunnel_down_for_delete(org_name, &ctx_dir)?;
+
+    let delete_root = !has_ctx || purge_root;
+    println!(
+        "Local files scheduled for deletion for `{org_name}` \
+         (remote servers are NOT affected):"
+    );
+    if has_ctx {
+        println!("  - {} (context directory)", ctx_dir.display());
+    }
+    if delete_root {
+        if has_root {
+            println!("  - {} (local sealed Org Root)", root_file.display());
+        }
+        for (path, _) in &init_files {
+            println!("  - {}", path.display());
+        }
+    } else if has_root {
+        println!(
+            "  (keeping local Org Root {}; pass `--purge-root` to also remove it)",
+            root_file.display()
+        );
+    }
+
+    if !yes {
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "Permanently delete these local files for `{org_name}`?"
+            ))
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            bail!("aborted by operator");
+        }
+    }
+
+    if has_ctx {
+        secure_remove_context_dir(&ctx_dir)?;
+    }
+    if delete_root {
+        if has_root {
+            secure_delete_file(&root_file)?;
+        }
+        for (path, sensitive) in &init_files {
+            if *sensitive {
+                secure_delete_file(path)?;
+            } else if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        for dir in &init_dirs {
+            if dir.is_dir() {
+                // Only removes empty directories — never deletes unrelated
+                // files in a custom `--output-dir`.
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    let active_file = root.join("active-context");
+    if has_ctx
+        && std::fs::read_to_string(&active_file)
+            .is_ok_and(|s| s.trim() == org_name)
+    {
+        let _ = std::fs::remove_file(&active_file);
+    }
+
+    println!("Deleted local state for `{org_name}`.");
+    Ok(())
+}
+
+fn ensure_wg_tunnel_down_for_delete(
+    org_name: &str,
+    ctx_dir: &Path,
+) -> Result<()> {
+    let iface = crate::wg::load_local_wg_state(ctx_dir).map_or_else(
+        || crate::wg::wg_iface_name(org_name),
+        |s| s.interface_name.clone(),
+    );
+    let active_ifaces: BTreeSet<String> = read_host_ipv4_routes()
+        .into_iter()
+        .map(|r| r.iface)
+        .collect();
+    let is_up = active_ifaces.contains(&iface)
+        || Path::new("/sys/class/net").join(&iface).exists();
+    if is_up {
+        bail!(
+            "WireGuard tunnel `{iface}` for `{org_name}` is currently UP; \
+             run `clu --org {org_name} wg down` before deleting"
+        );
+    }
+    Ok(())
+}
+
+fn secure_remove_context_dir(ctx_dir: &Path) -> Result<()> {
+    if let Ok(entries) = std::fs::read_dir(ctx_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let sensitive = name == "client.key"
+                || name == "wg.json"
+                || name == "kubeconfig"
+                || p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"));
+            if sensitive {
+                secure_delete_file(&p)?;
+            }
+        }
+    }
+    std::fs::remove_dir_all(ctx_dir)
+        .with_context(|| format!("removing {}", ctx_dir.display()))?;
+    Ok(())
+}
+
+/// Lists only known Ulti-cloud init artifacts across `dirs`, returning
+/// `(path, is_sensitive)` so custom `--output-dir` folders never lose
+/// unrelated user files.
+fn collect_known_init_files(dirs: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    const PUBLIC_FILES: &[&str] =
+        &["ucloud.toml", "cloud-init.yaml", "autoinstall.yaml"];
+    const SENSITIVE_FILES: &[&str] =
+        &["recovery-kit.ucloud-recovery.json", "paper-backup.txt"];
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || !seen.insert(p.clone()) {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_shamir = name.starts_with("shamir-share-")
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+            if SENSITIVE_FILES.contains(&name) || is_shamir {
+                out.push((p, true));
+            } else if PUBLIC_FILES.contains(&name) {
+                out.push((p, false));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn resolve_preseed_passphrase(

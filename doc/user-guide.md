@@ -213,7 +213,9 @@ status, certificate TTL, and backup warnings):
 
 ```bash
 clu context list
+clu context show acme
 clu context use acme
+clu context delete old-org           # Removes local context (add --purge-root for enrolled orgs)
 ```
 
 Override the active organization for a single command using `--org <name>`,

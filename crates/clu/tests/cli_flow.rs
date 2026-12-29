@@ -889,3 +889,83 @@ async fn offline_kit_enables_ha_and_recovers_admin_without_local_root() {
 
     server.abort();
 }
+
+#[test]
+fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
+    let work = TempDir::new().unwrap();
+    let cfg_dir = work.path().join("cfg");
+    let custom_out = work.path().join("custom-out");
+    std::fs::create_dir_all(&custom_out).unwrap();
+    std::fs::write(custom_out.join("keep-me.txt"), "user file").unwrap();
+
+    let toml_path = work.path().join("lab.toml");
+    std::fs::write(
+        &toml_path,
+        "org_name = \"lab\"\nadmin_username = \"alice\"\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_clu(
+            &cfg_dir,
+            &[
+                "init",
+                "--config",
+                toml_path.to_str().unwrap(),
+                "--output-dir",
+                custom_out.to_str().unwrap(),
+                "--passphrase",
+                "lab-passphrase-1234",
+            ],
+        ),
+        "clu init lab",
+    );
+
+    // `clu context show lab` prints IDs, CIDRs, fingerprint, and local paths.
+    let show = run_clu(&cfg_dir, &["context", "show", "lab"]);
+    assert_ok(&show, "clu context show lab");
+    let show_text = String::from_utf8_lossy(&show.stdout);
+    assert!(show_text.contains("Organization:  lab (lab.ucloud)"));
+    assert!(show_text.contains("State:         init-only"));
+    assert!(show_text.contains("Org ID:        org_"));
+    assert!(show_text.contains("Root FP:       "));
+    assert!(show_text.contains("Network:       10."));
+
+    // `clu context delete lab --yes` removes init-only root + ucloud files
+    // without touching unrelated user files in custom `--output-dir`.
+    assert_ok(
+        &run_clu(&cfg_dir, &["context", "delete", "lab", "--yes"]),
+        "clu context delete lab",
+    );
+    assert!(!cfg_dir.join("roots").join("lab.root.json").exists());
+    assert!(!custom_out
+        .join("recovery-kit.ucloud-recovery.json")
+        .exists());
+    assert!(custom_out.join("keep-me.txt").exists());
+
+    // For an enrolled org, `context delete` removes only context by default
+    // and keeps the local Org Root unless `--purge-root` is passed.
+    let enrolled_cfg = work.path().join("enrolled-cfg");
+    let _ = seed_test_org_for_cli(work.path(), &enrolled_cfg);
+    let show_enr = run_clu(&enrolled_cfg, &["context", "show"]);
+    assert_ok(&show_enr, "clu context show enrolled");
+    let show_enr_text = String::from_utf8_lossy(&show_enr.stdout);
+    assert!(show_enr_text.contains("enrolled (org-admin, active)"));
+    assert!(show_enr_text.contains("Principal:     alice"));
+
+    assert_ok(
+        &run_clu(&enrolled_cfg, &["context", "delete", "acme", "--yes"]),
+        "clu context delete acme (context only)",
+    );
+    assert!(!enrolled_cfg.join("contexts").join("acme").exists());
+    assert!(!enrolled_cfg.join("active-context").exists());
+    assert!(enrolled_cfg.join("roots").join("acme.root.json").exists());
+
+    assert_ok(
+        &run_clu(
+            &enrolled_cfg,
+            &["context", "rm", "acme", "--purge-root", "--yes"],
+        ),
+        "clu context rm acme --purge-root",
+    );
+    assert!(!enrolled_cfg.join("roots").join("acme.root.json").exists());
+}

@@ -514,10 +514,28 @@ enum CertCmd {
 
 #[derive(Subcommand)]
 enum ContextCmd {
-    /// List enrolled local organization contexts.
+    /// List local organizations (initialized and enrolled).
     List,
-    /// Switch the active organization context.
+    /// Show full local configuration, IDs, CIDRs, and paths for an organization.
+    Show {
+        /// Organization name (defaults to `--org`, active context, or sole local org).
+        org_name: Option<String>,
+    },
+    /// Switch the active enrolled organization context.
     Use { org_name: String },
+    /// Delete a local organization context (and optionally its local Org Root).
+    #[command(visible_aliases = ["rm", "remove"])]
+    Delete {
+        org_name: String,
+        /// Also remove local Org Root (`roots/<org>.root.json`) and init
+        /// artifacts when deleting an enrolled context (automatic for
+        /// `init-only` organizations).
+        #[arg(long)]
+        purge_root: bool,
+        /// Skip interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -615,12 +633,24 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Cert { action } => {
             dispatch_cert(action, cli.org.as_deref(), cli.endpoint).await
         }
-        Command::Context { action } => match action {
-            ContextCmd::List => commands::cmd_context_list(),
-            ContextCmd::Use { org_name } => {
-                commands::cmd_context_use(&org_name)
-            }
-        },
+        Command::Context { action } => {
+            dispatch_context(action, cli.org.as_deref())
+        }
+    }
+}
+
+fn dispatch_context(action: ContextCmd, org: Option<&str>) -> Result<()> {
+    match action {
+        ContextCmd::List => commands::cmd_context_list(),
+        ContextCmd::Show { org_name } => {
+            commands::cmd_context_show(org_name.as_deref(), org)
+        }
+        ContextCmd::Use { org_name } => commands::cmd_context_use(&org_name),
+        ContextCmd::Delete {
+            org_name,
+            purge_root,
+            yes,
+        } => commands::cmd_context_delete(&org_name, purge_root, yes),
     }
 }
 

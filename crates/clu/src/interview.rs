@@ -18,8 +18,13 @@ pub fn run_interview(
 
     let org_name: String = Input::new()
         .with_prompt("1. Organization name (DNS-safe, e.g. home, work, acme)")
-        .default("ucloud".to_string())
-        .interact_text()?;
+        .validate_with(|input: &String| {
+            ucloud_core::validate_dns_label(input.trim(), "org_name")
+                .map_err(|e| e.to_string())
+        })
+        .interact_text()?
+        .trim()
+        .to_string();
 
     let default_user =
         std::env::var("USER").unwrap_or_else(|_| "admin".to_string());
