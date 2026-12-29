@@ -425,6 +425,21 @@ pub fn render_user_k8s_yaml(
             "    limits.memory: \"{mem_lim}\"\n",
             "    pods: \"{pods}\"\n",
             "---\n",
+            "apiVersion: v1\n",
+            "kind: LimitRange\n",
+            "metadata:\n",
+            "  name: ucloud-default-limits\n",
+            "  namespace: {ns}\n",
+            "spec:\n",
+            "  limits:\n",
+            "    - type: Container\n",
+            "      defaultRequest:\n",
+            "        cpu: \"100m\"\n",
+            "        memory: \"128Mi\"\n",
+            "      default:\n",
+            "        cpu: \"500m\"\n",
+            "        memory: \"512Mi\"\n",
+            "---\n",
             "apiVersion: rbac.authorization.k8s.io/v1\n",
             "kind: RoleBinding\n",
             "metadata:\n",
@@ -539,6 +554,8 @@ mod tests {
             render_user_k8s_yaml(&admin, &UserQuotaDefaults::default());
         assert!(admin_yaml.contains("kind: ClusterRoleBinding\n"));
         assert!(admin_yaml.contains("  name: ucloud-admin-alice\n"));
+        assert!(admin_yaml.contains("kind: LimitRange\n"));
+        assert!(admin_yaml.contains("  name: ucloud-default-limits\n"));
     }
 
     #[test]

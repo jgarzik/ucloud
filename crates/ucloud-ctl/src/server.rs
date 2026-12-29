@@ -2175,10 +2175,24 @@ async fn revoke_cert(
     Path(serial): Path<String>,
 ) -> Result<Json<RevokeResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
-    let key = format!("/ucloud/certs/{serial}");
-    let mut rec: IssuedCertRecord = get_json(state.store(), &key)
-        .await?
-        .ok_or_else(|| CtlError::NotFound(format!("cert `{serial}`")))?;
+    let canonical = canonicalize_serial_hex(&serial);
+    let (key, mut rec) = if let Some(r) = get_json::<IssuedCertRecord>(
+        state.store(),
+        &format!("/ucloud/certs/{serial}"),
+    )
+    .await?
+    {
+        (format!("/ucloud/certs/{serial}"), r)
+    } else if let Some(r) = get_json::<IssuedCertRecord>(
+        state.store(),
+        &format!("/ucloud/certs/{canonical}"),
+    )
+    .await?
+    {
+        (format!("/ucloud/certs/{canonical}"), r)
+    } else {
+        return Err(CtlError::NotFound(format!("cert `{serial}`")));
+    };
     authorize(
         &caller,
         &Action::RevokeServiceCert {
@@ -2189,8 +2203,33 @@ async fn revoke_cert(
     put_json(state.store(), &key, &rec).await?;
     Ok(Json(RevokeResponse {
         revoked: true,
-        target: serial,
+        target: rec.serial_hex,
     }))
+}
+
+/// Normalizes a certificate serial from either colon-separated (`aa:bb:...`)
+/// or colonless hex (`AABB...`, as output by `openssl x509 -serial`) into
+/// lowercase colon-separated hex.
+fn canonicalize_serial_hex(raw: &str) -> String {
+    let hex_only: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != ':' && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex_only.len() >= 2
+        && hex_only.len().is_multiple_of(2)
+        && hex_only.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        hex_only
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        raw.trim().to_ascii_lowercase()
+    }
 }
 
 async fn update_node_control_fields_cas(
