@@ -37,8 +37,8 @@ use crate::ansible::{
 use crate::client::CluClient;
 use crate::context::{load_active_context, save_context, write_mode};
 use crate::vault::{
-    load_org_root_or_kit, load_recovery_kit, save_local_org_root,
-    unlock_org_root, LocalOrgRoot,
+    load_local_org_root, load_org_root_or_kit, load_recovery_kit,
+    save_local_org_root, unlock_org_root, LocalOrgRoot,
 };
 
 pub struct BootstrapCeremonyOpts {
@@ -1006,18 +1006,35 @@ pub fn cmd_recovery_restore(
     mnemonic: Option<String>,
     mnemonic_file: Option<&PathBuf>,
     config_path: Option<&PathBuf>,
+    allow_default_network: bool,
     passphrase: Option<String>,
     out_kit: Option<&PathBuf>,
     force: bool,
 ) -> Result<()> {
     let cfg = if let Some(path) = config_path {
-        ClusterConfig::from_toml(&std::fs::read_to_string(path)?)?
-    } else {
+        let raw = std::fs::read_to_string(path)?;
+        let parsed = ClusterConfig::from_toml(&raw)?;
+        if parsed.org_name != org_name {
+            bail!(
+                "config {} is for org `{}`, not `{org_name}`",
+                path.display(),
+                parsed.org_name
+            );
+        }
+        parsed
+    } else if allow_default_network {
         eprintln!(
-            "Warning: `--config ucloud.toml` omitted; restoring with \
-             default network CIDRs and domain ({org_name}.ucloud)."
+            "Warning: restoring `{org_name}` with legacy static 10.90/91/92 \
+             network CIDRs (`--allow-default-network`)."
         );
-        ClusterConfig::with_defaults(org_name, "admin", "127.0.0.1")
+        ClusterConfig::with_defaults(org_name, "admin", "")
+    } else {
+        bail!(
+            "`clu recovery restore` requires `--config <ucloud.toml>` so the \
+             restored Org Root retains the cluster's exact network CIDRs \
+             (printed on `paper-backup.txt`); pass `--allow-default-network` \
+             only for legacy clusters on static 10.90/91/92 CIDRs"
+        );
     };
     let phrase = match (mnemonic, mnemonic_file) {
         (_, Some(path)) => std::fs::read_to_string(path)
@@ -1066,6 +1083,8 @@ pub fn cmd_recovery_restore(
         config: cfg,
         root_ca_cert_pem,
         recovery_kit: kit.clone(),
+        init_output_dir: out_kit
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
     };
     let saved_path = save_local_org_root(&local_root, force)?;
     if let Some(out) = out_kit {
@@ -1091,20 +1110,30 @@ pub async fn cmd_recovery_admin_cert(
     passphrase: Option<String>,
     shares: &[String],
 ) -> Result<()> {
-    let local_root = load_org_root_or_kit(None, org).ok().map(|(r, _)| r);
+    // Load the recovery kit FIRST so any local root/context lookup is strictly
+    // scoped to `recovery_kit.org_name` and can never pull settings from a
+    // different organization.
     let recovery_kit = load_recovery_kit(kit_path, org)?;
     let root_kp = unlock_org_root(&recovery_kit, passphrase, shares)?;
-
+    let local_root = load_local_org_root(Some(&recovery_kit.org_name)).ok();
     let existing_ctx = load_active_context(Some(&recovery_kit.org_name)).ok();
+
     let admin_user = username
         .map(str::to_string)
-        .or_else(|| existing_ctx.as_ref().map(|c| c.meta.username.clone()))
+        .or_else(|| {
+            existing_ctx
+                .as_ref()
+                .filter(|c| c.meta.role == Role::OrgAdmin)
+                .map(|c| c.meta.username.clone())
+        })
         .or_else(|| {
             local_root.as_ref().map(|r| r.config.admin_username.clone())
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "could not determine admin username; pass `--username <user>`"
+                "could not determine org-admin username for `{}`; pass \
+                 `--username <user>`",
+                recovery_kit.org_name
             )
         })?;
     let (csr_pem, key_pem) = generate_p384_csr(&admin_user, &[], &[])?;

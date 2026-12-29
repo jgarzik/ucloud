@@ -244,12 +244,26 @@ fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
         .unwrap()
         .trim();
 
+    verify_restore_and_cleanup(&cfg_dir, &restore_cfg, &init_out, orig_fp);
+}
+
+fn verify_restore_and_cleanup(
+    cfg_dir: &Path,
+    restore_cfg: &Path,
+    init_out: &Path,
+    orig_fp: &str,
+) {
     let paper =
         std::fs::read_to_string(init_out.join("paper-backup.txt")).unwrap();
+    assert!(paper.contains("wireguard_cidr = "));
+    assert!(paper.contains("service_cidr   = "));
+    assert!(paper.contains("pod_cidr       = "));
     let (org_id, mnemonic) = parse_paper_backup(&paper);
 
-    let restored = run_clu(
-        &restore_cfg,
+    // Restoring without `--config` (or `--allow-default-network`) must refuse
+    // instead of silently fabricating wrong static CIDRs.
+    let missing_cfg_restore = run_clu(
+        restore_cfg,
         &[
             "recovery",
             "restore",
@@ -263,12 +277,50 @@ fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
             "new-restored-passphrase",
         ],
     );
+    assert!(!missing_cfg_restore.status.success());
+
+    let restored = run_clu(
+        restore_cfg,
+        &[
+            "recovery",
+            "restore",
+            "--org-name",
+            "ovhlab",
+            "--org-id",
+            &org_id,
+            "--config",
+            init_out.join("ucloud.toml").to_str().unwrap(),
+            "--mnemonic",
+            &mnemonic,
+            "--passphrase",
+            "new-restored-passphrase",
+        ],
+    );
     assert_ok(&restored, "clu recovery restore");
     let restored_text = String::from_utf8_lossy(&restored.stdout);
     assert!(
         restored_text.contains(orig_fp),
         "restored fingerprint did not match original {orig_fp}:\n{restored_text}"
     );
+
+    // Custom `--output-dir` must be tracked by `recovery cleanup` AND
+    // `--remove-local-root` must delete BOTH roots/<org>.root.json AND
+    // recovery-kit.ucloud-recovery.json so zero root material remains.
+    let cleanup = run_clu(
+        cfg_dir,
+        &[
+            "recovery",
+            "cleanup",
+            "--org",
+            "ovhlab",
+            "--yes",
+            "--remove-local-root",
+        ],
+    );
+    assert_ok(&cleanup, "clu recovery cleanup custom output_dir");
+    assert!(!init_out.join("paper-backup.txt").exists());
+    assert!(!init_out.join("recovery-kit.ucloud-recovery.json").exists());
+    assert!(!cfg_dir.join("roots").join("ovhlab.root.json").exists());
 }
 
 fn parse_paper_backup(paper: &str) -> (String, String) {
@@ -717,6 +769,42 @@ async fn offline_kit_enables_ha_and_recovers_admin_without_local_root() {
     assert_ok(&ha_on, "clu cluster enable-ha --kit");
 
     // Break-glass admin cert recovery also works purely from `--kit`.
+    // Also verify Finding 16 & 17: if an unrelated local root exists for `home`
+    // and the `acme` context belongs to non-admin developer `bob`, `--kit` for
+    // `acme` still ignores `home` and never tries to recover as `bob`!
+    let bob_meta = serde_json::json!({
+        "org_name": "acme",
+        "username": "bob",
+        "role": Role::Developer,
+        "k8s_namespace": "u-bob",
+        "cert_issued_at": Utc::now(),
+        "cert_expires_at": Utc::now() + chrono::Duration::days(7),
+        "endpoint_override": null,
+    });
+    std::fs::write(
+        admin_cfg.join("contexts").join("acme").join("context.json"),
+        serde_json::to_string_pretty(&bob_meta).unwrap(),
+    )
+    .unwrap();
+    // Without local `acme` root and with a developer context, recovery must
+    // refuse to use `bob` and ask for `--username` (never pulling `home`).
+    let no_user = run_clu(
+        &admin_cfg,
+        &[
+            "--endpoint",
+            &endpoint,
+            "recovery",
+            "admin-cert",
+            "--kit",
+            kit_path.to_str().unwrap(),
+            "--passphrase",
+            "correct-horse-battery",
+        ],
+    );
+    assert!(!no_user.status.success());
+    assert!(String::from_utf8_lossy(&no_user.stderr)
+        .contains("pass `--username <user>`"));
+
     let recovered = run_clu(
         &admin_cfg,
         &[
@@ -724,6 +812,8 @@ async fn offline_kit_enables_ha_and_recovers_admin_without_local_root() {
             &endpoint,
             "recovery",
             "admin-cert",
+            "--username",
+            "alice",
             "--kit",
             kit_path.to_str().unwrap(),
             "--passphrase",

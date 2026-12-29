@@ -236,8 +236,20 @@ pub fn init_org_root(
         recovery_passphrase,
     )?;
     let mnemonic_24_words = root_kp.to_mnemonic()?;
-    let paper_backup_sheet =
+    let mut paper_backup_sheet =
         root_kp.format_paper_backup(&config.org_name, org_id.as_str())?;
+    let network_footer = format!(
+        "Network CIDRs (record in ucloud.toml for `clu recovery restore --config`):\n\
+         wireguard_cidr = \"{}\"\n\
+         service_cidr   = \"{}\"\n\
+         pod_cidr       = \"{}\"\n\
+         admin_username = \"{}\"\n",
+        config.network.wireguard_cidr,
+        config.network.service_cidr,
+        config.network.pod_cidr,
+        config.admin_username,
+    );
+    paper_backup_sheet.push_str(&network_footer);
 
     Ok(OrgRootArtifacts {
         org_id,

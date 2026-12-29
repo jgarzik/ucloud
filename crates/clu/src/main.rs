@@ -260,6 +260,10 @@ enum RecoveryCmd {
         mnemonic_file: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Allow restoring without `--config` using legacy static 10.90/91/92
+        /// CIDRs (only for clusters created with static defaults).
+        #[arg(long)]
+        allow_default_network: bool,
         #[arg(long)]
         passphrase: Option<String>,
         #[arg(long)]
@@ -286,11 +290,15 @@ enum RecoveryCmd {
     /// files after verifying an offline backup (optionally removing the local
     /// encrypted root file for offline-only custody).
     Cleanup {
+        /// Extra directory to scan (e.g. a custom `--output-dir` from `clu init`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
         /// Skip confirmation prompt.
         #[arg(long)]
         yes: bool,
-        /// Also remove `~/.config/ucloud/roots/<org>.root.json` so governance
-        /// ceremonies require passing `--kit <offline-path>`.
+        /// Also remove `~/.config/ucloud/roots/<org>.root.json` and any local
+        /// `recovery-kit.ucloud-recovery.json` copies so governance ceremonies
+        /// require passing `--kit <offline-path>`.
         #[arg(long)]
         remove_local_root: bool,
     },
@@ -669,6 +677,7 @@ async fn dispatch_recovery(
             mnemonic,
             mnemonic_file,
             config,
+            allow_default_network,
             passphrase,
             out,
             force,
@@ -678,6 +687,7 @@ async fn dispatch_recovery(
             mnemonic,
             mnemonic_file.as_ref(),
             config.as_ref(),
+            allow_default_network,
             passphrase,
             out.as_ref(),
             force,
@@ -699,9 +709,15 @@ async fn dispatch_recovery(
             .await
         }
         RecoveryCmd::Cleanup {
+            dir,
             yes,
             remove_local_root,
-        } => commands::cmd_recovery_cleanup(org, yes, remove_local_root),
+        } => commands::cmd_recovery_cleanup(
+            org,
+            dir.as_deref(),
+            yes,
+            remove_local_root,
+        ),
     }
 }
 

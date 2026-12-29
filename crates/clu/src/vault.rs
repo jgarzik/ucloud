@@ -25,6 +25,11 @@ pub struct LocalOrgRoot {
     pub config: ClusterConfig,
     pub root_ca_cert_pem: String,
     pub recovery_kit: RecoveryKit,
+    /// Directory where `clu init` wrote recovery artifacts (`--output-dir` or
+    /// default `<config_root>/init/<org>`), tracked so `clu recovery cleanup`
+    /// and plaintext backup warnings never miss custom output directories.
+    #[serde(default)]
+    pub init_output_dir: Option<PathBuf>,
 }
 
 pub fn org_root_path(org_name: &str) -> Result<PathBuf> {
@@ -164,8 +169,6 @@ pub fn load_org_root_or_kit(
             );
         }
     }
-    // Look for `ucloud.toml` next to the recovery kit, then in the default
-    // local init dir, then in the local root record.
     let cfg = load_companion_config(path, &kit.org_name)?;
     let root = LocalOrgRoot {
         version: 1,
@@ -175,6 +178,7 @@ pub fn load_org_root_or_kit(
         config: cfg,
         root_ca_cert_pem: kit.root_ca_cert_pem.clone(),
         recovery_kit: kit,
+        init_output_dir: path.parent().map(Path::to_path_buf),
     };
     Ok((root, false))
 }
@@ -183,59 +187,157 @@ fn load_companion_config(
     kit_path: &Path,
     org_name: &str,
 ) -> Result<ClusterConfig> {
+    let mut mismatch_note: Option<String> = None;
+
     if let Some(parent) = kit_path.parent() {
-        let sibling = parent.join("ucloud.toml");
-        if sibling.exists() {
-            return Ok(ClusterConfig::from_toml(&std::fs::read_to_string(
-                &sibling,
-            )?)?);
+        for candidate in [
+            parent.join(format!("{org_name}.toml")),
+            parent.join("ucloud.toml"),
+        ] {
+            if !candidate.exists() {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&candidate)?;
+            let cfg = ClusterConfig::from_toml(&raw)?;
+            if cfg.org_name != org_name {
+                mismatch_note = Some(format!(
+                    "{} is for org `{}`, not `{org_name}`",
+                    candidate.display(),
+                    cfg.org_name
+                ));
+                continue;
+            }
+            require_explicit_cidrs_in_toml(&raw, &candidate)?;
+            return Ok(cfg);
         }
     }
     if let Ok(local) = load_local_org_root(Some(org_name)) {
-        return Ok(local.config);
+        if local.config.org_name == org_name {
+            return Ok(local.config);
+        }
     }
     if let Ok(root_dir) = config_root() {
         let init_toml =
             root_dir.join("init").join(org_name).join("ucloud.toml");
         if init_toml.exists() {
-            return Ok(ClusterConfig::from_toml(&std::fs::read_to_string(
-                &init_toml,
-            )?)?);
+            let raw = std::fs::read_to_string(&init_toml)?;
+            let cfg = ClusterConfig::from_toml(&raw)?;
+            if cfg.org_name == org_name {
+                require_explicit_cidrs_in_toml(&raw, &init_toml)?;
+                return Ok(cfg);
+            }
         }
     }
+    if let Some(note) = mismatch_note {
+        bail!(
+            "companion config mismatch ({note}); place a matching \
+             `{org_name}.toml` or `ucloud.toml` with explicit CIDRs beside {}",
+            kit_path.display()
+        );
+    }
     bail!(
-        "could not find `ucloud.toml` beside {} or in local init/roots for \
-         `{org_name}`; place `ucloud.toml` next to the recovery kit or restore \
-         the local root first",
+        "could not find a matching `ucloud.toml` for `{org_name}` beside {} \
+         or in local init/roots; place `ucloud.toml` (with explicit CIDRs) \
+         next to the recovery kit or restore the local root first",
         kit_path.display()
     )
 }
 
-/// Returns any lingering plaintext recovery sheets (`paper-backup.txt` or
-/// `shamir-share-*.txt`) still present in `<config_root>/init/<org>/`.
-pub fn lingering_plaintext_backups(org_name: &str) -> Vec<PathBuf> {
-    let Ok(root) = config_root() else {
-        return Vec::new();
-    };
-    let init_dir = root.join("init").join(org_name);
-    let Ok(entries) = std::fs::read_dir(&init_dir) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
+fn require_explicit_cidrs_in_toml(raw: &str, path: &Path) -> Result<()> {
+    let val: toml::Value = toml::from_str(raw)?;
+    let net = val.get("network").and_then(toml::Value::as_table);
+    let has_all = net.is_some_and(|t| {
+        t.contains_key("wireguard_cidr")
+            && t.contains_key("pod_cidr")
+            && t.contains_key("service_cidr")
+    });
+    if !has_all {
+        bail!(
+            "companion config {} is missing explicit `wireguard_cidr`, \
+             `pod_cidr`, and `service_cidr` under `[network]`",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Returns all directories where init/recovery artifacts for `org_name` may
+/// reside (`<config_root>/init/<org>`, recorded `init_output_dir`, and any
+/// caller-supplied `--dir`).
+pub fn init_search_dirs(
+    org_name: &str,
+    extra_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if !dirs.contains(&canon) {
+            dirs.push(canon);
         }
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            let is_txt = p
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
-            if name == "paper-backup.txt"
-                || (name.starts_with("shamir-share-") && is_txt)
-            {
-                found.push(p);
+    };
+    if let Ok(root) = config_root() {
+        push_unique(root.join("init").join(org_name));
+    }
+    if let Ok(local) = load_local_org_root(Some(org_name)) {
+        if let Some(out) = local.init_output_dir {
+            push_unique(out);
+        }
+    }
+    if let Some(extra) = extra_dir {
+        push_unique(extra.to_path_buf());
+    }
+    dirs
+}
+
+/// Returns any lingering plaintext recovery sheets (`paper-backup.txt` or
+/// `shamir-share-*.txt`) across the default init dir and any recorded
+/// `--output-dir`.
+pub fn lingering_plaintext_backups(org_name: &str) -> Vec<PathBuf> {
+    lingering_plaintext_backups_in(org_name, None)
+}
+
+pub fn lingering_plaintext_backups_in(
+    org_name: &str,
+    extra_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in init_search_dirs(org_name, extra_dir) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
             }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let is_txt = p
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+                if (name == "paper-backup.txt"
+                    || (name.starts_with("shamir-share-") && is_txt))
+                    && !found.contains(&p)
+                {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Returns any local sealed `recovery-kit.ucloud-recovery.json` copies found
+/// across the init directories for `org_name`.
+pub fn lingering_recovery_kits_in(
+    org_name: &str,
+    extra_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in init_search_dirs(org_name, extra_dir) {
+        let kit = dir.join("recovery-kit.ucloud-recovery.json");
+        if kit.is_file() && !found.contains(&kit) {
+            found.push(kit);
         }
     }
     found.sort();
@@ -350,4 +452,55 @@ pub fn confirm_mnemonic_quiz(mnemonic: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn companion_config_rejects_org_mismatch_and_missing_cidrs() {
+        let dir = TempDir::new().unwrap();
+        let kit_path = dir.path().join("work-kit.json");
+        std::fs::write(&kit_path, "{}").unwrap();
+
+        // Sibling ucloud.toml belongs to `home`, not `work`.
+        let home_cfg =
+            ClusterConfig::with_defaults("home", "alice", "203.0.113.10");
+        std::fs::write(
+            dir.path().join("ucloud.toml"),
+            home_cfg.to_toml().unwrap(),
+        )
+        .unwrap();
+        let err = load_companion_config(&kit_path, "work").unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+
+        // Minimal work.toml without explicit CIDRs must be rejected so we never
+        // silently combine an offline kit with static 10.90/91/92 defaults.
+        std::fs::write(
+            dir.path().join("work.toml"),
+            "org_name = \"work\"\nadmin_username = \"alice\"\n",
+        )
+        .unwrap();
+        let missing_cidrs =
+            load_companion_config(&kit_path, "work").unwrap_err();
+        assert!(missing_cidrs
+            .to_string()
+            .contains("missing explicit `wireguard_cidr`"));
+
+        // Matching work.toml with explicit CIDRs succeeds.
+        let mut work_cfg =
+            ClusterConfig::with_defaults("work", "alice", "203.0.113.20");
+        work_cfg.network =
+            ucloud_core::NetworkConfig::from_supernet_octet(143);
+        std::fs::write(
+            dir.path().join("work.toml"),
+            work_cfg.to_toml().unwrap(),
+        )
+        .unwrap();
+        let ok = load_companion_config(&kit_path, "work").unwrap();
+        assert_eq!(ok.org_name, "work");
+        assert_eq!(ok.network.wireguard_cidr.to_string(), "10.143.0.0/20");
+    }
 }

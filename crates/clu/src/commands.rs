@@ -39,8 +39,10 @@ use crate::net::{
     allocate_auto_network, parse_wg_allowed_ips, read_host_ipv4_routes,
 };
 use crate::vault::{
-    confirm_mnemonic_quiz, lingering_plaintext_backups, list_local_org_roots,
-    org_root_path, save_local_org_root, secure_delete_file, LocalOrgRoot,
+    confirm_mnemonic_quiz, init_search_dirs, lingering_plaintext_backups,
+    lingering_plaintext_backups_in, lingering_recovery_kits_in,
+    list_local_org_roots, org_root_path, save_local_org_root,
+    secure_delete_file, LocalOrgRoot,
 };
 
 pub struct InitOpts {
@@ -157,19 +159,40 @@ fn run_init_stage1(
         )?;
     }
 
+    let recorded_out = std::fs::canonicalize(out_dir)
+        .unwrap_or_else(|_| out_dir.to_path_buf());
     let root_store_path = save_local_org_root(
         &LocalOrgRoot {
             version: 1,
             org_id: artifacts.org_id.clone(),
-            network_id: artifacts.network_id,
-            cluster0_id: artifacts.cluster0_id,
+            network_id: artifacts.network_id.clone(),
+            cluster0_id: artifacts.cluster0_id.clone(),
             config: cfg.clone(),
-            root_ca_cert_pem: artifacts.root_ca_cert_pem,
+            root_ca_cert_pem: artifacts.root_ca_cert_pem.clone(),
             recovery_kit: artifacts.recovery_kit.clone(),
+            init_output_dir: Some(recorded_out),
         },
         force,
     )?;
 
+    print_init_stage1_summary(
+        cfg,
+        &artifacts,
+        &root_store_path,
+        out_dir,
+        uses_shamir,
+        run_quiz,
+    )
+}
+
+fn print_init_stage1_summary(
+    cfg: &ClusterConfig,
+    artifacts: &ucloud_bundle::OrgRootArtifacts,
+    root_store_path: &Path,
+    out_dir: &Path,
+    uses_shamir: bool,
+    run_quiz: bool,
+) -> Result<()> {
     println!("Initialized Ulti-cloud Org Root `{}`", cfg.org_name);
     println!("  Org ID:        {}", artifacts.org_id);
     println!(
@@ -466,22 +489,39 @@ pub fn cmd_recovery_verify(
 }
 
 /// Securely overwrites and deletes lingering plaintext `paper-backup.txt` and
-/// `shamir-share-*.txt` files for an organization (and optionally removes the
-/// local encrypted `roots/<org>.root.json` for offline-only custody).
+/// `shamir-share-*.txt` files for an organization (and with
+/// `--remove-local-root`, also removes `roots/<org>.root.json` and any local
+/// `recovery-kit.ucloud-recovery.json` copies for true zero-root-material
+/// offline custody).
 pub fn cmd_recovery_cleanup(
     org: Option<&str>,
+    dir: Option<&Path>,
     yes: bool,
     remove_local_root: bool,
 ) -> Result<()> {
     let org_name = resolve_cleanup_org(org)?;
-    let mut targets = lingering_plaintext_backups(&org_name);
+    let checked_dirs = init_search_dirs(&org_name, dir);
+    let mut targets = lingering_plaintext_backups_in(&org_name, dir);
     let local_root_file = org_root_path(&org_name)?;
-    if remove_local_root && local_root_file.exists() {
-        targets.push(local_root_file.clone());
+    if remove_local_root {
+        if local_root_file.exists() {
+            targets.push(local_root_file.clone());
+        }
+        for kit in lingering_recovery_kits_in(&org_name, dir) {
+            if !targets.contains(&kit) {
+                targets.push(kit);
+            }
+        }
     }
     if targets.is_empty() {
+        let checked: Vec<String> = checked_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect();
         println!(
-            "No lingering plaintext recovery files found for `{org_name}`."
+            "No lingering recovery files found for `{org_name}` \
+             (checked: {}).",
+            checked.join(", ")
         );
         return Ok(());
     }
@@ -492,10 +532,10 @@ pub fn cmd_recovery_cleanup(
     for t in &targets {
         println!("  - {}", t.display());
     }
-    if remove_local_root && local_root_file.exists() {
+    if remove_local_root {
         println!(
-            "Note: removing local Org Root requires passing `--kit <path>` \
-             from offline storage for future governance ceremonies."
+            "Note: removing local sealed Org Root and recovery kit requires \
+             passing `--kit <offline-path>` for future governance ceremonies."
         );
     }
     if !yes {
