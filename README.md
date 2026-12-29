@@ -61,31 +61,41 @@ Binaries land in `target/debug/`:
 
 ### Initialize an organization and bootstrap Cluster 0 (admin)
 
-Run the 6-prompt opinionated configuration interview (or bypass it with
-`--config ucloud.toml`):
+Run the 4-prompt 100%-offline Org Root interview (no servers required yet; or
+bypass it with `--config ucloud.toml`):
 
 ```bash
 clu init
 ```
 
-`clu init` generates:
+`clu init` automatically allocates a fresh non-overlapping `10.<64..254>.0.0/16`
+supernet (`/20` WireGuard, `/20` Services, `/17` Pods) avoiding other local
+organizations and active host routes, and generates:
 
 - `~/.config/ucloud/roots/<org>.root.json` — locally encrypted Org Root
   (Argon2id + ChaCha20Poly1305 or Shamir M-of-N)
 - `paper-backup.txt` — 80-column printable 24-word BIP-39 recovery sheet
   (deterministically recovers both ECDSA P-384 and ML-DSA-87 Org Root keys)
 - `recovery-kit.ucloud-recovery.json` — offline encrypted recovery kit
-- `cloud-init.yaml` and `autoinstall.yaml` — secret-free Stage 1 user-data
-  (~600 bytes, installs `ansible-core` and core packages; safe to paste into
-  OVH, AWS, Hetzner, or KVM for all servers at once)
+- `cloud-init.yaml` (and `autoinstall.yaml` when `--ssh-pubkey` is passed) —
+  secret-free Stage 1 user-data (~600 bytes; optional when bootstrapping plain
+  Ubuntu 24.04 LTS hosts over SSH)
 - `ucloud.toml` — reusable preseed configuration
 
-Install Ubuntu 24.04 LTS on your servers using `cloud-init.yaml`, then
-bootstrap `node1` over SSH (zero private keys cross the wire; no Ansible
-needed on your laptop):
+Once you have an Ubuntu 24.04 LTS server ready, bootstrap `node1` over SSH
+(zero private keys cross the wire; no Ansible needed on your laptop; `clud`
+and `ucloud-ctl` are auto-discovered beside `clu`, in `~/.local/lib/ucloud`,
+or on `$PATH`):
 
 ```bash
-clu bootstrap --org acme --ssh ubuntu@203.0.113.10 --stage-bins target/debug
+clu bootstrap --org acme --ssh ubuntu@203.0.113.10 --connect
+```
+
+Or bootstrap a 3-controller HA cluster in a single Org Root unlock:
+
+```bash
+clu bootstrap --org acme --ssh ubuntu@203.0.113.10 \
+  --ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12 --connect
 ```
 
 Check cluster health, add a developer, and add a worker node:
@@ -93,16 +103,15 @@ Check cluster health, add a developer, and add a worker node:
 ```bash
 clu status
 clu user add bob --role developer
-clu node add worker-1 --ssh ubuntu@203.0.113.11 --stage-bins target/debug
+clu node add worker-1 --ssh ubuntu@203.0.113.20
 ```
 
-When ready for multi-controller HA, flip the permanent one-way switch and add
-secondary controllers (`node2`, `node3`):
+If you started single-node and later want multi-controller HA, flip the
+permanent one-way switch and add secondary controllers (`node2`, `node3`):
 
 ```bash
 clu cluster enable-ha
-clu node add node2 --role controller --ssh ubuntu@203.0.113.12 \
-  --stage-bins target/debug
+clu node add node2 --role controller --ssh ubuntu@203.0.113.12
 ```
 
 ### Enroll, connect WireGuard, and deploy (user)

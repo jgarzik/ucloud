@@ -85,14 +85,21 @@ What happens under the hood:
    machine).
 2. `clu` registers only the public keys with Cluster 0 over mTLS
    (`POST /v1/wg/devices`), receives a dedicated overlay IP and ML-KEM-1024
-   preshared key, and writes a split-tunnel `wg-quick` config routing only
-   the cluster's private CIDRs (`wireguard_cidr`, `service_cidr`, `pod_cidr`).
-3. Every Cluster 0 controller reconciles your peer and preshared key onto
+   preshared key, pins primary cluster routes to the live healthy controller
+   that answered the request (for seamless HA failover), and writes a
+   split-tunnel `wg-quick` config routing only the cluster's private CIDRs
+   (`wireguard_cidr`, `service_cidr`, `pod_cidr`).
+3. Before invoking `wg-quick up`, `clu` checks active host routes for CIDR
+   overlaps. Disjoint organizations (such as `home` and `work`) stay up
+   simultaneously (`uc-home`, `uc-work`); if an older/external org overlaps an
+   active `uc-*` tunnel, pass `clu wg up --replace` to cleanly swap tunnels.
+4. Every Cluster 0 controller reconciles your peer and preshared key onto
    `wg0` within 5 seconds.
 
 Other WireGuard commands:
 
 ```bash
+clu wg up --replace                 # Swap out an overlapping uc-* tunnel
 clu wg config --out ./ucloud.conf   # Write config without running wg-quick
 clu wg status                       # Show overlay IP and live handshake
 clu wg down                         # Disconnect the tunnel
@@ -111,14 +118,20 @@ While connected to WireGuard (`clu wg up`), fetch a short-lived (24h)
 
 ```bash
 clu kubeconfig
-export KUBECONFIG=~/.config/ucloud/contexts/<org>/kubeconfig
-kubectl get pods
+kubectl --context ucloud-<org> get pods
 ```
 
-Pass `--out ~/.kube/config` to write directly to the default `kubectl`
-location. If your administrator revokes your principal (`clu user revoke`),
-your WireGuard peer and Kubernetes `ServiceAccount` are deleted immediately
-so cached `kubeconfig` tokens stop working at once.
+By default, `clu kubeconfig` writes `~/.config/ucloud/contexts/<org>/kubeconfig`
+**and** safely merges the org-scoped context (`ucloud-<org>`, user
+`<username>@ucloud-<org>`) into `~/.kube/config` without disturbing other
+Ulti-cloud orgs or external Kubernetes clusters. Pass `--no-merge` to write
+only the per-org file (or `--out <path>` to target a specific kubeconfig).
+
+If a Cluster 0 HA controller goes offline, re-running `clu wg up` and
+`clu kubeconfig` automatically fails over to a healthy controller. If your
+administrator revokes your principal (`clu user revoke`), your WireGuard peer
+and Kubernetes `ServiceAccount` are deleted immediately so cached `kubeconfig`
+tokens stop working at once.
 
 ## Certificate management
 
@@ -191,8 +204,10 @@ spec:
 
 ## Multiple organizations (contexts)
 
-If you belong to more than one Ulti-cloud organization, list and switch
-contexts with `clu context`:
+If you belong to more than one Ulti-cloud organization (for example `home`
+and `work`), `clu context list` displays a unified status dashboard of both
+initialized-only and enrolled organizations (network supernet, live WireGuard
+status, certificate TTL, and backup warnings):
 
 ```bash
 clu context list

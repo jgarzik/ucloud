@@ -12,15 +12,16 @@ managing users, AI agents, and nodes.
 - `clu` installed on your admin workstation (no Ansible installation is
   required on your workstation; Stage 2 playbooks are embedded in `clu` and
   execute locally on each server).
-- Prebuilt `clud` and `ucloud-ctl` binaries alongside `clu` (or in a directory
-  passed via `--stage-bins`).
+- Prebuilt `clud` and `ucloud-ctl` binaries alongside `clu`, in
+  `~/.local/lib/ucloud`, or on `$PATH` (override with `--stage-bins`).
 
-## Step 1: Initialize the Org Root (Wave 1)
+## Step 1: Initialize the Org Root (Wave 1, 100% offline)
 
 ### Interactive interview (default)
 
-Run `clu init` to walk through the 6-prompt opinionated configuration
-interview:
+Run `clu init` to create your Org Root keys and Root CA completely offline
+(no servers or IPs required yet). You can initialize multiple organizations
+side-by-side (for example `home` and `work`) on the same workstation:
 
 ```bash
 clu init
@@ -28,23 +29,34 @@ clu init
 
 Prompts cover:
 
-1. Organization name (DNS-safe, e.g. `acme`, yielding `acme.ucloud`)
+1. Organization name (DNS-safe, e.g. `home`, `work`, `acme`)
 2. Founding admin username (defaults to `$USER`)
-3. Cluster 0 primary controller IP/hostname and delivery format (`cloud-init`,
-   `autoinstall`, `script`, or `ssh`)
-4. WireGuard overlay CIDR (default `10.90.0.0/16`)
-5. Offline Org Root recovery protection (Argon2id passphrase or Shamir M-of-N
+3. Offline Org Root CA recovery protection (Argon2id passphrase or Shamir M-of-N
    split shares)
-6. Autonomous Ubuntu maintenance window in UTC (default `03:00-05:00`)
+4. Autonomous Ubuntu maintenance window in UTC (default `03:00-05:00`)
 
-Pass `--advanced` to customize pod/service CIDRs, certificate TTLs,
-break-glass SSH, or Day 1 `cert-manager` deployment. Interactive runs print
-your 24-word BIP-39 Org Root recovery sheet and run a 2-word confirmation
-quiz (skip with `--yes` or `--config`).
+`clu init` automatically allocates a fresh non-overlapping `10.<64..254>.0.0/16`
+supernet (carved into `/20` WireGuard, `/20` Services, and `/17` Pods) that
+avoids other locally initialized orgs, enrolled WireGuard tunnels, and active
+workstation routes so multiple clouds can remain connected simultaneously.
+
+Pass `--advanced` to customize CIDRs, Node 0 hostname/endpoint, certificate
+TTLs, break-glass SSH, or Day 1 `cert-manager` deployment. Interactive runs
+print your 24-word BIP-39 Org Root recovery sheet and run a 2-word
+confirmation quiz (skip with `--yes` or `--config`).
 
 ### Preseed configuration (`--config`)
 
-Skip the interview with a TOML preseed file:
+Skip the interview with a minimal TOML preseed (omitting `[node0]` and
+`[network]` automatically allocates disjoint CIDRs and defers Node 0's IP
+until `clu bootstrap`):
+
+```toml
+org_name = "acme"
+admin_username = "alice"
+```
+
+Or specify every section explicitly:
 
 ```toml
 org_name = "acme"
@@ -141,7 +153,23 @@ clu recovery restore \
   --mnemonic "word1 word2 ... word24"
 ```
 
-## Step 2: Provision servers with secret-free Stage 1 `cloud-init`
+Once you have verified your offline backup, wipe lingering plaintext
+`paper-backup.txt` / `shamir-share-*.txt` files (and optionally remove the
+local `~/.config/ucloud/roots/<org>.root.json` so daily-driver laptops hold
+zero root material):
+
+```bash
+clu recovery cleanup --org acme
+# Optional offline-only custody (pass `--kit /mnt/offline/recovery-kit.json`
+# for future governance ceremonies):
+clu recovery cleanup --org acme --remove-local-root
+```
+
+All Org-Root-signed commands (`bootstrap`, `cluster enable-ha`,
+`node add --role controller`, `node revoke`, `recovery admin-cert`) accept
+`--kit <path>` directly from offline media.
+
+## Step 2: Provision servers (optional Stage 1 `cloud-init`)
 
 `./acme-init/cloud-init.yaml` is ~600 bytes and contains **zero secrets,
 private keys, or certificates**. It installs `ansible-core`,
@@ -150,19 +178,33 @@ private keys, or certificates**. It installs `ansible-core`,
 OVH, AWS, or Hetzner unless `--ssh-pubkey` was passed.
 
 You can paste the same `cloud-init.yaml` into your provider's install UI for
-one server (`node1`) or for all three servers (`node1`, `node2`, `node3`)
-simultaneously. For bare-metal ISO/PXE installs, serve `autoinstall.yaml` to
-Ubuntu Subiquity.
+one or many servers simultaneously—or skip `cloud-init.yaml` entirely for
+plain Ubuntu 24.04 LTS hosts accessible over SSH, as `clu bootstrap` and
+`clu node add --ssh` automatically install any missing Stage 1 packages before
+running Stage 2. For bare-metal ISO/PXE installs, pass `--ssh-pubkey` to
+`clu init` and serve `autoinstall.yaml` to Ubuntu Subiquity.
 
 ## Step 3: Bootstrap Cluster 0 `node1` (Wave 2)
 
-Once `node1` finishes Stage 1 `cloud-init` and accepts SSH, run:
+Once `node1` accepts SSH, run (add `--connect` to automatically run `clu wg up`
+and `clu kubeconfig` once ready):
 
 ```bash
 clu bootstrap \
   --org acme \
   --ssh ubuntu@203.0.113.10 \
-  --stage-bins ./target/release
+  --connect
+```
+
+To bootstrap a 3-controller HA Cluster 0 in a single Org Root unlock, pass
+`--ha-peers` (comma-separated `user@host` or `hostname=user@host`):
+
+```bash
+clu bootstrap \
+  --org acme \
+  --ssh ubuntu@203.0.113.10 \
+  --ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12 \
+  --connect
 ```
 
 What happens under the hood:
