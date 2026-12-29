@@ -61,15 +61,7 @@ pub fn cmd_init(opts: InitOpts) -> Result<()> {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let mut cfg = ClusterConfig::from_toml(&raw)?;
-            // If the preseed omitted `[network]`, auto-allocate a fresh
-            // non-overlapping supernet rather than colliding on static defaults.
-            let has_explicit_network = toml::from_str::<toml::Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("network").cloned())
-                .is_some();
-            if !has_explicit_network {
-                cfg.network = allocate_auto_network()?;
-            }
+            apply_preseed_network_policy(&raw, &mut cfg)?;
             let pass = resolve_preseed_passphrase(&cfg, opts.passphrase)?;
             (cfg, pass)
         }
@@ -236,6 +228,49 @@ fn resolve_ssh_pubkey(arg: &str) -> Result<String> {
         return Ok(std::fs::read_to_string(path)?.trim().to_string());
     }
     Ok(arg.trim().to_string())
+}
+
+/// Applies auto-CIDR allocation rules to a preseed `ucloud.toml`:
+/// - All 3 CIDR keys (`wireguard_cidr`, `pod_cidr`, `service_cidr`) omitted
+///   (even if other `[network]` keys like `expose_public_ingress` are set):
+///   auto-allocates a fresh non-overlapping supernet while keeping all other
+///   `[network]` fields intact.
+/// - 1 or 2 CIDR keys set: fails with an error instead of silently mixing
+///   explicit CIDRs with shared static defaults.
+/// - All 3 CIDR keys set: keeps the explicit CIDRs verbatim.
+fn apply_preseed_network_policy(
+    raw_toml: &str,
+    cfg: &mut ClusterConfig,
+) -> Result<()> {
+    let val: toml::Value = toml::from_str(raw_toml)?;
+    let net_table = val.get("network").and_then(toml::Value::as_table);
+    let cidr_keys = ["wireguard_cidr", "pod_cidr", "service_cidr"];
+    let present: Vec<&str> = match net_table {
+        Some(tbl) => cidr_keys
+            .iter()
+            .copied()
+            .filter(|k| tbl.contains_key(*k))
+            .collect(),
+        None => Vec::new(),
+    };
+    match present.len() {
+        0 => {
+            let alloc = allocate_auto_network()?;
+            cfg.network.wireguard_cidr = alloc.wireguard_cidr;
+            cfg.network.service_cidr = alloc.service_cidr;
+            cfg.network.pod_cidr = alloc.pod_cidr;
+            cfg.validate()?;
+            Ok(())
+        }
+        3 => Ok(()),
+        _ => bail!(
+            "partial CIDR configuration under `[network]` (found: {}); \
+             specify all three of `wireguard_cidr`, `service_cidr`, and \
+             `pod_cidr`, or omit all three to auto-allocate a non-overlapping \
+             supernet",
+            present.join(", ")
+        ),
+    }
 }
 
 pub async fn cmd_enroll(
@@ -1265,4 +1300,29 @@ fn run_remote_script(
         bail!("remote bootstrap script failed on {target}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preseed_partial_network_auto_allocates_or_rejects_partial_cidrs() {
+        let non_cidr_net = "org_name = \"home\"\nadmin_username = \"alice\"\n\
+            [network]\nexpose_public_ingress = true\nwireguard_port = 51821\n";
+        let mut cfg = ClusterConfig::from_toml(non_cidr_net).unwrap();
+        apply_preseed_network_policy(non_cidr_net, &mut cfg).unwrap();
+        assert!(cfg.network.expose_public_ingress);
+        assert_eq!(cfg.network.wireguard_port, 51821);
+        assert_eq!(cfg.network.wireguard_cidr.prefix_len(), 20);
+        assert_eq!(cfg.network.service_cidr.prefix_len(), 20);
+        assert_eq!(cfg.network.pod_cidr.prefix_len(), 17);
+
+        let partial = "org_name = \"home\"\nadmin_username = \"alice\"\n\
+            [network]\nwireguard_cidr = \"10.80.0.0/20\"\n";
+        let mut cfg_partial = ClusterConfig::from_toml(partial).unwrap();
+        let err = apply_preseed_network_policy(partial, &mut cfg_partial)
+            .unwrap_err();
+        assert!(err.to_string().contains("partial CIDR configuration"));
+    }
 }

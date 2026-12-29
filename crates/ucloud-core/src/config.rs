@@ -402,6 +402,9 @@ impl ClusterConfig {
     }
 
     pub fn from_toml(raw: &str) -> Result<Self, CoreError> {
+        let parsed: toml::Value = toml::from_str(raw)
+            .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+        reject_unknown_toml_keys(&parsed)?;
         let mut cfg: Self = toml::from_str(raw)
             .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
         if cfg.org_domain.trim().is_empty() {
@@ -521,6 +524,107 @@ pub fn validate_dns_label(value: &str, field: &str) -> Result<(), CoreError> {
             "{field} `{value}` must use lowercase [a-z0-9-] \
              and not start or end with `-`"
         )));
+    }
+    Ok(())
+}
+
+fn reject_unknown_toml_keys(val: &toml::Value) -> Result<(), CoreError> {
+    const TOP_KEYS: &[&str] = &[
+        "org_name",
+        "org_domain",
+        "admin_username",
+        "admin_email",
+        "node0",
+        "network",
+        "pki",
+        "maintenance",
+        "storage",
+        "user_quotas",
+        "deploy_cert_manager",
+    ];
+    const NODE0_KEYS: &[&str] = &[
+        "hostname",
+        "endpoint",
+        "ssh_user",
+        "ssh_pubkey",
+        "keep_breakglass_ssh",
+        "delivery",
+        "host_os",
+    ];
+    const NETWORK_KEYS: &[&str] = &[
+        "wireguard_cidr",
+        "wireguard_port",
+        "pod_cidr",
+        "service_cidr",
+        "api_port",
+        "expose_external_api",
+        "expose_public_ingress",
+    ];
+    const PKI_KEYS: &[&str] = &[
+        "root_ca_ttl_days",
+        "intermediate_ca_ttl_days",
+        "user_cert_ttl_days",
+        "node_cert_ttl_days",
+        "service_cert_ttl_days",
+        "shamir_threshold",
+        "shamir_shares",
+    ];
+    const MAINTENANCE_KEYS: &[&str] = &[
+        "unattended_upgrades",
+        "auto_reboot",
+        "window_utc",
+        "max_concurrent_nodes",
+    ];
+    const STORAGE_KEYS: &[&str] = &[
+        "phase1_local_path",
+        "distributed_block_engine",
+        "object_storage_engine",
+        "auto_enable_distributed_min_nodes",
+    ];
+    const QUOTA_KEYS: &[&str] = &[
+        "cpu_requests",
+        "cpu_limits",
+        "memory_requests",
+        "memory_limits",
+        "max_pods",
+    ];
+
+    let Some(table) = val.as_table() else {
+        return Err(CoreError::InvalidConfig(
+            "configuration must be a TOML table".to_string(),
+        ));
+    };
+    check_table_keys(table, None, TOP_KEYS)?;
+    for (section, allowed) in [
+        ("node0", NODE0_KEYS),
+        ("network", NETWORK_KEYS),
+        ("pki", PKI_KEYS),
+        ("maintenance", MAINTENANCE_KEYS),
+        ("storage", STORAGE_KEYS),
+        ("user_quotas", QUOTA_KEYS),
+    ] {
+        if let Some(sub) = table.get(section).and_then(toml::Value::as_table) {
+            check_table_keys(sub, Some(section), allowed)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_table_keys(
+    table: &toml::map::Map<String, toml::Value>,
+    section: Option<&str>,
+    allowed: &[&str],
+) -> Result<(), CoreError> {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let full = match section {
+                Some(sec) => format!("{sec}.{key}"),
+                None => key.clone(),
+            };
+            return Err(CoreError::InvalidConfig(format!(
+                "unknown configuration key `{full}`"
+            )));
+        }
     }
     Ok(())
 }
@@ -721,6 +825,21 @@ mod tests {
         assert_eq!(cfg.node0.endpoint, "");
         assert!(cfg.deploy_cert_manager);
         assert!(cfg.validate().is_ok());
+
+        // Misspelled keys must fail loudly instead of silently reverting to defaults.
+        let typo = ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n\
+             [network]\nexpose_exernal_api = false\n",
+        )
+        .unwrap_err();
+        assert!(typo.to_string().contains("network.expose_exernal_api"));
+
+        let bad_section = ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n\
+             [netwrok]\napi_port = 8443\n",
+        )
+        .unwrap_err();
+        assert!(bad_section.to_string().contains("netwrok"));
     }
 
     #[test]

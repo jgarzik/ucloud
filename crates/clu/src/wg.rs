@@ -188,6 +188,24 @@ pub async fn cmd_wg_up(
     device_name: Option<String>,
     replace: bool,
 ) -> Result<()> {
+    // Pre-check route conflicts using saved local routes BEFORE registering
+    // with Cluster 0 so a refused `clu wg up` never rotates the server-side
+    // preshared key out from under an already-running tunnel.
+    if let Ok(existing_ctx) = load_active_context(org) {
+        if let Some(prev) = load_local_wg_state(&existing_ctx.dir) {
+            if let Ok(prev_conf) = std::fs::read_to_string(&prev.config_path) {
+                let prev_routes = parse_wg_allowed_ips(&prev_conf);
+                if !prev_routes.is_empty() {
+                    resolve_route_conflicts(
+                        &prev_routes,
+                        &prev.interface_name,
+                        replace,
+                    )?;
+                }
+            }
+        }
+    }
+
     let state = cmd_wg_config(org, endpoint, device_name, None).await?;
     let conf_text = std::fs::read_to_string(&state.config_path)?;
     let requested_routes: Vec<Ipv4Net> = parse_wg_allowed_ips(&conf_text);

@@ -35,11 +35,17 @@ impl RouteConflict {
 
 /// Allocates a fresh random `10.<64..=254>.0.0/16` supernet (`/20` WG, `/20`
 /// Services, `/17` Pods) that avoids every locally initialized org, enrolled
-/// context, and active non-default workstation IPv4 route.
+/// context, and equal-or-more-specific workstation IPv4 route.
+///
+/// Broad summary routes (such as OpenVPN `0.0.0.0/1`, `128.0.0.0/1`, or
+/// corporate `10.0.0.0/8`) are ignored because the cluster's `/20` and `/17`
+/// routes win via longest-prefix match.
 pub fn allocate_auto_network() -> Result<NetworkConfig> {
     let mut avoid = collect_local_org_cidrs();
     for route in read_host_ipv4_routes() {
-        avoid.push(route.net);
+        if route.net.prefix_len() >= 16 {
+            avoid.push(route.net);
+        }
     }
     let seed: u64 = rand::rng().random();
     Ok(NetworkConfig::allocate_non_overlapping(&avoid, seed)?)
@@ -210,8 +216,13 @@ pub fn parse_ip_route_output(output: &str) -> Vec<HostRoute> {
     routes
 }
 
-/// Checks whether any requested WireGuard route overlaps an active route on a
-/// *different* host interface (`iface != own_iface`).
+/// Checks whether any requested WireGuard route overlaps an equal or
+/// more-specific active route on a *different* host interface
+/// (`iface != own_iface`).
+///
+/// Strictly broader host routes (such as OpenVPN `0.0.0.0/1`, `128.0.0.0/1`,
+/// or a corporate `10.0.0.0/8` summary route) are not flagged because the
+/// requested cluster route wins via longest-prefix match.
 pub fn find_route_conflicts(
     requested: &[Ipv4Net],
     own_iface: &str,
@@ -221,6 +232,9 @@ pub fn find_route_conflicts(
     for &req in requested {
         for hr in host_routes {
             if hr.iface == own_iface {
+                continue;
+            }
+            if hr.net.prefix_len() < req.prefix_len() {
                 continue;
             }
             if cidrs_overlap(req, hr.net) {
@@ -286,6 +300,31 @@ mod tests {
 
         let c_self = find_route_conflicts(&req, "uc-home", &host_routes);
         assert_eq!(c_self, Vec::new());
+
+        // Broad VPN summary routes (0.0.0.0/1, 128.0.0.0/1, 10.0.0.0/8) must
+        // NOT block more-specific cluster /20 or /17 routes.
+        let broad_vpn = vec![
+            HostRoute {
+                net: "0.0.0.0/1".parse().unwrap(),
+                iface: "tun0".to_string(),
+            },
+            HostRoute {
+                net: "128.0.0.0/1".parse().unwrap(),
+                iface: "tun0".to_string(),
+            },
+            HostRoute {
+                net: "10.0.0.0/8".parse().unwrap(),
+                iface: "corp0".to_string(),
+            },
+        ];
+        let cluster_req = vec![
+            "10.143.0.0/20".parse().unwrap(),
+            "10.143.128.0/17".parse().unwrap(),
+        ];
+        assert_eq!(
+            find_route_conflicts(&cluster_req, "uc-work", &broad_vpn),
+            Vec::new()
+        );
     }
 
     #[test]
