@@ -12,9 +12,9 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::BootstrapBundle;
 use ucloud_core::{
-    ClusterConfig, ClusterId, NodeCapabilities, NodeId, NodeRecord, NodeRole,
-    NodeState, NodeStatusRecord, OrgId, PolicyConstraints, PrincipalKind,
-    PrincipalRecord, Role, WgDeviceRecord,
+    ClusterConfig, ClusterId, ClusterSshPolicy, NodeCapabilities, NodeId,
+    NodeRecord, NodeRole, NodeState, NodeStatusRecord, OrgId,
+    PolicyConstraints, PrincipalKind, PrincipalRecord, Role, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -546,7 +546,15 @@ impl AppState {
             }
         }
 
+        let ssh_policy: ClusterSshPolicy =
+            get_json(self.store(), "/ucloud/ssh_policy")
+                .await?
+                .unwrap_or_default();
         let now = Utc::now();
+        let active_unseal = ssh_policy
+            .unsealed_until
+            .filter(|until| ssh_policy.sealed && *until > now);
+
         let mut next_cache = current.bootstrap_cache.clone();
         next_cache.revision += 1;
         next_cache.updated_at = now;
@@ -554,6 +562,8 @@ impl AppState {
             ucloud_manifest::BootstrapCacheSection::default_expires_at(now);
         next_cache.cluster0_endpoints = endpoints;
         next_cache.wireguard_peers = peers;
+        next_cache.ssh_sealed = ssh_policy.sealed;
+        next_cache.ssh_unsealed_until = active_unseal;
         Ok(next_cache)
     }
 }

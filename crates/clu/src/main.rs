@@ -111,6 +111,11 @@ enum Command {
         #[arg(long)]
         connect: bool,
 
+        /// Seal break-glass SSH cluster-wide once `--connect` verifies
+        /// WireGuard and k3s health.
+        #[arg(long)]
+        seal: bool,
+
         /// Local directory containing prebuilt `clud` and `ucloud-ctl` binaries.
         #[arg(long)]
         stage_bins: Option<PathBuf>,
@@ -233,6 +238,24 @@ enum ClusterCmd {
         /// Skip interactive confirmation prompt.
         #[arg(long)]
         yes: bool,
+    },
+    /// Seal break-glass SSH (TCP 22) cluster-wide across all nodes.
+    Seal {
+        /// Optional audit reason for sealing SSH.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Seal even if `k3s` is not yet reporting healthy.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Temporarily unseal break-glass SSH for emergency maintenance (auto-reseals).
+    Unseal {
+        /// Mandatory auto-reseal window (e.g. `30m`, `1h`; default `30m`, max `2h`).
+        #[arg(long, default_value = "30m")]
+        ttl: String,
+        /// Optional audit reason for unsealing SSH.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -404,6 +427,9 @@ enum WgCmd {
         /// bringing this tunnel up.
         #[arg(long)]
         replace: bool,
+        /// Seal break-glass SSH cluster-wide once WireGuard and k3s are verified.
+        #[arg(long)]
+        seal: bool,
     },
     /// Tear down the local WireGuard tunnel.
     Down,
@@ -573,6 +599,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             node_endpoint,
             ha_peers,
             connect,
+            seal,
             stage_bins,
             kit,
             passphrase,
@@ -589,6 +616,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 node_endpoint,
                 ha_peers,
                 connect,
+                seal,
                 stage_bins,
                 kit,
                 passphrase,
@@ -675,6 +703,13 @@ async fn dispatch_cluster(
                 yes,
             )
             .await
+        }
+        ClusterCmd::Seal { reason, force } => {
+            commands::cmd_cluster_seal(org, endpoint, reason, force).await
+        }
+        ClusterCmd::Unseal { ttl, reason } => {
+            commands::cmd_cluster_unseal(org, endpoint, Some(&ttl), reason)
+                .await
         }
     }
 }
@@ -797,9 +832,11 @@ async fn dispatch_wg(
             let _ = wg::cmd_wg_config(org, endpoint, device, out).await?;
             Ok(())
         }
-        WgCmd::Up { device, replace } => {
-            wg::cmd_wg_up(org, endpoint, device, replace).await
-        }
+        WgCmd::Up {
+            device,
+            replace,
+            seal,
+        } => wg::cmd_wg_up(org, endpoint, device, replace, seal).await,
         WgCmd::Down => wg::cmd_wg_down(org),
         WgCmd::Status => wg::cmd_wg_status(org),
         WgCmd::List => wg::cmd_wg_list(org, endpoint).await,

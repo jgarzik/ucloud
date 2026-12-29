@@ -207,6 +207,97 @@ pub struct IssuedCertRecord {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// Cluster-wide break-glass SSH seal policy stored in `ucloud-etcd` and
+/// propagated to all nodes via the signed Global Manifest bootstrap cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSshPolicy {
+    /// When `true`, `clud` drops inbound TCP 22 on all interfaces (public and
+    /// `wg0`) unless `unsealed_until` is in the future.
+    #[serde(default)]
+    pub sealed: bool,
+    /// Optional temporary break-glass unseal expiry (UTC). Once passed, `clud`
+    /// automatically re-seals TCP 22 locally even if `ucloud-ctl` is offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsealed_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Parses a compact human-readable duration such as `"30m"`, `"2h"`, `"900s"`,
+/// `"1h30m"`, or plain seconds `"600"` into total seconds.
+pub fn parse_duration_secs(raw: &str) -> Result<u64, crate::CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::CoreError::InvalidConfig(
+            "duration cannot be empty".to_string(),
+        ));
+    }
+    if let Ok(plain_secs) = trimmed.parse::<u64>() {
+        if plain_secs == 0 {
+            return Err(crate::CoreError::InvalidConfig(
+                "duration must be greater than zero".to_string(),
+            ));
+        }
+        return Ok(plain_secs);
+    }
+
+    let mut total: u64 = 0;
+    let mut digits = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            continue;
+        }
+        if digits.is_empty() {
+            return Err(crate::CoreError::InvalidConfig(format!(
+                "invalid duration `{raw}` (expected e.g. `15m`, `30m`, `1h30m`, `900s`)"
+            )));
+        }
+        let val: u64 = digits.parse().map_err(|_| {
+            crate::CoreError::InvalidConfig(format!(
+                "duration `{raw}` overflows"
+            ))
+        })?;
+        digits.clear();
+        let mult: u64 = match ch {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3600,
+            'd' | 'D' => 86_400,
+            _ => {
+                return Err(crate::CoreError::InvalidConfig(format!(
+                    "unknown duration unit `{ch}` in `{raw}` (use s, m, h, or d)"
+                )));
+            }
+        };
+        let part = val.checked_mul(mult).ok_or_else(|| {
+            crate::CoreError::InvalidConfig(format!(
+                "duration `{raw}` overflows"
+            ))
+        })?;
+        total = total.checked_add(part).ok_or_else(|| {
+            crate::CoreError::InvalidConfig(format!(
+                "duration `{raw}` overflows"
+            ))
+        })?;
+    }
+    if !digits.is_empty() {
+        return Err(crate::CoreError::InvalidConfig(format!(
+            "trailing number without unit in duration `{raw}`"
+        )));
+    }
+    if total == 0 {
+        return Err(crate::CoreError::InvalidConfig(
+            "duration must be greater than zero".to_string(),
+        ));
+    }
+    Ok(total)
+}
+
 /// High-level cluster summary returned by `clu status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterStatus {
@@ -225,4 +316,26 @@ pub struct ClusterStatus {
     pub active_certs: usize,
     pub k3s_healthy: bool,
     pub cert_manager_ready: bool,
+    #[serde(default)]
+    pub ssh_sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_unsealed_until: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration_secs;
+
+    #[test]
+    fn parses_human_durations_and_rejects_invalid_inputs() {
+        assert_eq!(parse_duration_secs("30m").unwrap(), 1800);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1h30m").unwrap(), 5400);
+        assert_eq!(parse_duration_secs("900s").unwrap(), 900);
+        assert_eq!(parse_duration_secs("600").unwrap(), 600);
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("0m").is_err());
+        assert!(parse_duration_secs("15x").is_err());
+        assert!(parse_duration_secs("1h30").is_err());
+    }
 }

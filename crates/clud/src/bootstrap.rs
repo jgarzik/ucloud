@@ -1016,6 +1016,9 @@ fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
             .then_some(bundle.config.network.api_port),
         expose_public_ingress: bundle.config.network.expose_public_ingress,
         allow_breakglass_ssh: bundle.config.node0.keep_breakglass_ssh,
+        applied_allow_breakglass_ssh: Some(
+            bundle.config.node0.keep_breakglass_ssh,
+        ),
     };
     write_file_mode(
         &node_dir.join("state.json"),

@@ -48,6 +48,7 @@ pub struct BootstrapCeremonyOpts {
     pub node_endpoint: Option<String>,
     pub ha_peers: Vec<String>,
     pub connect: bool,
+    pub seal: bool,
     pub stage_bins: Option<PathBuf>,
     pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
@@ -162,6 +163,7 @@ pub async fn cmd_bootstrap_ceremony(
         &ctx_dir,
         mode,
         opts.connect,
+        opts.seal,
         opts.endpoint_override,
     )
     .await
@@ -254,6 +256,7 @@ fn bootstrap_primary_node(
     Ok((node0_wg_ip, ctx_dir))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_bootstrap_summary(
     cfg: &ClusterConfig,
     org_id: &OrgId,
@@ -261,6 +264,7 @@ async fn finish_bootstrap_summary(
     ctx_dir: &Path,
     mode: &str,
     connect: bool,
+    seal: bool,
     endpoint_override: Option<String>,
 ) -> Result<()> {
     println!(
@@ -279,19 +283,38 @@ async fn finish_bootstrap_summary(
             endpoint_override.clone(),
             None,
             false,
+            false,
         )
         .await?;
         crate::wg::cmd_kubeconfig(
             Some(&cfg.org_name),
-            endpoint_override,
+            endpoint_override.clone(),
             None,
             false,
         )
         .await?;
+        if seal {
+            println!("Verifying WireGuard + k3s health and sealing SSH...");
+            crate::commands::cmd_cluster_seal(
+                Some(&cfg.org_name),
+                endpoint_override,
+                Some("sealed via clu bootstrap --connect --seal".to_string()),
+                false,
+            )
+            .await?;
+        }
     } else {
+        if seal {
+            println!(
+                "Note: `--seal` is applied only after `--connect` verifies \
+                 WireGuard + k3s; run `clu --org {} wg up --seal` or \
+                 `clu --org {} cluster seal` once connected.",
+                cfg.org_name, cfg.org_name
+            );
+        }
         println!("Next:");
         println!("  clu --org {} status", cfg.org_name);
-        println!("  clu --org {} wg up", cfg.org_name);
+        println!("  clu --org {} wg up --seal", cfg.org_name);
         println!("  clu --org {} kubeconfig", cfg.org_name);
     }
     Ok(())
@@ -655,6 +678,8 @@ fn build_genesis_manifest(
             endpoints,
         }],
         recovery_snapshot_refs: Vec::new(),
+        ssh_sealed: false,
+        ssh_unsealed_until: None,
     };
 
     let signers = [(root_kp, org_root.root_ca_cert_pem.as_str())];
@@ -1342,6 +1367,7 @@ mod tests {
             node_endpoint: None,
             ha_peers: Vec::new(),
             connect: false,
+            seal: false,
             stage_bins: None,
             kit: None,
             passphrase: None,

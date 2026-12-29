@@ -21,26 +21,29 @@ use tracing::{info, warn};
 use ucloud_api::{
     build_server_tls_config, AdminRecoveryPayload, AdminRecoveryRequest,
     AllocateControllerIpRequest, AllocateControllerIpResponse,
-    CertRenewRequest, CreateNodeRequest, CreateNodeResponse,
-    CreateUserRequest, CreateUserResponse, EnableHaResponse, HealthResponse,
-    IssueServiceCertRequest, KubeconfigResponse, MaintenanceStatusResponse,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeJoinRequest,
-    NodeJoinResponse, NodeRebootRequest, NodeRebootResponse,
-    PauseMaintenanceRequest, RegisterControllerRequest,
-    RegisterControllerResponse, RegisterWgDeviceRequest,
-    RegisterWgDeviceResponse, ResumeMaintenanceRequest,
-    RevokeControllerRequest, RevokeResponse, UpdateManifestRequest,
-    UserEnrollRequest, UserEnrollResponse,
+    CertRenewRequest, ClusterSshPolicyResponse, CreateNodeRequest,
+    CreateNodeResponse, CreateUserRequest, CreateUserResponse,
+    EnableHaResponse, HealthResponse, IssueServiceCertRequest,
+    KubeconfigResponse, MaintenanceStatusResponse, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, NodeJoinRequest, NodeJoinResponse,
+    NodeRebootRequest, NodeRebootResponse, PauseMaintenanceRequest,
+    RegisterControllerRequest, RegisterControllerResponse,
+    RegisterWgDeviceRequest, RegisterWgDeviceResponse,
+    ResumeMaintenanceRequest, RevokeControllerRequest, RevokeResponse,
+    SealClusterSshRequest, UnsealClusterSshRequest, UpdateManifestRequest,
+    UserEnrollRequest, UserEnrollResponse, DEFAULT_SSH_UNSEAL_TTL_SECS,
+    MAX_SSH_UNSEAL_TTL_SECS,
 };
 use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
 };
 use ucloud_core::{
     authorize, validate_dns_label, validate_wg_endpoint, Action,
-    CallerIdentity, ClusterStatus, EnrollmentTokenRecord, HaMode,
-    IssuedCertRecord, MaintenanceState, NodeCapabilities, NodeId, NodeRecord,
-    NodeRole, NodeState, NodeStatusRecord, PolicyConstraints, PrincipalId,
-    PrincipalKind, PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
+    CallerIdentity, ClusterSshPolicy, ClusterStatus, EnrollmentTokenRecord,
+    HaMode, IssuedCertRecord, MaintenanceState, NodeCapabilities, NodeId,
+    NodeRecord, NodeRole, NodeState, NodeStatusRecord, PolicyConstraints,
+    PrincipalId, PrincipalKind, PrincipalRecord, Role, TokenPurpose,
+    WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -82,6 +85,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/manifest", get(get_manifest))
         .route("/v1/status", get(get_status))
         .route("/v1/cluster/enable-ha", post(enable_ha))
+        .route("/v1/cluster/seal", post(seal_cluster_ssh))
+        .route("/v1/cluster/unseal", post(unseal_cluster_ssh))
         .route("/v1/controllers/allocate-ip", post(allocate_controller_ip))
         .route("/v1/controllers/register", post(register_controller))
         .route("/v1/controllers/{node_id}/revoke", post(revoke_controller))
@@ -472,6 +477,11 @@ async fn get_status(
     let (k3s_healthy, cert_manager_ready) =
         probe_k8s_health(state.kubeconfig()).await;
 
+    let ssh_unsealed_until = manifest
+        .bootstrap_cache
+        .ssh_unsealed_until
+        .filter(|until| manifest.bootstrap_cache.ssh_sealed && *until > now);
+
     Ok(Json(ClusterStatus {
         org_id: manifest.authoritative.org_id,
         org_name: manifest.authoritative.org_name,
@@ -488,6 +498,76 @@ async fn get_status(
         active_certs,
         k3s_healthy,
         cert_manager_ready,
+        ssh_sealed: manifest.bootstrap_cache.ssh_sealed,
+        ssh_unsealed_until,
+    }))
+}
+
+async fn seal_cluster_ssh(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<SealClusterSshRequest>,
+) -> Result<Json<ClusterSshPolicyResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::SealClusterSsh)?;
+
+    let policy = ClusterSshPolicy {
+        sealed: true,
+        unsealed_until: None,
+        updated_by: Some(caller.username.clone()),
+        reason: req.reason,
+        updated_at: Some(Utc::now()),
+    };
+    put_json(state.store(), "/ucloud/ssh_policy", &policy).await?;
+    let updated = state.refresh_manifest_cache().await?;
+    info!(
+        actor = %caller.username,
+        cache_rev = updated.bootstrap_cache.revision,
+        "sealed break-glass SSH cluster-wide"
+    );
+    Ok(Json(ClusterSshPolicyResponse {
+        ssh_sealed: updated.bootstrap_cache.ssh_sealed,
+        ssh_unsealed_until: updated.bootstrap_cache.ssh_unsealed_until,
+        manifest_cache_rev: updated.bootstrap_cache.revision,
+    }))
+}
+
+async fn unseal_cluster_ssh(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<UnsealClusterSshRequest>,
+) -> Result<Json<ClusterSshPolicyResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::SealClusterSsh)?;
+
+    let ttl_secs = req.ttl_secs.unwrap_or(DEFAULT_SSH_UNSEAL_TTL_SECS);
+    if ttl_secs == 0 || ttl_secs > MAX_SSH_UNSEAL_TTL_SECS {
+        return Err(CtlError::BadRequest(format!(
+            "unseal TTL must be between 1s and {MAX_SSH_UNSEAL_TTL_SECS}s (2h)"
+        )));
+    }
+    let now = Utc::now();
+    let until =
+        now + Duration::seconds(i64::try_from(ttl_secs).unwrap_or(7200));
+    let policy = ClusterSshPolicy {
+        sealed: true,
+        unsealed_until: Some(until),
+        updated_by: Some(caller.username.clone()),
+        reason: req.reason,
+        updated_at: Some(now),
+    };
+    put_json(state.store(), "/ucloud/ssh_policy", &policy).await?;
+    let updated = state.refresh_manifest_cache().await?;
+    info!(
+        actor = %caller.username,
+        unsealed_until = %until,
+        cache_rev = updated.bootstrap_cache.revision,
+        "temporarily unsealed break-glass SSH cluster-wide"
+    );
+    Ok(Json(ClusterSshPolicyResponse {
+        ssh_sealed: updated.bootstrap_cache.ssh_sealed,
+        ssh_unsealed_until: updated.bootstrap_cache.ssh_unsealed_until,
+        manifest_cache_rev: updated.bootstrap_cache.revision,
     }))
 }
 
@@ -4231,5 +4311,133 @@ mod tests {
         assert_eq!(before.spiffe_uri, after.spiffe_uri);
         assert_eq!(before.dns_names, after.dns_names);
         assert_eq!(before.ip_addrs, after.ip_addrs);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cluster_ssh_seal_unseal_enforces_rbac_ttl_cap_and_updates_manifest(
+    ) {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+        let admin = build_mtls_client(
+            &ca,
+            &srv.init.admin_cert.chain_pem,
+            srv.init.admin_cert.key_pem.as_deref().unwrap(),
+        )
+        .unwrap();
+
+        // Developer cannot seal or unseal cluster SSH.
+        let dev_resp: CreateUserResponse = admin
+            .post(format!("{}/v1/users", srv.base))
+            .json(&CreateUserRequest {
+                username: "bob".into(),
+                email: None,
+                kind: PrincipalKind::Human,
+                role: Role::Developer,
+                constraints: PolicyConstraints::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (dev_csr, dev_key) = generate_p384_csr("bob", &[], &[]).unwrap();
+        let dev_enrolled: UserEnrollResponse = build_pinned_client(&ca)
+            .unwrap()
+            .post(format!("{}/v1/enroll/user", srv.base))
+            .json(&UserEnrollRequest {
+                enroll_token: dev_resp.invite.enroll_token.clone(),
+                csr_pem: dev_csr,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dev =
+            build_mtls_client(&ca, &dev_enrolled.cert.chain_pem, &dev_key)
+                .unwrap();
+
+        assert_eq!(
+            dev.post(format!("{}/v1/cluster/seal", srv.base))
+                .json(&SealClusterSshRequest::default())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // Admin seals cluster SSH -> reflected in status & signed GlobalManifest.
+        let sealed: ClusterSshPolicyResponse = admin
+            .post(format!("{}/v1/cluster/seal", srv.base))
+            .json(&SealClusterSshRequest {
+                reason: Some("post-bootstrap lockdown".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sealed.ssh_sealed);
+        assert!(sealed.ssh_unsealed_until.is_none());
+
+        let manifest: GlobalManifest = admin
+            .get(format!("{}/v1/manifest", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(manifest.bootstrap_cache.ssh_sealed);
+        assert!(!manifest
+            .bootstrap_cache
+            .allow_breakglass_ssh_at(true, Utc::now()));
+
+        // Unseal exceeding 2h hard cap is rejected (400).
+        assert_eq!(
+            admin
+                .post(format!("{}/v1/cluster/unseal", srv.base))
+                .json(&UnsealClusterSshRequest {
+                    ttl_secs: Some(MAX_SSH_UNSEAL_TTL_SECS + 60),
+                    reason: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        // Unseal with 30m TTL opens SSH temporarily while staying sealed=true.
+        let unsealed: ClusterSshPolicyResponse = admin
+            .post(format!("{}/v1/cluster/unseal", srv.base))
+            .json(&UnsealClusterSshRequest {
+                ttl_secs: Some(1800),
+                reason: Some("emergency host inspection".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(unsealed.ssh_sealed);
+        assert!(unsealed.ssh_unsealed_until.is_some());
+
+        let status: ClusterStatus = admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(status.ssh_sealed);
+        assert!(status.ssh_unsealed_until.is_some());
     }
 }

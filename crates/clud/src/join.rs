@@ -43,22 +43,16 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         generate_p384_csr(&bundle.hostname, &[], &[])?;
 
     let mut peer_psks: BTreeMap<NodeId, String> = BTreeMap::new();
-    driver.configure_wireguard(
-        bundle.assigned_wg_ip,
-        bundle.wireguard_prefix_len,
-        bundle.wireguard_port,
+    configure_worker_network(
+        &driver,
+        &bundle,
         &wg_kp.private_key_b64,
         &bundle.manifest.bootstrap_cache.wireguard_peers,
         &peer_psks,
-    )?;
-
-    let (controller_wg_ips, cluster_node_wg_ips) =
-        firewall_peer_sets(&bundle.manifest.bootstrap_cache.wireguard_peers);
-    apply_worker_firewall(
-        &driver,
-        &bundle,
-        controller_wg_ips,
-        cluster_node_wg_ips,
+        bundle.manifest.bootstrap_cache.allow_breakglass_ssh_at(
+            bundle.keep_breakglass_ssh,
+            chrono::Utc::now(),
+        ),
     )?;
 
     let capabilities = driver.collect_capabilities();
@@ -84,17 +78,19 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         info!("configured FIPS 203 ML-KEM-1024 WireGuard PSK with Cluster 0");
     }
 
-    driver.configure_wireguard(
-        bundle.assigned_wg_ip,
-        bundle.wireguard_prefix_len,
-        bundle.wireguard_port,
+    let effective_ssh =
+        joined.manifest.bootstrap_cache.allow_breakglass_ssh_at(
+            bundle.keep_breakglass_ssh,
+            chrono::Utc::now(),
+        );
+    configure_worker_network(
+        &driver,
+        &bundle,
         &wg_kp.private_key_b64,
         &joined.wireguard_peers,
         &peer_psks,
+        effective_ssh,
     )?;
-    let (joined_ctrls, joined_nodes) =
-        firewall_peer_sets(&joined.wireguard_peers);
-    apply_worker_firewall(&driver, &bundle, joined_ctrls, joined_nodes)?;
 
     persist_joined_node(
         &bundle,
@@ -102,6 +98,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
         &node_key_pem,
         &wg_kp.private_key_b64,
         peer_psks,
+        effective_ssh,
     )?;
 
     wait_for_wg_k3s(&joined.k3s_server_url).await;
@@ -124,18 +121,29 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_worker_firewall(
+fn configure_worker_network(
     driver: &dyn OsDriver,
     bundle: &NodeJoinBundle,
-    controller_wg_ips: Vec<std::net::Ipv4Addr>,
-    cluster_node_wg_ips: Vec<std::net::Ipv4Addr>,
+    wg_private_key: &str,
+    peers: &[ucloud_core::WireGuardPeer],
+    peer_psks: &BTreeMap<NodeId, String>,
+    allow_breakglass_ssh: bool,
 ) -> Result<()> {
+    driver.configure_wireguard(
+        bundle.assigned_wg_ip,
+        bundle.wireguard_prefix_len,
+        bundle.wireguard_port,
+        wg_private_key,
+        peers,
+        peer_psks,
+    )?;
+    let (controller_wg_ips, cluster_node_wg_ips) = firewall_peer_sets(peers);
     driver.apply_firewall(&FirewallSpec {
         wireguard_port: bundle.wireguard_port,
         api_port: 8443,
         expose_api_port: None,
         expose_public_ingress: false,
-        allow_breakglass_ssh: bundle.keep_breakglass_ssh,
+        allow_breakglass_ssh,
         controller_wg_ips,
         cluster_node_wg_ips,
     })
@@ -147,6 +155,7 @@ fn persist_joined_node(
     node_key_pem: &str,
     wg_private_key: &str,
     peer_psks: BTreeMap<NodeId, String>,
+    applied_allow_breakglass_ssh: bool,
 ) -> Result<()> {
     let node_dir = Path::new("/var/lib/ucloud/node");
     std::fs::create_dir_all(node_dir)?;
@@ -176,6 +185,7 @@ fn persist_joined_node(
         expose_api_port: None,
         expose_public_ingress: false,
         allow_breakglass_ssh: bundle.keep_breakglass_ssh,
+        applied_allow_breakglass_ssh: Some(applied_allow_breakglass_ssh),
     };
     write_file_mode(
         &node_dir.join("state.json"),

@@ -229,6 +229,34 @@ pub struct EnableHaResponse {
     pub authoritative_revision: u64,
 }
 
+/// Default emergency SSH unseal window (30 minutes).
+pub const DEFAULT_SSH_UNSEAL_TTL_SECS: u64 = 30 * 60;
+/// Hard server-enforced ceiling for emergency SSH unseal windows (2 hours).
+pub const MAX_SSH_UNSEAL_TTL_SECS: u64 = 2 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SealClusterSshRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UnsealClusterSshRequest {
+    /// Mandatory TTL in seconds (default 1800s / 30m, hard cap 7200s / 2h).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterSshPolicyResponse {
+    pub ssh_sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_unsealed_until: Option<DateTime<Utc>>,
+    pub manifest_cache_rev: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IssueServiceCertRequest {
     pub common_name: String,

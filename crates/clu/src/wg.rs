@@ -187,6 +187,7 @@ pub async fn cmd_wg_up(
     endpoint: Option<String>,
     device_name: Option<String>,
     replace: bool,
+    seal: bool,
 ) -> Result<()> {
     // Pre-check route conflicts using saved local routes BEFORE registering
     // with Cluster 0 so a refused `clu wg up` never rotates the server-side
@@ -206,7 +207,8 @@ pub async fn cmd_wg_up(
         }
     }
 
-    let state = cmd_wg_config(org, endpoint, device_name, None).await?;
+    let state =
+        cmd_wg_config(org, endpoint.clone(), device_name, None).await?;
     let conf_text = std::fs::read_to_string(&state.config_path)?;
     let requested_routes: Vec<Ipv4Net> = parse_wg_allowed_ips(&conf_text);
     resolve_route_conflicts(
@@ -234,6 +236,16 @@ pub async fn cmd_wg_up(
         "WireGuard interface `{}` is UP ({}/{}).",
         state.interface_name, state.wireguard_ip, state.wireguard_prefix_len
     );
+    if seal {
+        println!("Verifying WireGuard + k3s health before sealing SSH...");
+        crate::commands::cmd_cluster_seal(
+            org,
+            endpoint,
+            Some("sealed via clu wg up --seal".to_string()),
+            false,
+        )
+        .await?;
+    }
     Ok(())
 }
 

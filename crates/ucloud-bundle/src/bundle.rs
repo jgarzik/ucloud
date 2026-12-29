@@ -549,6 +549,8 @@ fn build_initial_manifest(
             endpoints,
         }],
         recovery_snapshot_refs: vec![],
+        ssh_sealed: false,
+        ssh_unsealed_until: None,
     };
 
     let ctl_key = controller_cert

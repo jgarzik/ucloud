@@ -13,10 +13,11 @@ pub use config::{
 pub use error::CoreError;
 pub use ids::{ClusterId, NetworkId, NodeId, OrgId, PrincipalId};
 pub use model::{
-    ClusterStatus, DiskDevice, EnrollmentTokenRecord, IssuedCertRecord,
-    MaintenanceState, NodeCapabilities, NodeRecord, NodeRole, NodeState,
-    NodeStatusRecord, PrincipalRecord, RebootLockRecord, RebootPhase,
-    TokenPurpose, WgDeviceRecord, WireGuardPeer,
+    parse_duration_secs, ClusterSshPolicy, ClusterStatus, DiskDevice,
+    EnrollmentTokenRecord, IssuedCertRecord, MaintenanceState,
+    NodeCapabilities, NodeRecord, NodeRole, NodeState, NodeStatusRecord,
+    PrincipalRecord, RebootLockRecord, RebootPhase, TokenPurpose,
+    WgDeviceRecord, WireGuardPeer,
 };
 pub use rbac::{
     authorize, Action, CallerIdentity, PolicyConstraints, PrincipalKind, Role,

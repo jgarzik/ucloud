@@ -731,6 +731,9 @@ fn persist_controller_node_state(
             .then_some(payload.config.network.api_port),
         expose_public_ingress: payload.config.network.expose_public_ingress,
         allow_breakglass_ssh: payload.config.node0.keep_breakglass_ssh,
+        applied_allow_breakglass_ssh: Some(
+            payload.config.node0.keep_breakglass_ssh,
+        ),
     };
     write_file_mode(
         &node_dir.join("state.json"),

@@ -7,10 +7,11 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use dialoguer::{Confirm, Password};
 use ucloud_api::{
-    build_pinned_client, CreateNodeRequest, CreateNodeResponse,
-    CreateUserRequest, CreateUserResponse, IssueServiceCertRequest,
-    MaintenanceStatusResponse, NodeRebootRequest, NodeRebootResponse,
-    PauseMaintenanceRequest, ResumeMaintenanceRequest, RevokeResponse,
+    build_pinned_client, ClusterSshPolicyResponse, CreateNodeRequest,
+    CreateNodeResponse, CreateUserRequest, CreateUserResponse,
+    IssueServiceCertRequest, MaintenanceStatusResponse, NodeRebootRequest,
+    NodeRebootResponse, PauseMaintenanceRequest, ResumeMaintenanceRequest,
+    RevokeResponse, SealClusterSshRequest, UnsealClusterSshRequest,
     UserEnrollRequest, UserEnrollResponse,
 };
 use ucloud_bundle::{
@@ -487,7 +488,90 @@ pub async fn cmd_status(
             "pending"
         }
     );
+    let ssh_note = if st.ssh_sealed {
+        match st.ssh_unsealed_until {
+            Some(until) => format!(
+                "temporarily unsealed until {} (auto-reseals)",
+                until.to_rfc3339()
+            ),
+            None => "sealed (TCP 22 dropped cluster-wide)".to_string(),
+        }
+    } else {
+        "open (run `clu cluster seal` once WireGuard + k3s are verified)"
+            .to_string()
+    };
+    println!("SSH Policy:   {ssh_note}");
     warn_if_plaintext_backups_linger(&st.org_name);
+    Ok(())
+}
+
+pub async fn cmd_cluster_seal(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    reason: Option<String>,
+    force: bool,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    if !force {
+        let st: ClusterStatus = client.get_json("/v1/status").await?;
+        if !st.k3s_healthy {
+            bail!(
+                "refusing to seal break-glass SSH while k3s is unready; wait \
+                 until `clu status` shows `k3s=ready` or pass `--force`"
+            );
+        }
+    }
+    let resp: ClusterSshPolicyResponse = client
+        .post_json("/v1/cluster/seal", &SealClusterSshRequest { reason })
+        .await?;
+    println!(
+        "Break-glass SSH sealed cluster-wide (manifest cache rev {}).",
+        resp.manifest_cache_rev
+    );
+    println!(
+        "All nodes will drop inbound TCP 22 on their next heartbeat \
+         (~15s). Use `clu cluster unseal --ttl 30m` for time-boxed \
+         emergency access."
+    );
+    Ok(())
+}
+
+pub async fn cmd_cluster_unseal(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    ttl: Option<&str>,
+    reason: Option<String>,
+) -> Result<()> {
+    let ttl_secs = match ttl {
+        Some(raw) => Some(ucloud_core::parse_duration_secs(raw)?),
+        None => None,
+    };
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let resp: ClusterSshPolicyResponse = client
+        .post_json(
+            "/v1/cluster/unseal",
+            &UnsealClusterSshRequest { ttl_secs, reason },
+        )
+        .await?;
+    if let Some(until) = resp.ssh_unsealed_until {
+        println!(
+            "Break-glass SSH temporarily unsealed until {} (manifest cache \
+             rev {}).",
+            until.to_rfc3339(),
+            resp.manifest_cache_rev
+        );
+        println!(
+            "Nodes will automatically re-seal TCP 22 when the window expires \
+             (or immediately via `clu cluster seal`)."
+        );
+    } else {
+        println!(
+            "Updated SSH policy (manifest cache rev {}).",
+            resp.manifest_cache_rev
+        );
+    }
     Ok(())
 }
 

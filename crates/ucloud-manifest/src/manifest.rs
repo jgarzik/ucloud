@@ -133,11 +133,37 @@ pub struct BootstrapCacheSection {
     pub wireguard_peers: Vec<WireGuardPeer>,
     pub clusters: Vec<ClusterDirectoryEntry>,
     pub recovery_snapshot_refs: Vec<String>,
+    /// Cluster-wide break-glass SSH seal state. When `true`, `clud` drops
+    /// inbound TCP 22 on all interfaces unless `ssh_unsealed_until` is in the
+    /// future.
+    #[serde(default)]
+    pub ssh_sealed: bool,
+    /// Optional time-boxed emergency unseal expiry (UTC). Once expired, `clud`
+    /// automatically re-seals TCP 22 locally even without controller contact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_unsealed_until: Option<DateTime<Utc>>,
 }
 
 impl BootstrapCacheSection {
     pub fn default_expires_at(updated_at: DateTime<Utc>) -> DateTime<Utc> {
         updated_at + Duration::days(DEFAULT_CACHE_TTL_DAYS)
+    }
+
+    /// Computes whether break-glass SSH (TCP 22) should be allowed at `now`.
+    ///
+    /// - When the cluster is NOT sealed, falls back to the node's local
+    ///   `default_allow` bootstrap flag.
+    /// - When the cluster IS sealed, allows TCP 22 strictly while
+    ///   `now < ssh_unsealed_until`.
+    pub fn allow_breakglass_ssh_at(
+        &self,
+        default_allow: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !self.ssh_sealed {
+            return default_allow;
+        }
+        self.ssh_unsealed_until.is_some_and(|until| now < until)
     }
 }
 
@@ -646,6 +672,8 @@ mod tests {
                 endpoints: vec!["https://10.90.0.1:8443".to_string()],
             }],
             recovery_snapshot_refs: vec![],
+            ssh_sealed: false,
+            ssh_unsealed_until: None,
         };
 
         let ctl_key = ctl_cert.key_pem.clone().unwrap();
@@ -880,6 +908,8 @@ mod tests {
             wireguard_peers: vec![],
             clusters: vec![],
             recovery_snapshot_refs: vec![],
+            ssh_sealed: false,
+            ssh_unsealed_until: None,
         };
 
         let res = GlobalManifest::build_and_sign(

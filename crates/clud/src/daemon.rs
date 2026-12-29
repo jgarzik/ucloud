@@ -45,6 +45,10 @@ pub struct NodeStateFile {
     pub expose_public_ingress: bool,
     #[serde(default)]
     pub allow_breakglass_ssh: bool,
+    /// Last break-glass SSH state successfully reconciled into `nftables`
+    /// (used to detect cluster seal/unseal transitions and local unseal expiry).
+    #[serde(default)]
+    pub applied_allow_breakglass_ssh: Option<bool>,
 }
 
 /// Runs the continuous node reconciliation and heartbeat loop.
@@ -63,6 +67,14 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
 
     let mut needs_startup_reconcile = true;
     loop {
+        if let Err(err) = reconcile_local_ssh_policy(
+            &driver,
+            state_dir,
+            &state_path,
+            &mut state,
+        ) {
+            warn!(error = %err, "local SSH seal check failed");
+        }
         match heartbeat_once(
             &driver,
             state_dir,
@@ -86,6 +98,44 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
     }
+}
+
+/// Locally enforces break-glass SSH seal expiry against the persisted signed
+/// Global Manifest, ensuring time-boxed unseal windows auto-reseal on time
+/// even if `ucloud-ctl` is temporarily unreachable.
+fn reconcile_local_ssh_policy(
+    driver: &dyn OsDriver,
+    state_dir: &Path,
+    state_path: &Path,
+    state: &mut NodeStateFile,
+) -> Result<()> {
+    let manifest_path = state_dir.join("manifest.json");
+    let raw = std::fs::read_to_string(&manifest_path)?;
+    let manifest = GlobalManifest::from_json(&raw)?;
+    let desired_ssh = manifest
+        .bootstrap_cache
+        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
+    if state.applied_allow_breakglass_ssh == Some(desired_ssh) {
+        return Ok(());
+    }
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&manifest.bootstrap_cache.wireguard_peers);
+    driver.apply_firewall(&FirewallSpec {
+        wireguard_port: state.wireguard_port,
+        api_port: state.api_port,
+        expose_api_port: state.expose_api_port,
+        expose_public_ingress: state.expose_public_ingress,
+        allow_breakglass_ssh: desired_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
+    })?;
+    state.applied_allow_breakglass_ssh = Some(desired_ssh);
+    write_file_mode(state_path, &serde_json::to_string_pretty(state)?, 0o600)?;
+    info!(
+        allow_breakglass_ssh = desired_ssh,
+        "reconciled break-glass SSH firewall state from persisted manifest"
+    );
+    Ok(())
 }
 
 async fn heartbeat_once(
@@ -220,6 +270,12 @@ fn apply_heartbeat_response(
         }
     }
 
+    let desired_ssh = body
+        .manifest
+        .bootstrap_cache
+        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
+    let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
+
     if force_reconcile || manifest_advanced || psks_changed {
         driver.configure_wireguard(
             state.wireguard_ip,
@@ -229,19 +285,19 @@ fn apply_heartbeat_response(
             &body.wireguard_peers,
             &body.peer_psks,
         )?;
-        if force_reconcile || manifest_advanced {
-            let (controller_wg_ips, cluster_node_wg_ips) =
-                firewall_peer_sets(&body.wireguard_peers);
-            driver.apply_firewall(&FirewallSpec {
-                wireguard_port: state.wireguard_port,
-                api_port: state.api_port,
-                expose_api_port: state.expose_api_port,
-                expose_public_ingress: state.expose_public_ingress,
-                allow_breakglass_ssh: state.allow_breakglass_ssh,
-                controller_wg_ips,
-                cluster_node_wg_ips,
-            })?;
-        }
+    }
+    if force_reconcile || manifest_advanced || ssh_changed {
+        let (controller_wg_ips, cluster_node_wg_ips) =
+            firewall_peer_sets(&body.wireguard_peers);
+        driver.apply_firewall(&FirewallSpec {
+            wireguard_port: state.wireguard_port,
+            api_port: state.api_port,
+            expose_api_port: state.expose_api_port,
+            expose_public_ingress: state.expose_public_ingress,
+            allow_breakglass_ssh: desired_ssh,
+            controller_wg_ips,
+            cluster_node_wg_ips,
+        })?;
     }
 
     // Commit state.json and manifest.json only AFTER OS reconciliation succeeds.
@@ -259,6 +315,10 @@ fn apply_heartbeat_response(
     }
     if policy_changed {
         state.applied_maintenance_policy = body.maintenance_policy;
+        state_dirty = true;
+    }
+    if ssh_changed {
+        state.applied_allow_breakglass_ssh = Some(desired_ssh);
         state_dirty = true;
     }
     if state_dirty {
@@ -291,6 +351,19 @@ mod tests {
     struct CountingDriver {
         wg_calls: AtomicUsize,
         fail_wg_calls: AtomicUsize,
+        fw_calls: AtomicUsize,
+        last_ssh_allowed: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl CountingDriver {
+        fn new(fail_wg_calls: usize) -> Self {
+            Self {
+                wg_calls: AtomicUsize::new(0),
+                fail_wg_calls: AtomicUsize::new(fail_wg_calls),
+                fw_calls: AtomicUsize::new(0),
+                last_ssh_allowed: std::sync::Mutex::new(None),
+            }
+        }
     }
 
     impl OsDriver for CountingDriver {
@@ -303,7 +376,10 @@ mod tests {
         ) -> Result<()> {
             Ok(())
         }
-        fn apply_firewall(&self, _: &FirewallSpec) -> Result<()> {
+        fn apply_firewall(&self, spec: &FirewallSpec) -> Result<()> {
+            self.fw_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_ssh_allowed.lock().unwrap() =
+                Some(spec.allow_breakglass_ssh);
             Ok(())
         }
         fn configure_wireguard(
@@ -370,11 +446,9 @@ mod tests {
             expose_api_port: None,
             expose_public_ingress: false,
             allow_breakglass_ssh: false,
+            applied_allow_breakglass_ssh: Some(false),
         };
-        let driver = CountingDriver {
-            wg_calls: AtomicUsize::new(0),
-            fail_wg_calls: AtomicUsize::new(0),
-        };
+        let driver = CountingDriver::new(0);
         let empty_hb = || NodeHeartbeatResponse {
             manifest: init.manifest.clone(),
             wireguard_peers: Vec::new(),
@@ -448,11 +522,9 @@ mod tests {
             expose_api_port: None,
             expose_public_ingress: false,
             allow_breakglass_ssh: false,
+            applied_allow_breakglass_ssh: Some(false),
         };
-        let driver = CountingDriver {
-            wg_calls: AtomicUsize::new(0),
-            fail_wg_calls: AtomicUsize::new(1),
-        };
+        let driver = CountingDriver::new(1);
         let hb = || NodeHeartbeatResponse {
             manifest: init.manifest.clone(),
             wireguard_peers: Vec::new(),
@@ -488,6 +560,118 @@ mod tests {
         .unwrap();
         assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 2);
         assert_eq!(state.peer_psks, next_psks);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ssh_seal_closes_port_22_and_expired_unseal_auto_reseals_locally() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-ssh-seal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("manifest.json");
+        let state_path = tmp.join("state.json");
+
+        let mut state = NodeStateFile {
+            node_id: init.bootstrap_bundle.node0_id.clone(),
+            hostname: "node1".into(),
+            role: NodeRole::Controller,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_prefix_len: 16,
+            wireguard_port: 51820,
+            wireguard_private_key: "PRIV".into(),
+            peer_psks: BTreeMap::new(),
+            applied_maintenance_policy: Some(cfg.maintenance),
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: true,
+            applied_allow_breakglass_ssh: Some(true),
+        };
+        let driver = CountingDriver::new(0);
+
+        // 1. Sealed manifest without unseal window closes SSH immediately.
+        let mut sealed_manifest = init.manifest.clone();
+        sealed_manifest.bootstrap_cache.revision += 1;
+        sealed_manifest.bootstrap_cache.ssh_sealed = true;
+        sealed_manifest.bootstrap_cache.ssh_unsealed_until = None;
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            NodeHeartbeatResponse {
+                manifest: sealed_manifest.clone(),
+                wireguard_peers: Vec::new(),
+                peer_psks: BTreeMap::new(),
+                reboot_lease_granted: false,
+                reboot_lock_id: None,
+                maintenance_policy: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(*driver.last_ssh_allowed.lock().unwrap(), Some(false));
+        assert_eq!(state.applied_allow_breakglass_ssh, Some(false));
+
+        // 2. Temporary unseal opens SSH while in the future.
+        let mut unsealed_manifest = sealed_manifest.clone();
+        unsealed_manifest.bootstrap_cache.revision += 1;
+        unsealed_manifest.bootstrap_cache.ssh_unsealed_until =
+            Some(Utc::now() + chrono::Duration::minutes(30));
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &sealed_manifest,
+            &mut state,
+            NodeHeartbeatResponse {
+                manifest: unsealed_manifest,
+                wireguard_peers: Vec::new(),
+                peer_psks: BTreeMap::new(),
+                reboot_lease_granted: false,
+                reboot_lock_id: None,
+                maintenance_policy: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(*driver.last_ssh_allowed.lock().unwrap(), Some(true));
+        assert_eq!(state.applied_allow_breakglass_ssh, Some(true));
+
+        // 3. Persist an expired unseal manifest and verify local tick auto-reseals
+        //    without needing any controller heartbeat!
+        let mut expired_cache = init.manifest.bootstrap_cache.clone();
+        expired_cache.revision += 3;
+        expired_cache.ssh_sealed = true;
+        expired_cache.ssh_unsealed_until =
+            Some(Utc::now() - chrono::Duration::seconds(5));
+        let expired_manifest = init
+            .manifest
+            .refresh_bootstrap_cache(
+                expired_cache,
+                init.bootstrap_bundle
+                    .controller_cert
+                    .key_pem
+                    .as_deref()
+                    .unwrap(),
+                &init.bootstrap_bundle.controller_cert.cert_pem,
+            )
+            .unwrap();
+        std::fs::write(
+            &manifest_path,
+            expired_manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        reconcile_local_ssh_policy(&driver, &tmp, &state_path, &mut state)
+            .unwrap();
+        assert_eq!(*driver.last_ssh_allowed.lock().unwrap(), Some(false));
+        assert_eq!(state.applied_allow_breakglass_ssh, Some(false));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

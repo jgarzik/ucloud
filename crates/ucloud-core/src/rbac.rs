@@ -121,6 +121,7 @@ pub enum Action {
     RevokeServiceCert { owner_username: String },
     ManageUsers,
     ManageNodes,
+    SealClusterSsh,
     ApplyMaintenance { target_node_count: u16 },
     UpdateManifestCache,
     EnableHa,
@@ -209,6 +210,11 @@ pub fn authorize(
         Action::ManageNodes => {
             require_min_role(caller, Role::ClusterAdmin, "manage nodes")
         }
+        Action::SealClusterSsh => require_min_role(
+            caller,
+            Role::ClusterAdmin,
+            "seal or unseal cluster break-glass SSH",
+        ),
         Action::ApplyMaintenance { target_node_count } => {
             authorize_maintenance(caller, *target_node_count)
         }
