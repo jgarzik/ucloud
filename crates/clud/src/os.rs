@@ -364,12 +364,15 @@ fn format_port_set(ports: &[u16]) -> String {
 ///   Flannel VXLAN (8472/udp) are restricted strictly to cluster nodes.
 /// - Workstation `wg0` peers can reach only `k3s` (6443), `ucloud-ctl`,
 ///   internal ingress (80/443), and ping.
-/// - Pods (`cni0`, `flannel.1`) can reach only host DNS (53), `k3s` (6443),
-///   ACME (`api_port`), and ingress (80/443), and are blocked from host SSH,
-///   etcd, kubelet, and IPv4/IPv6 cloud IMDS.
+/// - Pods (`cni0`, `flannel.1`) can reach host DNS (53), `k3s` (6443),
+///   ACME (`api_port`), ingress (80/443), and authenticated kubelet (10250,
+///   enforcing `--anonymous-auth=false` + webhook RBAC so `metrics-server` and
+///   in-cluster monitoring can scrape metrics), while remaining blocked from
+///   host SSH, etcd, and IPv4/IPv6 cloud IMDS.
 pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
     let wg_general_ports = format_port_set(&[80, 443, 6443, spec.api_port]);
-    let pod_tcp_ports = format_port_set(&[53, 80, 443, 6443, spec.api_port]);
+    let pod_tcp_ports =
+        format_port_set(&[53, 80, 443, 6443, 10250, spec.api_port]);
 
     let ctrl_rule = match format_ipv4_set(&spec.controller_wg_ips) {
         Some(set) => format!(
@@ -785,6 +788,46 @@ mod tests {
             WG_SYNCCONF_PATH.starts_with("/etc/wireguard/"),
             "wg syncconf path `{WG_SYNCCONF_PATH}` is outside /etc/wireguard/ \
              and will be denied by Ubuntu /etc/apparmor.d/wg"
+        );
+    }
+
+    #[test]
+    fn pod_firewall_allows_authenticated_kubelet_metrics_scrape() {
+        let rules = render_nftables_rules(&FirewallSpec {
+            wireguard_port: 51820,
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: false,
+            controller_wg_ips: vec![Ipv4Addr::new(10, 90, 0, 1)],
+            cluster_node_wg_ips: vec![Ipv4Addr::new(10, 90, 0, 1)],
+        });
+        let pod_tcp_line = rules
+            .lines()
+            .find(|l| {
+                l.contains("iifname { \"cni0\", \"flannel.1\" } tcp dport")
+            })
+            .expect("missing pod TCP allowlist rule");
+        assert!(
+            pod_tcp_line.contains("10250"),
+            "pods (e.g. kube-system/metrics-server) must be able to reach authenticated \
+             kubelet on TCP 10250; got: {pod_tcp_line}"
+        );
+        // Host SSH and etcd ports must remain blocked from pods.
+        for blocked in ["22", "2379", "2380", "2479", "2480"] {
+            assert!(
+                !pod_tcp_line.contains(blocked),
+                "port {blocked} must remain blocked from pods: {pod_tcp_line}"
+            );
+        }
+        // Workstations on wg0 must still NOT have general access to kubelet 10250.
+        let wg_general_line = rules
+            .lines()
+            .find(|l| l.contains("iifname \"wg0\" tcp dport"))
+            .expect("missing wg0 general TCP allowlist rule");
+        assert!(
+            !wg_general_line.contains("10250"),
+            "workstations on wg0 must not have general access to kubelet 10250: {wg_general_line}"
         );
     }
 }

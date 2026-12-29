@@ -434,8 +434,10 @@ Every node runs a persistent deny-by-default `nftables` ruleset
 - **Workstation `wg0` peers:** permitted on TCP `6443` (`k3s` API), `8443`
   (`ucloud-ctl`, with `/acme/*` rejected `403`), `80`/`443`, and ping only.
 - **Pod interfaces (`cni0`, `flannel.1`):** permitted on host DNS (`53`),
-  `6443`, `8443`, and `80`/`443` only; host SSH/etcd/kubelet and IPv4/IPv6
-  cloud IMDS (`169.254.169.254`, `fd00:ec2::254`) are dropped.
+  `6443`, `8443`, `80`/`443`, and authenticated kubelet (`10250`, for
+  `metrics-server` / `kubectl top`, protected by `--anonymous-auth=false` and
+  RBAC); host SSH, etcd, and IPv4/IPv6 cloud IMDS (`169.254.169.254`,
+  `fd00:ec2::254`) are dropped.
 
 ## Operations and troubleshooting
 
