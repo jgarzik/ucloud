@@ -79,9 +79,10 @@ organizations and active host routes, and generates:
   stdout and confirmed via quiz before saving; **never written in plaintext to
   disk by default** (pass `--write-recovery-plaintext` only when intentionally
   targeting offline/encrypted media)
-- `cloud-init.yaml` (and `autoinstall.yaml` when `--ssh-pubkey` is passed) —
-  secret-free Stage 1 user-data (~600 bytes; optional when bootstrapping plain
-  Ubuntu 24.04 LTS hosts over SSH)
+- `cloud-init.yaml`, `post-install.sh` (and `autoinstall.yaml` when
+  `--ssh-pubkey` is passed) — secret-free Stage 1 host prep (both optional
+  when bootstrapping plain Ubuntu 24.04 LTS hosts over SSH; attach your own
+  SSH public key in your provider console)
 - `ucloud.toml` — reusable preseed configuration
 
 Once you have an Ubuntu 24.04 LTS server ready, bootstrap `node1` over SSH

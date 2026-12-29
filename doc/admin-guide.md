@@ -180,20 +180,25 @@ All Org-Root-signed commands (`bootstrap`, `cluster enable-ha`,
 `node add --role controller`, `node revoke`, `recovery admin-cert`) accept
 `--kit <path>` directly from offline media.
 
-## Step 2: Provision servers (optional Stage 1 `cloud-init`)
+## Step 2: Provision servers (optional Stage 1 prep)
 
-`./acme-init/cloud-init.yaml` is ~600 bytes and contains **zero secrets,
-private keys, or certificates**. It installs `ansible-core`,
-`wireguard-tools`, `nftables`, `unattended-upgrades`, `curl`,
-`ca-certificates`, and `jq`, preserving your provider's injected SSH keys on
-OVH, AWS, or Hetzner unless `--ssh-pubkey` was passed.
+Attach **your own SSH public key** in your provider console and install
+**Ubuntu 24.04 LTS**:
 
-You can paste the same `cloud-init.yaml` into your provider's install UI for
-one or many servers simultaneously—or skip `cloud-init.yaml` entirely for
-plain Ubuntu 24.04 LTS hosts accessible over SSH, as `clu bootstrap` and
-`clu node add --ssh` automatically install any missing Stage 1 packages before
-running Stage 2. For bare-metal ISO/PXE installs, pass `--ssh-pubkey` to
-`clu init` and serve `autoinstall.yaml` to Ubuntu Subiquity.
+- **Cloud VMs (AWS, Hetzner, OVH Public Cloud, KVM):** optionally paste
+  `./acme-init/cloud-init.yaml` (~250 bytes, **zero secrets**, preserves your
+  provider-injected `ubuntu` SSH key unless `--ssh-pubkey` was passed) into
+  user-data for one or many servers at once.
+- **Dedicated / Bare Metal (OVH Dedicated, etc.):** leave the post-install
+  script blank (or optionally paste `./acme-init/post-install.sh`, a tiny
+  secret-free bash script).
+- **Bare-metal ISO / PXE (Ubuntu Subiquity):** pass `--ssh-pubkey` to
+  `clu init` and serve `./acme-init/autoinstall.yaml`.
+
+Stage 1 scripts are optional whenever your Ubuntu 24.04 LTS host is reachable
+over SSH: `clu bootstrap` and `clu node add --ssh` automatically install any
+missing Stage 1 packages (`ansible-core`, `wireguard-tools`, `nftables`,
+`unattended-upgrades`, `curl`, `ca-certificates`, `jq`) before running Stage 2.
 
 ## Step 3: Bootstrap Cluster 0 `node1` (Wave 2)
 

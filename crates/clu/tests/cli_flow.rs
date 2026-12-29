@@ -191,14 +191,20 @@ fn clu_init_stage1_is_secret_free_and_restores_from_24_words() {
     );
     assert_ok(&out, "clu init stage1");
 
-    // Stage 1 cloud-init must be tiny, install ansible-core, and contain zero
-    // private keys or certificates.
+    // Stage 1 cloud-init and post-install script must be tiny, install
+    // ansible-core, and contain zero private keys or certificates.
     let ci =
         std::fs::read_to_string(init_out.join("cloud-init.yaml")).unwrap();
     assert!(ci.len() < 2048, "stage1 cloud-init too large: {}", ci.len());
     assert!(ci.contains("ansible-core"));
     assert!(!ci.contains("PRIVATE KEY"));
     assert!(!ci.contains("BEGIN CERTIFICATE"));
+    let pi =
+        std::fs::read_to_string(init_out.join("post-install.sh")).unwrap();
+    assert!(pi.starts_with("#!/usr/bin/env bash"));
+    assert!(pi.contains("ansible-core"));
+    assert!(!pi.contains("PRIVATE KEY"));
+    verify_shellcheck(&[init_out.join("post-install.sh")]);
     // Without --ssh-pubkey, autoinstall.yaml must NOT be emitted (avoids
     // producing an un-loginable bare-metal host).
     assert!(!init_out.join("autoinstall.yaml").exists());
@@ -929,6 +935,8 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
     assert!(show_text.contains("Org ID:        org_"));
     assert!(show_text.contains("Root FP:       "));
     assert!(show_text.contains("Network:       10."));
+    assert!(show_text.contains("cloud-init.yaml"));
+    assert!(show_text.contains("post-install.sh"));
 
     // `clu context delete lab --yes` removes init-only root + ucloud files
     // without touching unrelated user files in custom `--output-dir`.
@@ -940,6 +948,7 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
     assert!(!custom_out
         .join("recovery-kit.ucloud-recovery.json")
         .exists());
+    assert!(!custom_out.join("post-install.sh").exists());
     assert!(custom_out.join("keep-me.txt").exists());
 
     // For an enrolled org, `context delete` removes only context by default

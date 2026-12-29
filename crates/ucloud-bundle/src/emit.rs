@@ -56,6 +56,34 @@ pub fn emit_stage1_cloud_init(
     out
 }
 
+/// Emits a tiny, 100% SECRET-FREE Stage 1 Ubuntu 24.04 LTS bash post-install
+/// script suitable for bare-metal / dedicated server installers that accept a
+/// post-install script rather than `#cloud-config` YAML (for example OVH
+/// Dedicated Servers).
+///
+/// Waits for any running `cloud-init` / dpkg lock and installs only
+/// `ansible-core` and core host packages. Preserves provider-injected SSH keys.
+pub fn emit_stage1_post_install_script() -> String {
+    concat!(
+        "#!/usr/bin/env bash\n",
+        "set -euo pipefail\n",
+        "export DEBIAN_FRONTEND=noninteractive\n",
+        "if command -v cloud-init >/dev/null 2>&1; then\n",
+        "  cloud-init status --wait >/dev/null 2>&1 || true\n",
+        "fi\n",
+        "apt-get -o DPkg::Lock::Timeout=300 update -qq\n",
+        "apt-get -o DPkg::Lock::Timeout=300 install -y -qq \\\n",
+        "  ansible-core \\\n",
+        "  curl \\\n",
+        "  ca-certificates \\\n",
+        "  wireguard-tools \\\n",
+        "  nftables \\\n",
+        "  unattended-upgrades \\\n",
+        "  jq\n",
+    )
+    .to_string()
+}
+
 /// Emits a 100% SECRET-FREE Ubuntu Subiquity `autoinstall` YAML wrapping
 /// Stage 1 `cloud-init`.
 pub fn emit_stage1_autoinstall(

@@ -15,7 +15,8 @@ use ucloud_api::{
 };
 use ucloud_bundle::{
     emit_node_join_cloud_init, emit_node_join_script, emit_stage1_autoinstall,
-    emit_stage1_cloud_init, init_org_root, BinarySource, UserInviteBundle,
+    emit_stage1_cloud_init, emit_stage1_post_install_script, init_org_root,
+    BinarySource, UserInviteBundle,
 };
 use ucloud_core::{
     ClusterConfig, ClusterStatus, IssuedCertRecord, MaintenanceState,
@@ -115,39 +116,13 @@ fn run_init_stage1(
     // Generate Org Root and sealed RecoveryKit purely in RAM first.
     let artifacts = init_org_root(cfg, passphrase)?;
     let uses_shamir = !artifacts.shamir_shares.is_empty();
-
-    // Display recovery material on stdout and run the confirmation quiz BEFORE
-    // creating directories or writing any file to disk. By default, plaintext
-    // 24-word seeds and Shamir shares NEVER touch disk.
-    if uses_shamir {
-        println!(
-            "\nShamir M-of-N Org Root recovery shares for `{}` ({}):",
-            cfg.org_name, artifacts.org_id
-        );
-        println!(
-            "Network CIDRs: wg={}, svc={}, pod={}",
-            cfg.network.wireguard_cidr,
-            cfg.network.service_cidr,
-            cfg.network.pod_cidr
-        );
-        for (idx, share) in artifacts.shamir_shares.iter().enumerate() {
-            println!(
-                "  Share {}/{}: {share}",
-                idx + 1,
-                artifacts.shamir_shares.len()
-            );
-        }
-        println!(
-            "Distribute each share to a separate custodian (plaintext shares \
-             were {}written to disk).",
-            if write_recovery_plaintext { "" } else { "NOT " }
-        );
-    } else {
-        println!("\n{}", *artifacts.paper_backup_sheet);
-        if run_quiz {
-            confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
-        }
-    }
+    display_and_confirm_recovery(
+        cfg,
+        &artifacts,
+        uses_shamir,
+        run_quiz,
+        write_recovery_plaintext,
+    )?;
 
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -183,6 +158,11 @@ fn run_init_stage1(
         &out_dir.join("cloud-init.yaml"),
         &emit_stage1_cloud_init(None, cfg.node0.ssh_pubkey.as_deref()),
         0o644,
+    )?;
+    write_mode(
+        &out_dir.join("post-install.sh"),
+        &emit_stage1_post_install_script(),
+        0o755,
     )?;
     if cfg.node0.ssh_pubkey.is_some() {
         write_mode(
@@ -220,6 +200,45 @@ fn run_init_stage1(
         uses_shamir,
         write_recovery_plaintext,
     );
+    Ok(())
+}
+
+fn display_and_confirm_recovery(
+    cfg: &ClusterConfig,
+    artifacts: &ucloud_bundle::OrgRootArtifacts,
+    uses_shamir: bool,
+    run_quiz: bool,
+    write_recovery_plaintext: bool,
+) -> Result<()> {
+    if uses_shamir {
+        println!(
+            "\nShamir M-of-N Org Root recovery shares for `{}` ({}):",
+            cfg.org_name, artifacts.org_id
+        );
+        println!(
+            "Network CIDRs: wg={}, svc={}, pod={}",
+            cfg.network.wireguard_cidr,
+            cfg.network.service_cidr,
+            cfg.network.pod_cidr
+        );
+        for (idx, share) in artifacts.shamir_shares.iter().enumerate() {
+            println!(
+                "  Share {}/{}: {share}",
+                idx + 1,
+                artifacts.shamir_shares.len()
+            );
+        }
+        println!(
+            "Distribute each share to a separate custodian (plaintext shares \
+             were {}written to disk).",
+            if write_recovery_plaintext { "" } else { "NOT " }
+        );
+    } else {
+        println!("\n{}", *artifacts.paper_backup_sheet);
+        if run_quiz {
+            confirm_mnemonic_quiz(&artifacts.mnemonic_24_words)?;
+        }
+    }
     Ok(())
 }
 
@@ -272,10 +291,19 @@ fn print_init_stage1_summary(
         );
     }
 
+    println!("\nStage 1 provisioning (both files contain ZERO secrets and preserve your provider SSH key):");
     println!(
-        "Stage 1 cloud-init.yaml contains ZERO secrets and can be pasted into \
-         OVH, AWS, Hetzner, or KVM for one or many servers at once (optional \
-         when bootstrapping plain Ubuntu 24.04 hosts over SSH)."
+        "  Cloud VMs (AWS, Hetzner, OVH Public Cloud, KVM): install Ubuntu 24.04 LTS\n\
+         \x20   with your own SSH public key and optionally paste:\n\
+         \x20   {}",
+        out_dir.join("cloud-init.yaml").display()
+    );
+    println!(
+        "  Dedicated / Bare Metal (OVH Dedicated, etc.): install Ubuntu 24.04 LTS\n\
+         \x20   with your own SSH public key; leave post-install blank (auto-prepped\n\
+         \x20   over SSH) or paste:\n\
+         \x20   {}",
+        out_dir.join("post-install.sh").display()
     );
     let target_host = if cfg.node0.endpoint.is_empty() {
         "<server-ip>"
@@ -283,8 +311,8 @@ fn print_init_stage1_summary(
         cfg.node0.endpoint.as_str()
     };
     println!(
-        "Next: when you have an Ubuntu 24.04 LTS server ready, run:\n  \
-         clu bootstrap --org {} --ssh {}@{target_host}",
+        "\nNext: once Ubuntu 24.04 LTS is SSH-accessible, run:\n  \
+         clu bootstrap --org {} --ssh {}@{target_host} --connect",
         cfg.org_name, cfg.node0.ssh_user
     );
 }
@@ -1484,24 +1512,43 @@ fn print_org_local_paths(
             "offline / not stored locally".to_string()
         }
     );
-    let existing_init_dirs: Vec<String> = init_search_dirs(org_name, None)
+    let existing_init_dirs: Vec<PathBuf> = init_search_dirs(org_name, None)
         .into_iter()
         .filter(|d| d.exists())
+        .collect();
+    let init_dir_strs: Vec<String> = existing_init_dirs
+        .iter()
         .map(|d| d.display().to_string())
         .collect();
     println!(
         "  Init dir(s): {}",
-        if existing_init_dirs.is_empty() {
+        if init_dir_strs.is_empty() {
             "-".to_string()
         } else {
-            existing_init_dirs.join(", ")
+            init_dir_strs.join(", ")
         }
     );
+    for dir in &existing_init_dirs {
+        let ci = dir.join("cloud-init.yaml");
+        if ci.is_file() {
+            println!("  Cloud-init:  {}", ci.display());
+        }
+        let pi = dir.join("post-install.sh");
+        if pi.is_file() {
+            println!("  Post-install: {}", pi.display());
+        }
+    }
     println!(
         "  Context dir: {}",
         loaded_ctx
             .map_or_else(|| "-".to_string(), |c| c.dir.display().to_string())
     );
+    if loaded_ctx.is_none() {
+        println!(
+            "Next:          provision Ubuntu 24.04 LTS with your SSH pubkey, then run:\n  \
+             clu bootstrap --org {org_name} --ssh ubuntu@<server-ip> --connect"
+        );
+    }
     Ok(())
 }
 
@@ -1652,8 +1699,12 @@ fn secure_remove_context_dir(ctx_dir: &Path) -> Result<()> {
 /// `(path, is_sensitive)` so custom `--output-dir` folders never lose
 /// unrelated user files.
 fn collect_known_init_files(dirs: &[PathBuf]) -> Vec<(PathBuf, bool)> {
-    const PUBLIC_FILES: &[&str] =
-        &["ucloud.toml", "cloud-init.yaml", "autoinstall.yaml"];
+    const PUBLIC_FILES: &[&str] = &[
+        "ucloud.toml",
+        "cloud-init.yaml",
+        "post-install.sh",
+        "autoinstall.yaml",
+    ];
     const SENSITIVE_FILES: &[&str] =
         &["recovery-kit.ucloud-recovery.json", "paper-backup.txt"];
 
