@@ -139,6 +139,172 @@ pub async fn issue_user_kubeconfig_token(
     Ok(token)
 }
 
+/// Derives a valid Kubernetes RFC 1123 resource name for an ephemeral
+/// elevation lease `ServiceAccount` and `ClusterRoleBinding`.
+pub fn elevated_lease_k8s_name(lease_id: &str) -> String {
+    let cleaned: String = lease_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let short: String = trimmed.chars().take(36).collect();
+    format!("ucloud-lease-{short}")
+}
+
+/// Renders the ephemeral `ServiceAccount` + `ClusterRoleBinding` YAML for an
+/// active `clu sudo` Kubernetes elevation lease.
+pub fn render_elevated_lease_k8s_yaml(
+    sa_name: &str,
+    namespace: &str,
+    username: &str,
+    lease_id: &str,
+) -> String {
+    format!(
+        concat!(
+            "apiVersion: v1\n",
+            "kind: ServiceAccount\n",
+            "metadata:\n",
+            "  name: {sa_name}\n",
+            "  namespace: {namespace}\n",
+            "  labels:\n",
+            "    ucloud.io/owner: {username}\n",
+            "    ucloud.io/elevation-lease: {lease_id}\n",
+            "---\n",
+            "apiVersion: rbac.authorization.k8s.io/v1\n",
+            "kind: ClusterRoleBinding\n",
+            "metadata:\n",
+            "  name: {sa_name}\n",
+            "  labels:\n",
+            "    ucloud.io/owner: {username}\n",
+            "    ucloud.io/elevation-lease: {lease_id}\n",
+            "subjects:\n",
+            "  - kind: ServiceAccount\n",
+            "    name: {sa_name}\n",
+            "    namespace: {namespace}\n",
+            "roleRef:\n",
+            "  kind: ClusterRole\n",
+            "  name: cluster-admin\n",
+            "  apiGroup: rbac.authorization.k8s.io\n",
+        ),
+        sa_name = sa_name,
+        namespace = namespace,
+        username = username,
+        lease_id = lease_id,
+    )
+}
+
+/// Provisions a dedicated ephemeral `ServiceAccount` + `ClusterRoleBinding`
+/// (`cluster-admin`) for an active elevation lease and returns `(sa_name, jwt)`.
+pub async fn issue_elevated_kubeconfig_token(
+    kubeconfig: Option<&Path>,
+    lease_id: &str,
+    principal: &PrincipalRecord,
+    quotas: &UserQuotaDefaults,
+    ttl_secs: u64,
+) -> Result<(String, String), String> {
+    let kc_path = kubeconfig.filter(|p| p.exists()).ok_or_else(|| {
+        "k3s kubeconfig not available on this controller".to_string()
+    })?;
+
+    let base_manifest = render_user_k8s_yaml(principal, quotas);
+    apply_yaml(kc_path, &base_manifest).await?;
+
+    let sa_name = elevated_lease_k8s_name(lease_id);
+    let lease_yaml = render_elevated_lease_k8s_yaml(
+        &sa_name,
+        &principal.k8s_namespace,
+        &principal.username,
+        lease_id,
+    );
+    apply_yaml(kc_path, &lease_yaml).await?;
+
+    // Kubernetes TokenRequest enforces a minimum duration of 600s (10m) on
+    // older API servers, while instant revocation is guaranteed by deleting
+    // the ServiceAccount when the lease ends or is dropped.
+    let token_duration = ttl_secs.max(600);
+    let output = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            &principal.k8s_namespace,
+            "create",
+            "token",
+            &sa_name,
+            &format!("--duration={token_duration}s"),
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_string());
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if token.is_empty() {
+        return Err("kubectl create token returned empty token".to_string());
+    }
+    Ok((sa_name, token))
+}
+
+/// Immediately invalidates an elevated Kubernetes lease token by deleting its
+/// dedicated `ServiceAccount` and `ClusterRoleBinding`.
+pub async fn revoke_elevated_k8s_lease(
+    kubeconfig: Option<&Path>,
+    sa_name: &str,
+    namespace: &str,
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let bin = kubectl_bin();
+    let sa_out = Command::new(bin)
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            namespace,
+            "delete",
+            "serviceaccount",
+            sa_name,
+            "--ignore-not-found",
+            "--request-timeout=15s",
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !sa_out.status.success() {
+        return Err(format!(
+            "failed deleting lease ServiceAccount {sa_name}: {}",
+            String::from_utf8_lossy(&sa_out.stderr).trim()
+        ));
+    }
+    let crb_out = Command::new(bin)
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "delete",
+            "clusterrolebinding",
+            sa_name,
+            "--ignore-not-found",
+            "--request-timeout=15s",
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !crb_out.status.success() {
+        return Err(format!(
+            "failed deleting lease ClusterRoleBinding {sa_name}: {}",
+            String::from_utf8_lossy(&crb_out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Immediately invalidates all issued `kubeconfig` tokens for `principal` by
 /// deleting their `ServiceAccount` (and any admin `ClusterRoleBinding`).
 pub async fn revoke_user_k8s_access(
@@ -738,5 +904,17 @@ mod tests {
         assert!(kc.contains("      user: bob@ucloud-acme\n"));
         assert!(kc.contains("users:\n  - name: bob@ucloud-acme\n"));
         assert!(kc.contains("      token: eyJhbGciOi...\n"));
+    }
+
+    #[test]
+    fn renders_ephemeral_elevated_lease_sa_and_crb() {
+        let sa = elevated_lease_k8s_name("el_0196abc-XYZ");
+        assert_eq!(sa, "ucloud-lease-el-0196abc-xyz");
+        let yaml =
+            render_elevated_lease_k8s_yaml(&sa, "u-alice", "alice", "el_123");
+        assert!(yaml.contains("kind: ServiceAccount\n"));
+        assert!(yaml.contains("  name: ucloud-lease-el-0196abc-xyz\n"));
+        assert!(yaml.contains("  name: cluster-admin\n"));
+        assert!(yaml.contains("ucloud.io/elevation-lease: el_123\n"));
     }
 }

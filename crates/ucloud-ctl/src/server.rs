@@ -21,17 +21,21 @@ use tracing::{info, warn};
 use ucloud_api::{
     build_server_tls_config, AdminRecoveryPayload, AdminRecoveryRequest,
     AllocateControllerIpRequest, AllocateControllerIpResponse,
-    CertRenewRequest, ClusterSshPolicyResponse, CreateNodeRequest,
-    CreateNodeResponse, CreateUserRequest, CreateUserResponse,
-    EnableHaResponse, HealthResponse, IssueServiceCertRequest,
-    KubeconfigResponse, MaintenanceStatusResponse, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, NodeJoinRequest, NodeJoinResponse,
-    NodeRebootRequest, NodeRebootResponse, PauseMaintenanceRequest,
-    RegisterControllerRequest, RegisterControllerResponse,
-    RegisterWgDeviceRequest, RegisterWgDeviceResponse,
-    ResumeMaintenanceRequest, RevokeControllerRequest, RevokeResponse,
-    SealClusterSshRequest, UnsealClusterSshRequest, UpdateManifestRequest,
-    UserEnrollRequest, UserEnrollResponse, DEFAULT_SSH_UNSEAL_TTL_SECS,
+    BeginTotpEnrollResponse, CertRenewRequest, ClusterSshPolicyResponse,
+    CreateElevationLeaseRequest, CreateElevationLeaseResponse,
+    CreateNodeRequest, CreateNodeResponse, CreateUserRequest,
+    CreateUserResponse, ElevationAuthStatusResponse, EnableHaResponse,
+    EnrollElevationFactorRequest, HealthResponse, IssueServiceCertRequest,
+    KubeconfigResponse, ListElevationLeasesResponse,
+    MaintenanceStatusResponse, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    NodeJoinRequest, NodeJoinResponse, NodeRebootRequest, NodeRebootResponse,
+    PauseMaintenanceRequest, RegisterControllerRequest,
+    RegisterControllerResponse, RegisterWgDeviceRequest,
+    RegisterWgDeviceResponse, ResumeMaintenanceRequest,
+    RevokeControllerRequest, RevokeResponse, SealClusterSshRequest,
+    UnsealClusterSshRequest, UpdateManifestRequest, UserEnrollRequest,
+    UserEnrollResponse, DEFAULT_ELEVATION_SHELL_TTL_SECS,
+    DEFAULT_SSH_UNSEAL_TTL_SECS, MAX_ELEVATION_TTL_SECS,
     MAX_SSH_UNSEAL_TTL_SECS,
 };
 use ucloud_bundle::{
@@ -39,25 +43,33 @@ use ucloud_bundle::{
 };
 use ucloud_core::{
     authorize, validate_dns_label, validate_wg_endpoint, Action,
-    CallerIdentity, ClusterSshPolicy, ClusterStatus, EnrollmentTokenRecord,
-    HaMode, IssuedCertRecord, MaintenanceState, NodeCapabilities, NodeId,
-    NodeRecord, NodeRole, NodeState, NodeStatusRecord, PolicyConstraints,
-    PrincipalId, PrincipalKind, PrincipalRecord, Role, TokenPurpose,
-    WgDeviceRecord,
+    CallerIdentity, ClusterSshPolicy, ClusterStatus, ElevationFactorKind,
+    ElevationLeaseRecord, EnrollmentTokenRecord, HaMode, IssuedCertRecord,
+    MaintenanceState, NodeCapabilities, NodeId, NodeRecord, NodeRole,
+    NodeState, NodeStatusRecord, PolicyConstraints, PrincipalId,
+    PrincipalKind, PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
-    encapsulate_wg_psk, parse_cert_info, sign_infra_csr, sign_user_csr,
-    verify_cert_signed_by, verify_dual_cms, InfraCertRequest,
-    IssuedCertBundle, UserCertRequest,
+    encapsulate_wg_psk, parse_cert_info, sign_elevated_user_csr,
+    sign_infra_csr, sign_user_csr, verify_cert_signed_by, verify_dual_cms,
+    ElevatedUserCertRequest, InfraCertRequest, IssuedCertBundle,
+    UserCertRequest,
 };
 use uuid::Uuid;
 
 use crate::acme;
+use crate::elevation::{
+    generate_totp_enrollment, hash_elevation_passphrase, verify_totp_b32_code,
+    ElevationAuthRegistry, StoredElevationAuth, StoredTotpSecret,
+    VerifyOutcome,
+};
 use crate::k8s::{
-    delete_k8s_node, issue_user_kubeconfig_token, probe_k8s_health,
+    delete_k8s_node, issue_elevated_kubeconfig_token,
+    issue_user_kubeconfig_token, probe_k8s_health,
     reconcile_acme_service_endpoints, reconcile_user_namespace,
-    render_kubeconfig_yaml, revoke_user_k8s_access, uncordon_k8s_node,
+    render_kubeconfig_yaml, revoke_elevated_k8s_lease, revoke_user_k8s_access,
+    uncordon_k8s_node,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -114,6 +126,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/certs", get(list_certs))
         .route("/v1/certs/service", post(issue_service_cert))
         .route("/v1/certs/{serial}/revoke", post(revoke_cert))
+        .route("/v1/elevation/auth", get(get_elevation_auth_status))
+        .route("/v1/elevation/auth/totp/begin", post(begin_totp_enroll))
+        .route("/v1/elevation/auth/enroll", post(enroll_elevation_factor))
+        .route(
+            "/v1/elevation/leases",
+            get(list_elevation_leases).post(create_elevation_lease),
+        )
+        .route(
+            "/v1/elevation/leases/{lease_id}/revoke",
+            post(revoke_elevation_lease),
+        )
         .route("/acme/directory", get(acme::directory))
         .route(
             "/acme/new-nonce",
@@ -130,6 +153,7 @@ pub fn build_router(state: AppState) -> Router {
 
 const TLS_HANDSHAKE_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const TLS_RELOAD_POLL_INTERVAL: StdDuration = StdDuration::from_secs(300);
+const LEASE_REAPER_POLL_INTERVAL: StdDuration = StdDuration::from_secs(30);
 const ADMIN_RECOVERY_DOMAIN_SEP: &[u8] = b"ucloud-admin-recovery-v1:";
 
 fn build_acceptor_for_state(
@@ -185,6 +209,62 @@ fn spawn_tls_reload_task(
     });
 }
 
+fn spawn_lease_reaper_task(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
+            let Ok(leases) = list_json::<ElevationLeaseRecord>(
+                state.store(),
+                "/ucloud/elevation-leases/",
+            )
+            .await
+            else {
+                continue;
+            };
+            let now = Utc::now();
+            for mut lease in leases {
+                if lease.revoked_at.is_some() || now < lease.expires_at {
+                    continue;
+                }
+                lease.revoked_at = Some(now);
+                if let Err(err) = put_json(
+                    state.store(),
+                    &format!("/ucloud/elevation-leases/{}", lease.lease_id),
+                    &lease,
+                )
+                .await
+                {
+                    warn!(
+                        lease_id = %lease.lease_id,
+                        error = %err,
+                        "failed marking expired elevation lease revoked"
+                    );
+                    continue;
+                }
+                if let (Some(sa), Some(ns)) =
+                    (&lease.k8s_service_account, &lease.k8s_namespace)
+                {
+                    if let Err(err) =
+                        revoke_elevated_k8s_lease(state.kubeconfig(), sa, ns)
+                            .await
+                    {
+                        warn!(
+                            lease_id = %lease.lease_id,
+                            error = %err,
+                            "failed cleaning up expired k3s elevation lease SA"
+                        );
+                    }
+                }
+                info!(
+                    lease_id = %lease.lease_id,
+                    username = %lease.username,
+                    "reaped expired elevation lease"
+                );
+            }
+        }
+    });
+}
+
 /// Serves `ucloud-ctl` over TLS 1.3 / mTLS on `listener`, extracting each
 /// peer's verified client certificate into `PeerClientCert` request extensions,
 /// with automatic controller cert rotation, hot `TlsAcceptor` reload, TLS
@@ -204,6 +284,7 @@ pub async fn serve_tls(
         initial_ca,
         initial_serial,
     );
+    spawn_lease_reaper_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -358,6 +439,16 @@ async fn authenticate_caller(
         )));
     }
 
+    if let Some(lease_id) = &info.lease_id {
+        return authenticate_elevated_lease_caller(
+            state,
+            principal,
+            lease_id,
+            &info.serial_hex,
+        )
+        .await;
+    }
+
     Ok(CallerIdentity {
         username: principal.username,
         kind: principal.kind,
@@ -365,6 +456,55 @@ async fn authenticate_caller(
         org_domain: state.config().org_domain.clone(),
         constraints: principal.constraints,
         elevation_lease_id: None,
+    })
+}
+
+async fn authenticate_elevated_lease_caller(
+    state: &AppState,
+    principal: PrincipalRecord,
+    lease_id: &str,
+    cert_serial_hex: &str,
+) -> Result<CallerIdentity, CtlError> {
+    let lease: ElevationLeaseRecord = get_json(
+        state.store(),
+        &format!("/ucloud/elevation-leases/{lease_id}"),
+    )
+    .await?
+    .ok_or_else(|| {
+        CtlError::Unauthenticated(format!(
+            "elevation lease `{lease_id}` does not exist"
+        ))
+    })?;
+    if lease.revoked_at.is_some() {
+        return Err(CtlError::Unauthenticated(format!(
+            "elevation lease `{lease_id}` has been revoked"
+        )));
+    }
+    if Utc::now() >= lease.expires_at {
+        return Err(CtlError::Unauthenticated(format!(
+            "elevation lease `{lease_id}` has expired"
+        )));
+    }
+    if lease.username != principal.username
+        || lease.principal_id != principal.principal_id
+        || lease.cert_serial_hex != cert_serial_hex
+    {
+        return Err(CtlError::Unauthenticated(
+            "elevation lease certificate binding mismatch".into(),
+        ));
+    }
+    if !principal.can_elevate_to(lease.elevated_role) {
+        return Err(CtlError::Unauthenticated(
+            "principal is no longer eligible for this elevated role".into(),
+        ));
+    }
+    Ok(CallerIdentity {
+        username: principal.username,
+        kind: principal.kind,
+        role: lease.elevated_role,
+        org_domain: state.config().org_domain.clone(),
+        constraints: principal.constraints,
+        elevation_lease_id: Some(lease_id.to_string()),
     })
 }
 
@@ -1143,14 +1283,12 @@ async fn enroll_user(
     }))
 }
 
-/// Recovers an expired human `org-admin` certificate using a fresh,
-/// single-use, dual-signed (ECDSA P-384 + ML-DSA-87) proof from the offline
-/// Org Root keypair.
-async fn recover_admin_cert(
-    State(state): State<AppState>,
-    Json(req): Json<AdminRecoveryRequest>,
-) -> Result<Json<UserEnrollResponse>, CtlError> {
-    let manifest = state.current_manifest().await?;
+fn verify_admin_recovery_proof(
+    state: &AppState,
+    manifest: &GlobalManifest,
+    req: &AdminRecoveryRequest,
+    now: chrono::DateTime<Utc>,
+) -> Result<AdminRecoveryPayload, CtlError> {
     let mut signed_bytes = Vec::with_capacity(
         ADMIN_RECOVERY_DOMAIN_SEP.len() + req.payload_json.len(),
     );
@@ -1178,7 +1316,6 @@ async fn recover_admin_cert(
             "recovery payload org_id mismatch".into(),
         ));
     }
-    let now = Utc::now();
     if (now - payload.issued_at).num_seconds().abs() > 300 {
         return Err(CtlError::Unauthenticated(
             "recovery payload timestamp outside 5-minute replay window".into(),
@@ -1189,6 +1326,19 @@ async fn recover_admin_cert(
             "recovery nonce must be at least 16 characters".into(),
         ));
     }
+    Ok(payload)
+}
+
+/// Recovers an expired human `org-admin` certificate using a fresh,
+/// single-use, dual-signed (ECDSA P-384 + ML-DSA-87) proof from the offline
+/// Org Root keypair.
+async fn recover_admin_cert(
+    State(state): State<AppState>,
+    Json(req): Json<AdminRecoveryRequest>,
+) -> Result<Json<UserEnrollResponse>, CtlError> {
+    let manifest = state.current_manifest().await?;
+    let now = Utc::now();
+    let payload = verify_admin_recovery_proof(&state, &manifest, &req, now)?;
 
     let principal: PrincipalRecord = get_json(
         state.store(),
@@ -1241,6 +1391,17 @@ async fn recover_admin_cert(
         vec![],
     )
     .await?;
+
+    if payload.reset_elevation_auth {
+        let auth_key =
+            format!("/ucloud/elevation-auth/{}", principal.username);
+        put_json(state.store(), &auth_key, &StoredElevationAuth::default())
+            .await?;
+        info!(
+            username = %principal.username,
+            "reset elevation auth factors and lockout via offline Org Root recovery"
+        );
+    }
 
     info!(
         username = %principal.username,
@@ -1368,6 +1529,27 @@ async fn revoke_user(
     }
     if wg_changed {
         let _ = state.refresh_manifest_cache().await?;
+    }
+
+    // Immediately revoke any active elevation leases owned by this principal.
+    let leases: Vec<ElevationLeaseRecord> =
+        list_json(state.store(), "/ucloud/elevation-leases/").await?;
+    for mut lease in leases {
+        if lease.username == username && lease.revoked_at.is_none() {
+            lease.revoked_at = Some(now);
+            put_json(
+                state.store(),
+                &format!("/ucloud/elevation-leases/{}", lease.lease_id),
+                &lease,
+            )
+            .await?;
+            if let (Some(sa), Some(ns)) =
+                (&lease.k8s_service_account, &lease.k8s_namespace)
+            {
+                let _ = revoke_elevated_k8s_lease(state.kubeconfig(), sa, ns)
+                    .await;
+            }
+        }
     }
 
     // Immediately invalidate any cached Kubernetes kubeconfig tokens.
@@ -1609,6 +1791,393 @@ async fn issue_kubeconfig(
         server_url,
         namespace: principal.k8s_namespace,
         expires_in_secs: ttl_secs,
+    }))
+}
+
+async fn load_caller_principal(
+    state: &AppState,
+    username: &str,
+) -> Result<PrincipalRecord, CtlError> {
+    let principal: PrincipalRecord =
+        get_json(state.store(), &format!("/ucloud/principals/{username}"))
+            .await?
+            .ok_or_else(|| {
+                CtlError::NotFound(format!("principal `{username}`"))
+            })?;
+    if principal.revoked {
+        return Err(CtlError::Unauthenticated("principal is revoked".into()));
+    }
+    Ok(principal)
+}
+
+async fn get_elevation_auth_status(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<ElevationAuthStatusResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageOwnElevationAuth)?;
+    let principal = load_caller_principal(&state, &caller.username).await?;
+    let auth: StoredElevationAuth = get_json(
+        state.store(),
+        &format!("/ucloud/elevation-auth/{}", principal.username),
+    )
+    .await?
+    .unwrap_or_default();
+    let now = Utc::now();
+    Ok(Json(ElevationAuthStatusResponse {
+        username: principal.username.clone(),
+        enrolled: auth.is_enrolled(),
+        factors: auth.enrolled_factors(),
+        eligible_roles: principal.eligible_elevation_roles(),
+        locked_until: auth.active_lockout(now),
+    }))
+}
+
+async fn begin_totp_enroll(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<BeginTotpEnrollResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageOwnElevationAuth)?;
+    let principal = load_caller_principal(&state, &caller.username).await?;
+    if !principal.is_admin_eligible() {
+        return Err(CtlError::Forbidden(
+            "principal is not eligible for admin elevation".into(),
+        ));
+    }
+
+    let key = format!("/ucloud/elevation-auth/{}", principal.username);
+    let mut auth: StoredElevationAuth =
+        get_json(state.store(), &key).await?.unwrap_or_default();
+    if auth.is_enrolled() && caller.elevation_lease_id.is_none() {
+        return Err(CtlError::Forbidden(
+            "changing an already-enrolled elevation factor requires an active \
+             `clu sudo` lease (or offline Org Root recovery)"
+                .into(),
+        ));
+    }
+
+    let (secret_b32, otpauth_uri) = generate_totp_enrollment(
+        &state.config().org_name,
+        &principal.username,
+    );
+    auth.pending_totp_secret_b32 = Some(secret_b32.clone());
+    auth.updated_at = Some(Utc::now());
+    put_json(state.store(), &key, &auth).await?;
+
+    Ok(Json(BeginTotpEnrollResponse {
+        secret_b32,
+        otpauth_uri,
+    }))
+}
+
+async fn enroll_elevation_factor(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<EnrollElevationFactorRequest>,
+) -> Result<Json<ElevationAuthStatusResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageOwnElevationAuth)?;
+    let principal = load_caller_principal(&state, &caller.username).await?;
+    if !principal.is_admin_eligible() {
+        return Err(CtlError::Forbidden(
+            "principal is not eligible for admin elevation".into(),
+        ));
+    }
+
+    let key = format!("/ucloud/elevation-auth/{}", principal.username);
+    let mut auth: StoredElevationAuth =
+        get_json(state.store(), &key).await?.unwrap_or_default();
+    if auth.is_enrolled() && caller.elevation_lease_id.is_none() {
+        return Err(CtlError::Forbidden(
+            "modifying an already-enrolled elevation factor requires an \
+             active `clu sudo` lease (or offline Org Root recovery)"
+                .into(),
+        ));
+    }
+
+    let now = Utc::now();
+    match req.factor {
+        ElevationFactorKind::Passphrase => {
+            let pass = req.passphrase.as_deref().ok_or_else(|| {
+                CtlError::BadRequest(
+                    "passphrase is required for `passphrase` enrollment"
+                        .into(),
+                )
+            })?;
+            let hashed = hash_elevation_passphrase(pass)
+                .map_err(CtlError::BadRequest)?;
+            auth.passphrase = Some(hashed);
+        }
+        ElevationFactorKind::Totp => {
+            let pending =
+                auth.pending_totp_secret_b32.clone().ok_or_else(|| {
+                    CtlError::BadRequest(
+                        "call `/v1/elevation/auth/totp/begin` before \
+                         confirming TOTP enrollment"
+                            .into(),
+                    )
+                })?;
+            let code = req.totp_code.as_deref().ok_or_else(|| {
+                CtlError::BadRequest(
+                    "6-digit `totp_code` is required to confirm TOTP \
+                     enrollment"
+                        .into(),
+                )
+            })?;
+            let step = verify_totp_b32_code(&pending, code, now.timestamp())
+                .ok_or_else(|| {
+                CtlError::BadRequest(
+                    "invalid TOTP verification code; check device clock \
+                         and try again"
+                        .into(),
+                )
+            })?;
+            auth.totp = Some(StoredTotpSecret {
+                secret_b32: pending,
+                last_used_step: Some(step),
+            });
+            auth.pending_totp_secret_b32 = None;
+        }
+    }
+    auth.record_success(now);
+    put_json(state.store(), &key, &auth).await?;
+    info!(
+        username = %principal.username,
+        factor = %req.factor,
+        "enrolled elevation step-up factor"
+    );
+
+    Ok(Json(ElevationAuthStatusResponse {
+        username: principal.username.clone(),
+        enrolled: auth.is_enrolled(),
+        factors: auth.enrolled_factors(),
+        eligible_roles: principal.eligible_elevation_roles(),
+        locked_until: auth.active_lockout(now),
+    }))
+}
+
+async fn verify_elevation_step_up(
+    state: &AppState,
+    username: &str,
+    factor: ElevationFactorKind,
+    credential: &str,
+) -> Result<(), CtlError> {
+    let key = format!("/ucloud/elevation-auth/{username}");
+    let mut auth: StoredElevationAuth =
+        get_json(state.store(), &key).await?.unwrap_or_default();
+    let now = Utc::now();
+    if let Some(until) = auth.active_lockout(now) {
+        return Err(CtlError::TooManyRequests(format!(
+            "elevation locked until {} after too many failed attempts \
+             (use `clu recovery admin-cert --reset-elevation` for offline \
+             recovery)",
+            until.to_rfc3339()
+        )));
+    }
+
+    let registry = ElevationAuthRegistry::default();
+    match registry.verify(factor, &auth, credential, now) {
+        VerifyOutcome::Verified { matched_totp_step } => {
+            if let (Some(step), Some(totp)) =
+                (matched_totp_step, auth.totp.as_mut())
+            {
+                totp.last_used_step = Some(step);
+            }
+            auth.record_success(now);
+            put_json(state.store(), &key, &auth).await?;
+            Ok(())
+        }
+        VerifyOutcome::NotEnrolled => Err(CtlError::BadRequest(format!(
+            "elevation factor `{factor}` is not enrolled for `{username}`; \
+             enroll with `clu sudo enroll`"
+        ))),
+        VerifyOutcome::Invalid(reason) => {
+            auth.record_failure(now);
+            let locked = auth.active_lockout(now);
+            put_json(state.store(), &key, &auth).await?;
+            if let Some(until) = locked {
+                Err(CtlError::TooManyRequests(format!(
+                    "{reason}; elevation locked until {}",
+                    until.to_rfc3339()
+                )))
+            } else {
+                Err(CtlError::Unauthenticated(reason))
+            }
+        }
+    }
+}
+
+async fn create_elevation_lease(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<CreateElevationLeaseRequest>,
+) -> Result<Json<CreateElevationLeaseResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ElevateSelf)?;
+    let principal = load_caller_principal(&state, &caller.username).await?;
+    if !principal.can_elevate_to(req.role) {
+        return Err(CtlError::Forbidden(format!(
+            "principal `{}` is not eligible to elevate to `{}`",
+            principal.username, req.role
+        )));
+    }
+
+    let ttl_secs = req.ttl_secs.unwrap_or(DEFAULT_ELEVATION_SHELL_TTL_SECS);
+    if ttl_secs == 0 || ttl_secs > MAX_ELEVATION_TTL_SECS {
+        return Err(CtlError::BadRequest(format!(
+            "elevation TTL must be between 1s and {MAX_ELEVATION_TTL_SECS}s (60m)"
+        )));
+    }
+
+    verify_elevation_step_up(
+        &state,
+        &principal.username,
+        req.factor,
+        &req.credential,
+    )
+    .await?;
+
+    let lease_id = format!("el_{}", Uuid::now_v7().simple());
+    let cert = sign_elevated_user_csr(
+        state.identity_ca(),
+        state.root_ca_cert_pem(),
+        &req.csr_pem,
+        &ElevatedUserCertRequest {
+            org_id: state.org_id(),
+            principal_id: &principal.principal_id,
+            username: &principal.username,
+            kind: principal.kind,
+            elevated_role: req.role,
+            lease_id: &lease_id,
+            ttl_secs,
+        },
+    )?;
+
+    let (k8s_sa, kubeconfig_yaml) = if req.include_kubeconfig
+        && state.kubeconfig().is_some_and(std::path::Path::exists)
+    {
+        let (sa_name, token) = issue_elevated_kubeconfig_token(
+            state.kubeconfig(),
+            &lease_id,
+            &principal,
+            &state.config().user_quotas,
+            ttl_secs,
+        )
+        .await
+        .map_err(CtlError::Storage)?;
+        let server_url = format!("https://{}:6443", state.local_wg_ip());
+        let kc_yaml = render_kubeconfig_yaml(
+            &format!("{}-admin", state.config().org_name),
+            &format!("{}-elevated", principal.username),
+            &principal.k8s_namespace,
+            &server_url,
+            state.root_ca_cert_pem(),
+            &token,
+        );
+        (Some(sa_name), Some(kc_yaml))
+    } else {
+        (None, None)
+    };
+
+    let now = Utc::now();
+    let lease = ElevationLeaseRecord {
+        lease_id: lease_id.clone(),
+        principal_id: principal.principal_id.clone(),
+        username: principal.username.clone(),
+        elevated_role: req.role,
+        cert_serial_hex: cert.serial_hex.clone(),
+        k8s_service_account: k8s_sa.clone(),
+        k8s_namespace: k8s_sa
+            .as_ref()
+            .map(|_| principal.k8s_namespace.clone()),
+        reason: req.reason,
+        factor: req.factor,
+        issued_at: now,
+        expires_at: cert.expires_at,
+        revoked_at: None,
+    };
+    put_json(
+        state.store(),
+        &format!("/ucloud/elevation-leases/{lease_id}"),
+        &lease,
+    )
+    .await?;
+
+    info!(
+        lease_id = %lease_id,
+        username = %principal.username,
+        role = %req.role,
+        factor = %req.factor,
+        expires_at = %lease.expires_at,
+        "granted elevation lease"
+    );
+
+    Ok(Json(CreateElevationLeaseResponse {
+        lease,
+        cert,
+        kubeconfig_yaml,
+    }))
+}
+
+async fn list_elevation_leases(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<ListElevationLeasesResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadStatus)?;
+    let all: Vec<ElevationLeaseRecord> =
+        list_json(state.store(), "/ucloud/elevation-leases/").await?;
+    let now = Utc::now();
+    let is_elevated_org_admin =
+        caller.role == Role::OrgAdmin && caller.elevation_lease_id.is_some();
+    let leases = all
+        .into_iter()
+        .filter(|l| l.revoked_at.is_none() && now < l.expires_at)
+        .filter(|l| is_elevated_org_admin || l.username == caller.username)
+        .collect();
+    Ok(Json(ListElevationLeasesResponse { leases }))
+}
+
+async fn revoke_elevation_lease(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(lease_id): Path<String>,
+) -> Result<Json<RevokeResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    let key = format!("/ucloud/elevation-leases/{lease_id}");
+    let mut lease: ElevationLeaseRecord =
+        get_json(state.store(), &key).await?.ok_or_else(|| {
+            CtlError::NotFound(format!("elevation lease `{lease_id}`"))
+        })?;
+    let is_owner = lease.username == caller.username;
+    let is_elevated_org_admin =
+        caller.role == Role::OrgAdmin && caller.elevation_lease_id.is_some();
+    if !is_owner && !is_elevated_org_admin {
+        return Err(CtlError::Forbidden(
+            "only the lease owner or an elevated org-admin may revoke a lease"
+                .into(),
+        ));
+    }
+    if lease.revoked_at.is_none() {
+        lease.revoked_at = Some(Utc::now());
+        put_json(state.store(), &key, &lease).await?;
+        if let (Some(sa), Some(ns)) =
+            (&lease.k8s_service_account, &lease.k8s_namespace)
+        {
+            revoke_elevated_k8s_lease(state.kubeconfig(), sa, ns)
+                .await
+                .map_err(CtlError::Storage)?;
+        }
+        info!(
+            lease_id = %lease_id,
+            actor = %caller.username,
+            "revoked elevation lease"
+        );
+    }
+    Ok(Json(RevokeResponse {
+        revoked: true,
+        target: lease_id,
     }))
 }
 
@@ -4442,5 +5011,218 @@ mod tests {
             .unwrap();
         assert!(status.ssh_sealed);
         assert!(status.ssh_unsealed_until.is_some());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn elevation_auth_passphrase_totp_lease_revocation_and_lockout_recovery(
+    ) {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+        let admin = build_mtls_client(
+            &ca,
+            &srv.init.admin_cert.chain_pem,
+            srv.init.admin_cert.key_pem.as_deref().unwrap(),
+        )
+        .unwrap();
+
+        // 1. Status starts unenrolled with ClusterAdmin + OrgAdmin eligibility.
+        let status: ElevationAuthStatusResponse = admin
+            .get(format!("{}/v1/elevation/auth", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!status.enrolled);
+        assert!(status.eligible_roles.contains(&Role::OrgAdmin));
+
+        // 2. Enroll Argon2id passphrase.
+        let enrolled: ElevationAuthStatusResponse = admin
+            .post(format!("{}/v1/elevation/auth/enroll", srv.base))
+            .json(&EnrollElevationFactorRequest {
+                factor: ElevationFactorKind::Passphrase,
+                passphrase: Some("super-strong-sudo-passphrase".into()),
+                totp_code: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(enrolled.enrolled);
+        assert_eq!(enrolled.factors, vec![ElevationFactorKind::Passphrase]);
+
+        // Standing cert CANNOT overwrite an already-enrolled factor without an active lease.
+        assert_eq!(
+            admin
+                .post(format!("{}/v1/elevation/auth/enroll", srv.base))
+                .json(&EnrollElevationFactorRequest {
+                    factor: ElevationFactorKind::Passphrase,
+                    passphrase: Some("attacker-hijacked-passphrase".into()),
+                    totp_code: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // 3. Mint an elevated lease with the enrolled passphrase.
+        let (elev_csr, elev_key) =
+            generate_p384_csr("alice", &[], &[]).unwrap();
+        let lease_resp: CreateElevationLeaseResponse = admin
+            .post(format!("{}/v1/elevation/leases", srv.base))
+            .json(&CreateElevationLeaseRequest {
+                role: Role::OrgAdmin,
+                ttl_secs: Some(300),
+                reason: Some("phase2 integration test".into()),
+                factor: ElevationFactorKind::Passphrase,
+                credential: "super-strong-sudo-passphrase".into(),
+                csr_pem: elev_csr,
+                include_kubeconfig: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_id = lease_resp.lease.lease_id.clone();
+
+        // Elevated client works AND can enroll a second factor (TOTP).
+        let elevated =
+            build_mtls_client(&ca, &lease_resp.cert.chain_pem, &elev_key)
+                .unwrap();
+        let totp_begin: BeginTotpEnrollResponse = elevated
+            .post(format!("{}/v1/elevation/auth/totp/begin", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let secret_bytes =
+            crate::elevation::decode_base32(&totp_begin.secret_b32).unwrap();
+        let code = crate::elevation::compute_totp_sha1(
+            secret_bytes.as_slice(),
+            Utc::now().timestamp(),
+        );
+        let with_totp: ElevationAuthStatusResponse = elevated
+            .post(format!("{}/v1/elevation/auth/enroll", srv.base))
+            .json(&EnrollElevationFactorRequest {
+                factor: ElevationFactorKind::Totp,
+                passphrase: None,
+                totp_code: Some(code),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(with_totp.factors.contains(&ElevationFactorKind::Totp));
+
+        // 4. Revoke the lease -> elevated cert is IMMEDIATELY rejected (401).
+        let revoked: RevokeResponse = elevated
+            .post(format!(
+                "{}/v1/elevation/leases/{lease_id}/revoke",
+                srv.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(revoked.revoked);
+        assert_eq!(
+            elevated
+                .get(format!("{}/v1/status", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // 5. Five consecutive wrong passphrases trigger 429 lockout.
+        for i in 0..ucloud_api::ELEVATION_MAX_FAILED_ATTEMPTS {
+            let (csr, _) = generate_p384_csr("alice", &[], &[]).unwrap();
+            let resp = admin
+                .post(format!("{}/v1/elevation/leases", srv.base))
+                .json(&CreateElevationLeaseRequest {
+                    role: Role::OrgAdmin,
+                    ttl_secs: Some(300),
+                    reason: None,
+                    factor: ElevationFactorKind::Passphrase,
+                    credential: "wrong-passphrase-attempt".into(),
+                    csr_pem: csr,
+                    include_kubeconfig: false,
+                })
+                .send()
+                .await
+                .unwrap();
+            if i + 1 < ucloud_api::ELEVATION_MAX_FAILED_ATTEMPTS {
+                assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+            } else {
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                );
+            }
+        }
+
+        // 6. Offline Org Root recovery with reset_elevation_auth clears lockout.
+        let root_kp = srv
+            .init
+            .recovery_kit
+            .unseal_with_passphrase("very-secure-passphrase")
+            .unwrap();
+        let root_pem = &srv.init.manifest.authoritative.root_ca_cert_pem;
+        let (rec_csr, rec_key) = generate_p384_csr("alice", &[], &[]).unwrap();
+        let payload = AdminRecoveryPayload {
+            org_id: srv.init.manifest.authoritative.org_id.clone(),
+            username: "alice".into(),
+            csr_pem: rec_csr,
+            nonce: Uuid::now_v7().to_string(),
+            issued_at: Utc::now(),
+            reset_elevation_auth: true,
+        };
+        let payload_json = serde_json::to_string(&payload).unwrap();
+        let mut msg = ADMIN_RECOVERY_DOMAIN_SEP.to_vec();
+        msg.extend_from_slice(payload_json.as_bytes());
+        let signature =
+            ucloud_pki::sign_dual_cms(&msg, &[(&root_kp, root_pem.as_str())])
+                .unwrap();
+        let recovered: UserEnrollResponse = build_pinned_client(&ca)
+            .unwrap()
+            .post(format!("{}/v1/recovery/admin-cert", srv.base))
+            .json(&AdminRecoveryRequest {
+                payload_json,
+                signature,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let recovered_admin =
+            build_mtls_client(&ca, &recovered.cert.chain_pem, &rec_key)
+                .unwrap();
+        let after_reset: ElevationAuthStatusResponse = recovered_admin
+            .get(format!("{}/v1/elevation/auth", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!after_reset.enrolled);
+        assert!(after_reset.locked_until.is_none());
     }
 }
