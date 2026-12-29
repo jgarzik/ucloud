@@ -234,7 +234,8 @@ pub fn authorize(
                 Ok(())
             } else {
                 Err(CoreError::Unauthorized(
-                    "HA and governance updates require human org-admin approval"
+                    "HA and governance updates require human org-admin \
+                     approval (elevate via `clu sudo`)"
                         .to_string(),
                 ))
             }

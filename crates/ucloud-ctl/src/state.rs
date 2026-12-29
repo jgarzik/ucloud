@@ -66,6 +66,8 @@ struct AppStateInner {
     kubeconfig: Option<PathBuf>,
     maintenance_guard: tokio::sync::Mutex<()>,
     active_drains: tokio::sync::Mutex<HashSet<NodeId>>,
+    elevation_locks:
+        tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AppState {
@@ -105,6 +107,7 @@ impl AppState {
                 kubeconfig,
                 maintenance_guard: tokio::sync::Mutex::new(()),
                 active_drains: tokio::sync::Mutex::new(HashSet::new()),
+                elevation_locks: tokio::sync::Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -162,6 +165,7 @@ impl AppState {
                 kubeconfig,
                 maintenance_guard: tokio::sync::Mutex::new(()),
                 active_drains: tokio::sync::Mutex::new(HashSet::new()),
+                elevation_locks: tokio::sync::Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -192,6 +196,20 @@ impl AppState {
 
     pub fn local_wg_ip(&self) -> Ipv4Addr {
         self.inner.local_wg_ip
+    }
+
+    /// Returns a per-username async mutex serializing step-up verification
+    /// attempts so concurrent guesses cannot race past brute-force lockout.
+    pub async fn elevation_user_lock(
+        &self,
+        username: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.inner.elevation_locks.lock().await;
+        Arc::clone(
+            guard
+                .entry(username.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn set_keys_path(&self, path: PathBuf) {

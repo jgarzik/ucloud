@@ -65,11 +65,12 @@ use crate::elevation::{
     StoredTotpSecret, VerifyOutcome,
 };
 use crate::k8s::{
-    delete_k8s_node, issue_elevated_kubeconfig_token,
+    delete_k8s_node, elevated_lease_k8s_name, issue_elevated_kubeconfig_token,
     issue_user_kubeconfig_token, probe_k8s_health,
     reconcile_acme_service_endpoints, reconcile_user_namespace,
     render_kubeconfig_yaml, revoke_elevated_k8s_lease, revoke_user_k8s_access,
-    uncordon_k8s_node,
+    sweep_legacy_standing_admin_bindings, sweep_orphaned_k8s_elevation_leases,
+    uncordon_k8s_node, ELEVATION_K8S_NAMESPACE,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -211,67 +212,108 @@ fn spawn_tls_reload_task(
 
 fn spawn_lease_reaper_task(state: AppState) {
     tokio::spawn(async move {
+        let mut legacy_swept = state.kubeconfig().is_none();
         loop {
-            tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
-            let Ok(leases) = list_json::<ElevationLeaseRecord>(
-                state.store(),
-                "/ucloud/elevation-leases/",
-            )
-            .await
-            else {
-                continue;
-            };
-            let now = Utc::now();
-            for mut lease in leases {
-                let needs_revoke =
-                    lease.revoked_at.is_none() && now >= lease.expires_at;
-                let needs_k8s_cleanup = lease.k8s_service_account.is_some()
-                    && (lease.revoked_at.is_some() || now >= lease.expires_at);
-                if !needs_revoke && !needs_k8s_cleanup {
-                    continue;
-                }
-                let lease_key =
-                    format!("/ucloud/elevation-leases/{}", lease.lease_id);
-                if lease.revoked_at.is_none() {
-                    lease.revoked_at = Some(now);
-                    if let Err(err) =
-                        put_json(state.store(), &lease_key, &lease).await
-                    {
+            if !legacy_swept {
+                match sweep_legacy_standing_admin_bindings(state.kubeconfig())
+                    .await
+                {
+                    Ok(removed) => {
+                        legacy_swept = true;
+                        if removed > 0 {
+                            info!(
+                                removed,
+                                "removed legacy standing ucloud-admin-* \
+                                 ClusterRoleBindings at startup"
+                            );
+                        }
+                    }
+                    Err(err) => {
                         warn!(
-                            lease_id = %lease.lease_id,
                             error = %err,
-                            "failed marking expired elevation lease revoked"
+                            "legacy standing admin CRB sweep failed; will retry"
                         );
-                        continue;
                     }
                 }
-                if let (Some(sa), Some(ns)) = (
-                    lease.k8s_service_account.clone(),
-                    lease.k8s_namespace.clone(),
-                ) {
-                    if let Err(err) =
-                        revoke_elevated_k8s_lease(state.kubeconfig(), &sa, &ns)
-                            .await
-                    {
-                        warn!(
-                            lease_id = %lease.lease_id,
-                            error = %err,
-                            "failed cleaning up k3s elevation lease SA; will retry"
-                        );
-                        continue;
-                    }
-                    lease.k8s_service_account = None;
-                    lease.k8s_namespace = None;
-                    let _ = put_json(state.store(), &lease_key, &lease).await;
-                }
-                info!(
-                    lease_id = %lease.lease_id,
-                    username = %lease.username,
-                    "reaped expired elevation lease"
-                );
             }
+            tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
+            reap_expired_elevation_leases(&state).await;
         }
     });
+}
+
+async fn reap_expired_elevation_leases(state: &AppState) {
+    let Ok(leases) = list_json::<ElevationLeaseRecord>(
+        state.store(),
+        "/ucloud/elevation-leases/",
+    )
+    .await
+    else {
+        return;
+    };
+    let now = Utc::now();
+    let mut active_sa_names = std::collections::HashSet::new();
+    for mut lease in leases {
+        if lease.revoked_at.is_none() && now < lease.expires_at {
+            if let Some(sa) = &lease.k8s_service_account {
+                active_sa_names.insert(sa.clone());
+            }
+            continue;
+        }
+        let needs_revoke =
+            lease.revoked_at.is_none() && now >= lease.expires_at;
+        let needs_k8s_cleanup = lease.k8s_service_account.is_some();
+        if !needs_revoke && !needs_k8s_cleanup {
+            continue;
+        }
+        let lease_key = format!("/ucloud/elevation-leases/{}", lease.lease_id);
+        if lease.revoked_at.is_none() {
+            lease.revoked_at = Some(now);
+            if let Err(err) = put_json(state.store(), &lease_key, &lease).await
+            {
+                warn!(
+                    lease_id = %lease.lease_id,
+                    error = %err,
+                    "failed marking expired elevation lease revoked"
+                );
+                continue;
+            }
+        }
+        if let (Some(sa), Some(ns)) = (
+            lease.k8s_service_account.clone(),
+            lease.k8s_namespace.clone(),
+        ) {
+            if let Err(err) =
+                revoke_elevated_k8s_lease(state.kubeconfig(), &sa, &ns).await
+            {
+                warn!(
+                    lease_id = %lease.lease_id,
+                    error = %err,
+                    "failed cleaning up k3s elevation lease SA; will retry"
+                );
+                continue;
+            }
+            lease.k8s_service_account = None;
+            lease.k8s_namespace = None;
+            let _ = put_json(state.store(), &lease_key, &lease).await;
+        }
+        info!(
+            lease_id = %lease.lease_id,
+            username = %lease.username,
+            "reaped expired elevation lease"
+        );
+    }
+    if let Err(err) = sweep_orphaned_k8s_elevation_leases(
+        state.kubeconfig(),
+        &active_sa_names,
+    )
+    .await
+    {
+        warn!(
+            error = %err,
+            "failed sweeping orphaned k3s elevation lease bindings"
+        );
+    }
 }
 
 /// Serves `ucloud-ctl` over TLS 1.3 / mTLS on `listener`, extracting each
@@ -696,6 +738,16 @@ async fn unseal_cluster_ssh(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::SealClusterSsh)?;
 
+    let current: ClusterSshPolicy =
+        get_json(state.store(), "/ucloud/ssh_policy")
+            .await?
+            .unwrap_or_default();
+    if !current.sealed {
+        return Err(CtlError::BadRequest(
+            "cluster break-glass SSH is not sealed; nothing to unseal".into(),
+        ));
+    }
+
     let ttl_secs = req.ttl_secs.unwrap_or(DEFAULT_SSH_UNSEAL_TTL_SECS);
     if ttl_secs == 0 || ttl_secs > MAX_SSH_UNSEAL_TTL_SECS {
         return Err(CtlError::BadRequest(format!(
@@ -962,8 +1014,8 @@ async fn validate_controller_registration(
     let (current, rev) = state.current_manifest_with_rev().await?;
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         return Err(CtlError::BadRequest(
-            "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
-             before adding HA controller nodes"
+            "Cluster 0 is in single-node mode; run `clu sudo -- clu cluster \
+             enable-ha` before adding HA controller nodes"
                 .into(),
         ));
     }
@@ -1369,7 +1421,7 @@ async fn recover_admin_cert(
     let now = Utc::now();
     let payload = verify_admin_recovery_proof(&state, &manifest, &req, now)?;
 
-    let principal: PrincipalRecord = get_json(
+    let mut principal: PrincipalRecord = get_json(
         state.store(),
         &format!("/ucloud/principals/{}", payload.username),
     )
@@ -1398,6 +1450,32 @@ async fn recover_admin_cert(
         ));
     }
 
+    if payload.reset_elevation_auth {
+        // Revoke all earlier standing certs and rotate `principal_id` BEFORE
+        // minting the new recovery cert so even genesis/untracked prior certs
+        // fail SPIFFE principal_id verification immediately and cannot race to
+        // enroll a fresh elevation factor.
+        revoke_all_user_certs(&state, &principal, now).await?;
+        let auth_key =
+            format!("/ucloud/elevation-auth/{}", principal.username);
+        state.store().delete(&auth_key).await?;
+        revoke_all_user_elevation_leases(&state, &principal.username, now)
+            .await?;
+        principal.principal_id = PrincipalId::new();
+        put_json(
+            state.store(),
+            &format!("/ucloud/principals/{}", principal.username),
+            &principal,
+        )
+        .await?;
+        info!(
+            username = %principal.username,
+            "reset elevation auth factors, rotated principal_id to revoke all \
+             prior certs, cleared lockout, and revoked active leases via \
+             offline Org Root recovery"
+        );
+    }
+
     let cert = sign_user_csr(
         state.identity_ca(),
         state.root_ca_cert_pem(),
@@ -1420,19 +1498,6 @@ async fn recover_admin_cert(
         vec![],
     )
     .await?;
-
-    if payload.reset_elevation_auth {
-        let auth_key =
-            format!("/ucloud/elevation-auth/{}", principal.username);
-        state.store().delete(&auth_key).await?;
-        revoke_all_user_elevation_leases(&state, &principal.username, now)
-            .await;
-        info!(
-            username = %principal.username,
-            "reset elevation auth factors, lockout, and active leases via \
-             offline Org Root recovery"
-        );
-    }
 
     info!(
         username = %principal.username,
@@ -1564,11 +1629,11 @@ async fn revoke_user(
 
     // Immediately revoke any active elevation leases and delete stored step-up
     // auth material so a departed user's credentials can never survive reuse.
-    revoke_all_user_elevation_leases(&state, &username, now).await;
-    let _ = state
+    revoke_all_user_elevation_leases(&state, &username, now).await?;
+    state
         .store()
         .delete(&format!("/ucloud/elevation-auth/{username}"))
-        .await;
+        .await?;
 
     // Immediately invalidate any cached Kubernetes kubeconfig tokens.
     revoke_user_k8s_access(state.kubeconfig(), &principal)
@@ -2009,6 +2074,11 @@ async fn verify_elevation_step_up(
     factor: ElevationFactorKind,
     credential: &str,
 ) -> Result<(), CtlError> {
+    // Serialize per-user attempts locally so parallel guesses cannot race past
+    // the 5-attempt lockout, AND enforce atomic etcd CAS for HA controllers.
+    let user_lock = state.elevation_user_lock(username).await;
+    let _guard = user_lock.lock().await;
+
     let key = format!("/ucloud/elevation-auth/{username}");
     let (mut auth, rev) =
         get_json_with_rev::<StoredElevationAuth>(state.store(), &key)
@@ -2040,13 +2110,11 @@ async fn verify_elevation_step_up(
             }
             auth.record_success(now);
             if !cas_put_elevation_auth(state, &key, rev, &auth).await? {
-                if matched_totp_step.is_some() {
-                    return Err(CtlError::Unauthenticated(
-                        "concurrent TOTP code use rejected".into(),
-                    ));
-                }
-                return Err(CtlError::Conflict(
-                    "concurrent elevation auth update; please retry".into(),
+                // Return the same 401 status as an invalid credential so a
+                // cross-controller CAS race can never serve as a passphrase
+                // validity oracle.
+                return Err(CtlError::Unauthenticated(
+                    "invalid elevation credential".into(),
                 ));
             }
             Ok(())
@@ -2086,37 +2154,9 @@ async fn record_elevation_failure_cas(
             return Ok(locked);
         }
     }
-    Ok(None)
-}
-
-async fn provision_elevated_k8s_lease(
-    state: &AppState,
-    lease_id: &str,
-    principal: &PrincipalRecord,
-    ttl_secs: u64,
-) -> Result<(Option<String>, Option<String>, Option<String>), CtlError> {
-    if !state.kubeconfig().is_some_and(std::path::Path::exists) {
-        return Ok((None, None, None));
-    }
-    let (sa_name, sa_ns, token) = issue_elevated_kubeconfig_token(
-        state.kubeconfig(),
-        lease_id,
-        principal,
-        &state.config().user_quotas,
-        ttl_secs,
-    )
-    .await
-    .map_err(CtlError::Storage)?;
-    let server_url = format!("https://{}:6443", state.local_wg_ip());
-    let kc_yaml = render_kubeconfig_yaml(
-        &format!("{}-admin", state.config().org_name),
-        &format!("{}-elevated", principal.username),
-        &principal.k8s_namespace,
-        &server_url,
-        state.root_ca_cert_pem(),
-        &token,
-    );
-    Ok((Some(sa_name), Some(sa_ns), Some(kc_yaml)))
+    Err(CtlError::TooManyRequests(
+        "too many concurrent elevation attempts; retry later".into(),
+    ))
 }
 
 async fn create_elevation_lease(
@@ -2165,47 +2205,55 @@ async fn create_elevation_lease(
         },
     )?;
 
-    let (k8s_sa, k8s_ns, kubeconfig_yaml) = if req.include_kubeconfig {
-        provision_elevated_k8s_lease(&state, &lease_id, &principal, ttl_secs)
-            .await?
-    } else {
-        (None, None, None)
-    };
+    let wants_k8s = req.include_kubeconfig
+        && state.kubeconfig().is_some_and(std::path::Path::exists);
+    let planned_sa = wants_k8s.then(|| elevated_lease_k8s_name(&lease_id));
+    let planned_ns = wants_k8s.then(|| ELEVATION_K8S_NAMESPACE.to_string());
 
+    // Persist the lease record BEFORE touching Kubernetes so a mid-flight
+    // abort, crash, or concurrent user revocation can NEVER orphan an untracked
+    // cluster-admin ServiceAccount.
     let now = Utc::now();
-    let lease = ElevationLeaseRecord {
+    let lease_key = format!("/ucloud/elevation-leases/{lease_id}");
+    let mut lease = ElevationLeaseRecord {
         lease_id: lease_id.clone(),
         principal_id: principal.principal_id.clone(),
         username: principal.username.clone(),
         elevated_role: req.role,
         cert_serial_hex: cert.serial_hex.clone(),
-        k8s_service_account: k8s_sa.clone(),
-        k8s_namespace: k8s_ns.clone(),
+        k8s_service_account: planned_sa.clone(),
+        k8s_namespace: planned_ns.clone(),
         reason: req.reason.clone(),
         factor: req.factor,
         issued_at: now,
         expires_at: cert.expires_at,
         revoked_at: None,
     };
-    if let Err(err) = put_json(
-        state.store(),
-        &format!("/ucloud/elevation-leases/{lease_id}"),
-        &lease,
+    put_json(state.store(), &lease_key, &lease).await?;
+
+    let kubeconfig_yaml = if wants_k8s {
+        provision_k8s_for_persisted_lease(
+            &state, &lease_key, &mut lease, &principal, ttl_secs,
+        )
+        .await?
+    } else {
+        None
+    };
+
+    verify_lease_not_revoked_midflight(
+        &state,
+        &principal.username,
+        &lease_key,
+        &mut lease,
     )
-    .await
-    {
-        if let (Some(sa), Some(ns)) = (&k8s_sa, &k8s_ns) {
-            let _ =
-                revoke_elevated_k8s_lease(state.kubeconfig(), sa, ns).await;
-        }
-        return Err(err);
-    }
+    .await?;
 
     info!(
         lease_id = %lease_id,
         username = %principal.username,
         role = %req.role,
         factor = %req.factor,
+        k8s_provisioned = kubeconfig_yaml.is_some(),
         expires_at = %lease.expires_at,
         "granted elevation lease"
     );
@@ -2215,6 +2263,102 @@ async fn create_elevation_lease(
         cert,
         kubeconfig_yaml,
     }))
+}
+
+async fn verify_lease_not_revoked_midflight(
+    state: &AppState,
+    username: &str,
+    lease_key: &str,
+    lease: &mut ElevationLeaseRecord,
+) -> Result<(), CtlError> {
+    // Re-check principal and lease revocation after Argon2 + kubectl calls so
+    // an account revoked mid-flight cannot receive a valid elevated token.
+    let latest_principal = get_json::<PrincipalRecord>(
+        state.store(),
+        &format!("/ucloud/principals/{username}"),
+    )
+    .await?;
+    let latest_lease =
+        get_json::<ElevationLeaseRecord>(state.store(), lease_key).await?;
+    let revoked_midflight = latest_principal.is_none_or(|p| p.revoked)
+        || latest_lease.is_none_or(|l| l.revoked_at.is_some());
+    if revoked_midflight {
+        if let (Some(sa), Some(ns)) = (
+            lease.k8s_service_account.clone(),
+            lease.k8s_namespace.clone(),
+        ) {
+            if revoke_elevated_k8s_lease(state.kubeconfig(), &sa, &ns)
+                .await
+                .is_ok()
+            {
+                lease.k8s_service_account = None;
+                lease.k8s_namespace = None;
+            }
+        }
+        lease.revoked_at = Some(Utc::now());
+        let _ = put_json(state.store(), lease_key, lease).await;
+        return Err(CtlError::Unauthenticated(
+            "principal or elevation lease was revoked during issuance".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn provision_k8s_for_persisted_lease(
+    state: &AppState,
+    lease_key: &str,
+    lease: &mut ElevationLeaseRecord,
+    principal: &PrincipalRecord,
+    ttl_secs: u64,
+) -> Result<Option<String>, CtlError> {
+    match issue_elevated_kubeconfig_token(
+        state.kubeconfig(),
+        &lease.lease_id,
+        principal,
+        &state.config().user_quotas,
+        ttl_secs,
+    )
+    .await
+    {
+        Ok((_sa, _ns, token)) => {
+            let server_url = format!("https://{}:6443", state.local_wg_ip());
+            let kc_yaml = render_kubeconfig_yaml(
+                &format!("{}-admin", state.config().org_name),
+                &format!("{}-elevated", principal.username),
+                &principal.k8s_namespace,
+                &server_url,
+                state.root_ca_cert_pem(),
+                &token,
+            );
+            Ok(Some(kc_yaml))
+        }
+        Err(err) => {
+            // If k3s is unhealthy, degrade gracefully and still grant the
+            // ucloud-ctl elevation lease (without kubeconfig) so break-glass
+            // `clu sudo -- clu cluster unseal` remains available!
+            warn!(
+                lease_id = %lease.lease_id,
+                username = %principal.username,
+                error = %err,
+                "k3s elevated kubeconfig provisioning failed; granting \
+                 ucloud-ctl lease without kubeconfig"
+            );
+            if let (Some(sa), Some(ns)) = (
+                lease.k8s_service_account.clone(),
+                lease.k8s_namespace.clone(),
+            ) {
+                if revoke_elevated_k8s_lease(state.kubeconfig(), &sa, &ns)
+                    .await
+                    .is_ok()
+                {
+                    lease.k8s_service_account = None;
+                    lease.k8s_namespace = None;
+                    let _ = put_json(state.store(), lease_key, lease).await;
+                }
+            }
+            Ok(None)
+        }
+    }
 }
 
 async fn list_elevation_leases(
@@ -2287,19 +2431,41 @@ async fn revoke_elevation_lease(
     }))
 }
 
+async fn revoke_all_user_certs(
+    state: &AppState,
+    principal: &PrincipalRecord,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), CtlError> {
+    let certs: Vec<IssuedCertRecord> =
+        list_json(state.store(), "/ucloud/certs/").await?;
+    for mut rec in certs {
+        let same_principal = rec.owner_principal_id.as_ref()
+            == Some(&principal.principal_id)
+            || (rec.owner_principal_id.is_none()
+                && rec.owner_username == principal.username);
+        if same_principal && rec.revoked_at.is_none() {
+            rec.revoked_at = Some(now);
+            put_json(
+                state.store(),
+                &format!("/ucloud/certs/{}", rec.serial_hex),
+                &rec,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn revoke_all_user_elevation_leases(
     state: &AppState,
     username: &str,
     now: chrono::DateTime<Utc>,
-) {
-    let Ok(leases) = list_json::<ElevationLeaseRecord>(
+) -> Result<(), CtlError> {
+    let leases = list_json::<ElevationLeaseRecord>(
         state.store(),
         "/ucloud/elevation-leases/",
     )
-    .await
-    else {
-        return;
-    };
+    .await?;
     for mut lease in leases {
         if lease.username != username {
             continue;
@@ -2307,7 +2473,7 @@ async fn revoke_all_user_elevation_leases(
         let lease_key = format!("/ucloud/elevation-leases/{}", lease.lease_id);
         if lease.revoked_at.is_none() {
             lease.revoked_at = Some(now);
-            let _ = put_json(state.store(), &lease_key, &lease).await;
+            put_json(state.store(), &lease_key, &lease).await?;
         }
         if let (Some(sa), Some(ns)) = (
             lease.k8s_service_account.clone(),
@@ -2319,10 +2485,11 @@ async fn revoke_all_user_elevation_leases(
             {
                 lease.k8s_service_account = None;
                 lease.k8s_namespace = None;
-                let _ = put_json(state.store(), &lease_key, &lease).await;
+                put_json(state.store(), &lease_key, &lease).await?;
             }
         }
     }
+    Ok(())
 }
 
 async fn list_nodes(
@@ -2357,8 +2524,8 @@ async fn create_node(
         let manifest = state.current_manifest().await?;
         if manifest.authoritative.governance.ha_mode == HaMode::SingleNode {
             return Err(CtlError::BadRequest(
-                "Cluster 0 is in single-node mode; run `clu cluster enable-ha` \
-                 before adding controller nodes"
+                "Cluster 0 is in single-node mode; run `clu sudo -- clu \
+                 cluster enable-ha` before adding controller nodes"
                     .into(),
             ));
         }
@@ -2861,7 +3028,7 @@ async fn revoke_node(
         return Err(CtlError::BadRequest(format!(
             "controller `{node_id}` holds online CAs and etcd Raft membership; \
              revoke it via the Org-Root-signed `/v1/controllers/{node_id}/revoke` \
-             ceremony (`clu node revoke {node_id}`)"
+             ceremony (`clu sudo -- clu node revoke {node_id}`)"
         )));
     }
     node.state = NodeState::Revoked;
@@ -5423,6 +5590,78 @@ mod tests {
             .unwrap();
         assert!(!after_reset.enrolled);
         assert!(after_reset.locked_until.is_none());
+
+        // Old standing cert must be revoked by reset_elevation_auth so a
+        // stolen standing cert cannot re-enroll its own sudo factor.
+        assert_eq!(
+            admin
+                .get(format!("{}/v1/elevation/auth", srv.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_wrong_elevation_guesses_enforce_lockout_without_409() {
+        let srv = spawn_test_server().await;
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..=ucloud_api::ELEVATION_MAX_FAILED_ATTEMPTS {
+            let client = srv.standing_admin.clone();
+            let base = srv.base.clone();
+            set.spawn(async move {
+                let (csr, _) = generate_p384_csr("alice", &[], &[]).unwrap();
+                client
+                    .post(format!("{base}/v1/elevation/leases"))
+                    .json(&CreateElevationLeaseRequest {
+                        role: Role::OrgAdmin,
+                        ttl_secs: Some(300),
+                        reason: None,
+                        factor: ElevationFactorKind::Passphrase,
+                        credential: "wrong-parallel-passphrase".into(),
+                        csr_pem: csr,
+                        include_kubeconfig: false,
+                    })
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+        }
+        let mut statuses = Vec::new();
+        while let Some(res) = set.join_next().await {
+            statuses.push(res.unwrap());
+        }
+        assert!(
+            !statuses.contains(&reqwest::StatusCode::CONFLICT),
+            "parallel guesses must never expose a 409 CAS conflict oracle: {statuses:?}"
+        );
+        let too_many = statuses
+            .iter()
+            .filter(|&&s| s == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .count();
+        assert!(
+            too_many >= 2,
+            "parallel wrong guesses must serialize and trigger lockout: {statuses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unseal_on_already_unsealed_cluster_returns_400() {
+        let srv = spawn_test_server().await;
+        let resp = srv
+            .admin
+            .post(format!("{}/v1/cluster/unseal", srv.base))
+            .json(&UnsealClusterSshRequest {
+                ttl_secs: Some(600),
+                reason: Some("should fail".into()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

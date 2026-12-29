@@ -244,7 +244,15 @@ pub async fn issue_elevated_kubeconfig_token(
         &principal.username,
         lease_id,
     );
-    apply_yaml(kc_path, &lease_yaml).await?;
+    if let Err(err) = apply_yaml(kc_path, &lease_yaml).await {
+        let _ = revoke_elevated_k8s_lease(
+            kubeconfig,
+            &sa_name,
+            ELEVATION_K8S_NAMESPACE,
+        )
+        .await;
+        return Err(err);
+    }
 
     // Kubernetes TokenRequest enforces a minimum duration of 600s (10m) on
     // older API servers, while instant revocation is guaranteed by deleting
@@ -259,6 +267,7 @@ pub async fn issue_elevated_kubeconfig_token(
             "token",
             &sa_name,
             &format!("--duration={token_duration}s"),
+            "--request-timeout=8s",
         ])
         .output()
         .await
@@ -289,13 +298,20 @@ pub async fn issue_elevated_kubeconfig_token(
 
 /// Immediately invalidates an elevated Kubernetes lease token by deleting its
 /// `ClusterRoleBinding` FIRST (fail-closed) and then its `ServiceAccount`.
+///
+/// Returns an error if the local controller kubeconfig is absent so callers
+/// never clear `k8s_service_account` without confirmed deletion.
 pub async fn revoke_elevated_k8s_lease(
     kubeconfig: Option<&Path>,
     sa_name: &str,
     namespace: &str,
 ) -> Result<(), String> {
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
-        return Ok(());
+        return Err(
+            "k3s kubeconfig not available on this controller; cannot confirm \
+             elevation lease deletion"
+                .to_string(),
+        );
     };
     let bin = kubectl_bin();
     let crb_out = Command::new(bin)
@@ -305,7 +321,7 @@ pub async fn revoke_elevated_k8s_lease(
             "clusterrolebinding",
             sa_name,
             "--ignore-not-found",
-            "--request-timeout=15s",
+            "--request-timeout=8s",
         ])
         .output()
         .await
@@ -325,7 +341,7 @@ pub async fn revoke_elevated_k8s_lease(
             "serviceaccount",
             sa_name,
             "--ignore-not-found",
-            "--request-timeout=15s",
+            "--request-timeout=8s",
         ])
         .output()
         .await
@@ -337,6 +353,98 @@ pub async fn revoke_elevated_k8s_lease(
         ));
     }
     Ok(())
+}
+
+/// Sweeps any orphaned `ucloud-lease-*` ClusterRoleBindings / ServiceAccounts
+/// in k3s whose SA name is NOT in `active_sa_names` (e.g. left behind by a
+/// controller crash mid-issuance).
+pub async fn sweep_orphaned_k8s_elevation_leases<S: std::hash::BuildHasher>(
+    kubeconfig: Option<&Path>,
+    active_sa_names: &std::collections::HashSet<String, S>,
+) -> Result<usize, String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(0);
+    };
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "get",
+            "clusterrolebinding",
+            "-l",
+            "ucloud.io/elevation-lease",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+            "--request-timeout=8s",
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let mut swept = 0;
+    for name in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        if !name.starts_with("ucloud-lease-") || active_sa_names.contains(name)
+        {
+            continue;
+        }
+        revoke_elevated_k8s_lease(kubeconfig, name, ELEVATION_K8S_NAMESPACE)
+            .await?;
+        swept += 1;
+    }
+    Ok(swept)
+}
+
+/// Removes all legacy pre-ZSP standing `ucloud-admin-*` ClusterRoleBindings
+/// at controller startup so upgraded clusters revoke standing `cluster-admin`
+/// immediately without waiting for admins to re-run `clu kubeconfig`.
+pub async fn sweep_legacy_standing_admin_bindings(
+    kubeconfig: Option<&Path>,
+) -> Result<usize, String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Err("k3s kubeconfig not yet available".to_string());
+    };
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "get",
+            "clusterrolebinding",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+            "--request-timeout=8s",
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let mut removed = 0;
+    for name in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        if !name.starts_with("ucloud-admin-") {
+            continue;
+        }
+        let del = Command::new(kubectl_bin())
+            .env("KUBECONFIG", kc_path)
+            .args([
+                "delete",
+                "clusterrolebinding",
+                name,
+                "--ignore-not-found",
+                "--request-timeout=8s",
+            ])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !del.status.success() {
+            return Err(format!(
+                "failed deleting legacy ClusterRoleBinding {name}: {}",
+                String::from_utf8_lossy(&del.stderr).trim()
+            ));
+        }
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// Immediately invalidates all issued `kubeconfig` tokens for `principal` by
@@ -802,7 +910,7 @@ fn append_user_cluster_bindings(
 async fn apply_yaml(kubeconfig: &Path, yaml: &str) -> Result<(), String> {
     let mut child = Command::new(kubectl_bin())
         .env("KUBECONFIG", kubeconfig)
-        .args(["apply", "-f", "-"])
+        .args(["apply", "-f", "-", "--request-timeout=8s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -959,5 +1067,24 @@ mod tests {
         assert!(yaml.contains("  name: ucloud-lease-el-0196abc-xyz\n"));
         assert!(yaml.contains("  name: cluster-admin\n"));
         assert!(yaml.contains("ucloud.io/elevation-lease: el_123\n"));
+    }
+
+    #[tokio::test]
+    async fn revoke_elevated_k8s_lease_errors_when_kubeconfig_unavailable() {
+        let missing = Path::new("/nonexistent/ucloud-test-k3s.yaml");
+        assert!(revoke_elevated_k8s_lease(
+            None,
+            "ucloud-lease-el-1",
+            ELEVATION_K8S_NAMESPACE
+        )
+        .await
+        .is_err());
+        assert!(revoke_elevated_k8s_lease(
+            Some(missing),
+            "ucloud-lease-el-1",
+            ELEVATION_K8S_NAMESPACE
+        )
+        .await
+        .is_err());
     }
 }
