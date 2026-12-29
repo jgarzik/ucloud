@@ -14,10 +14,10 @@ pub use error::CoreError;
 pub use ids::{ClusterId, NetworkId, NodeId, OrgId, PrincipalId};
 pub use model::{
     parse_duration_secs, ClusterSshPolicy, ClusterStatus, DiskDevice,
-    EnrollmentTokenRecord, IssuedCertRecord, MaintenanceState,
-    NodeCapabilities, NodeRecord, NodeRole, NodeState, NodeStatusRecord,
-    PrincipalRecord, RebootLockRecord, RebootPhase, TokenPurpose,
-    WgDeviceRecord, WireGuardPeer,
+    ElevationFactorKind, ElevationLeaseRecord, EnrollmentTokenRecord,
+    IssuedCertRecord, MaintenanceState, NodeCapabilities, NodeRecord,
+    NodeRole, NodeState, NodeStatusRecord, PrincipalRecord, RebootLockRecord,
+    RebootPhase, TokenPurpose, WgDeviceRecord, WireGuardPeer,
 };
 pub use rbac::{
     authorize, Action, CallerIdentity, PolicyConstraints, PrincipalKind, Role,

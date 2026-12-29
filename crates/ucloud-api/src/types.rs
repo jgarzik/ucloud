@@ -5,9 +5,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
-    HaMode, MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId,
-    NodeRecord, NodeRole, OrgId, PolicyConstraints, PrincipalKind,
-    PrincipalRecord, RebootLockRecord, Role, WgDeviceRecord, WireGuardPeer,
+    ElevationFactorKind, ElevationLeaseRecord, HaMode, MaintenancePolicy,
+    MaintenanceState, NodeCapabilities, NodeId, NodeRecord, NodeRole, OrgId,
+    PolicyConstraints, PrincipalKind, PrincipalRecord, RebootLockRecord, Role,
+    WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{DualCmsSignature, IssuedCertBundle};
@@ -67,6 +68,10 @@ pub struct AdminRecoveryPayload {
     pub csr_pem: String,
     pub nonce: String,
     pub issued_at: DateTime<Utc>,
+    /// When `true`, resets the admin's enrolled elevation auth factors and
+    /// clears any brute-force lockout so they can re-enroll after loss.
+    #[serde(default)]
+    pub reset_elevation_auth: bool,
 }
 
 /// Offline Org-Root dual-signed admin certificate recovery request.
@@ -255,6 +260,76 @@ pub struct ClusterSshPolicyResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_unsealed_until: Option<DateTime<Utc>>,
     pub manifest_cache_rev: u64,
+}
+
+/// Default TTL ceiling for one-shot `clu sudo -- <cmd>` leases (5 minutes).
+pub const DEFAULT_ELEVATION_CMD_TTL_SECS: u64 = 5 * 60;
+/// Default TTL for interactive `clu sudo shell` leases (15 minutes).
+pub const DEFAULT_ELEVATION_SHELL_TTL_SECS: u64 = 15 * 60;
+/// Hard server-enforced ceiling for any `clu sudo` elevation lease (60 minutes).
+pub const MAX_ELEVATION_TTL_SECS: u64 = 60 * 60;
+/// Maximum consecutive failed step-up attempts before lockout cooldown.
+pub const ELEVATION_MAX_FAILED_ATTEMPTS: u32 = 5;
+/// Base cooldown duration after exceeding failed elevation attempts (15 minutes).
+pub const ELEVATION_LOCKOUT_SECS: u64 = 15 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElevationAuthStatusResponse {
+    pub username: String,
+    pub enrolled: bool,
+    pub factors: Vec<ElevationFactorKind>,
+    pub eligible_roles: Vec<Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BeginTotpEnrollResponse {
+    pub secret_b32: String,
+    pub otpauth_uri: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EnrollElevationFactorRequest {
+    pub factor: ElevationFactorKind,
+    /// Passphrase (>= 12 chars) when `factor == Passphrase`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    /// 6-digit TOTP verification code confirming a pending `totp/begin`
+    /// secret when `factor == Totp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateElevationLeaseRequest {
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub factor: ElevationFactorKind,
+    pub credential: String,
+    pub csr_pem: String,
+    #[serde(default = "default_true")]
+    pub include_kubeconfig: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateElevationLeaseResponse {
+    pub lease: ElevationLeaseRecord,
+    pub cert: IssuedCertBundle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubeconfig_yaml: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListElevationLeasesResponse {
+    pub leases: Vec<ElevationLeaseRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

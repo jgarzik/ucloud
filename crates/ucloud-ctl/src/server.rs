@@ -364,6 +364,7 @@ async fn authenticate_caller(
         role: principal.role,
         org_domain: state.config().org_domain.clone(),
         constraints: principal.constraints,
+        elevation_lease_id: None,
     })
 }
 
@@ -398,6 +399,7 @@ async fn authenticate_node_caller(
         role: Role::Node,
         org_domain: state.config().org_domain.clone(),
         constraints: PolicyConstraints::default(),
+        elevation_lease_id: None,
     })
 }
 
@@ -4244,6 +4246,7 @@ mod tests {
             csr_pem: csr,
             nonce: Uuid::now_v7().to_string(),
             issued_at: Utc::now(),
+            reset_elevation_auth: false,
         };
         let payload_json = serde_json::to_string(&payload).unwrap();
         let mut msg = ADMIN_RECOVERY_DOMAIN_SEP.to_vec();

@@ -117,6 +117,8 @@ pub enum Action {
     ManageOwnWgDevice,
     RevokeWgDevice { owner_username: String },
     RequestKubeconfig,
+    ElevateSelf,
+    ManageOwnElevationAuth,
     IssueServiceCert { dns_names: Vec<String> },
     RevokeServiceCert { owner_username: String },
     ManageUsers,
@@ -136,6 +138,9 @@ pub struct CallerIdentity {
     pub role: Role,
     pub org_domain: String,
     pub constraints: PolicyConstraints,
+    /// Present when authenticated via an active, server-verified
+    /// `ElevationLeaseRecord` mTLS certificate.
+    pub elevation_lease_id: Option<String>,
 }
 
 /// Evaluates whether `caller` is permitted to perform `action`.
@@ -193,6 +198,16 @@ pub fn authorize(
                 ))
             } else {
                 Ok(())
+            }
+        }
+        Action::ElevateSelf | Action::ManageOwnElevationAuth => {
+            if caller.kind == PrincipalKind::Human {
+                Ok(())
+            } else {
+                Err(CoreError::Unauthorized(
+                    "only human principals may enroll or use step-up elevation"
+                        .to_string(),
+                ))
             }
         }
         Action::RevokeWgDevice { owner_username } => {
@@ -350,6 +365,7 @@ mod tests {
             role,
             org_domain: "acme.ucloud".to_string(),
             constraints: PolicyConstraints::default(),
+            elevation_lease_id: None,
         }
     }
 

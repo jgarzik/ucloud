@@ -68,6 +68,8 @@ pub struct VerifiedCertInfo {
     pub common_name: String,
     pub role: Option<Role>,
     pub kind: Option<PrincipalKind>,
+    /// Optional `ElevationLeaseRecord` ID carried in `OU=ucloud:lease:<id>`.
+    pub lease_id: Option<String>,
     pub spiffe_uri: Option<String>,
     pub dns_names: Vec<String>,
     pub ip_addrs: Vec<IpAddr>,
@@ -303,6 +305,19 @@ pub struct UserCertRequest<'a> {
     pub ttl_days: u32,
 }
 
+/// Parameters for issuing a short-lived elevated user identity certificate
+/// bound to a server-verified `ElevationLeaseRecord`.
+#[derive(Debug, Clone)]
+pub struct ElevatedUserCertRequest<'a> {
+    pub org_id: &'a OrgId,
+    pub principal_id: &'a PrincipalId,
+    pub username: &'a str,
+    pub kind: PrincipalKind,
+    pub elevated_role: Role,
+    pub lease_id: &'a str,
+    pub ttl_secs: u64,
+}
+
 /// Parameters for issuing a node, controller, or service certificate.
 #[derive(Debug, Clone)]
 pub struct InfraCertRequest<'a> {
@@ -364,6 +379,67 @@ pub fn sign_user_csr(
         &identity_ca.cert_pem,
         root_ca_cert_pem,
         expires_at,
+    )
+}
+
+/// Signs a short-lived elevated client CSR bound to `req.lease_id`
+/// (`OU=ucloud:lease:<id>`), valid strictly for `req.ttl_secs` seconds.
+pub fn sign_elevated_user_csr(
+    identity_ca: &CaMaterial,
+    root_ca_cert_pem: &str,
+    csr_pem: &str,
+    req: &ElevatedUserCertRequest<'_>,
+) -> Result<IssuedCertBundle, PkiError> {
+    verify_csr_is_p384(csr_pem)?;
+    let issuer = issuer_from_material(identity_ca)?;
+    let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+
+    let now = Utc::now();
+    let not_before = now - Duration::seconds(60);
+    let secs = i64::try_from(req.ttl_secs.max(1)).unwrap_or(3600);
+    let not_after = now + Duration::seconds(secs);
+
+    csr.params.distinguished_name = rcgen::DistinguishedName::new();
+    csr.params
+        .distinguished_name
+        .push(DnType::CommonName, req.username);
+    csr.params.distinguished_name.push(
+        DnType::OrganizationName,
+        format!("ucloud:role:{}", req.elevated_role),
+    );
+    csr.params.distinguished_name.push(
+        DnType::OrganizationalUnitName,
+        format!("ucloud:kind:{}", req.kind),
+    );
+    csr.params.is_ca = IsCa::NoCa;
+    csr.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    csr.params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    csr.params.not_before = to_offset_dt(not_before);
+    csr.params.not_after = to_offset_dt(not_after);
+    csr.params.subject_alt_names.clear();
+    let spiffe = format!(
+        "spiffe://{}/principal/{}/{}/{}",
+        req.org_id, req.kind, req.principal_id, req.username
+    );
+    let uri = spiffe
+        .try_into()
+        .map_err(|e: rcgen::Error| PkiError::Certificate(e.to_string()))?;
+    csr.params.subject_alt_names.push(SanType::URI(uri));
+    let lease_uri = format!("urn:ucloud:lease:{}", req.lease_id)
+        .try_into()
+        .map_err(|e: rcgen::Error| PkiError::Certificate(e.to_string()))?;
+    csr.params.subject_alt_names.push(SanType::URI(lease_uri));
+
+    let cert = csr
+        .signed_by(&issuer)
+        .map_err(|e| PkiError::Certificate(e.to_string()))?;
+    build_bundle(
+        &cert,
+        None,
+        &identity_ca.cert_pem,
+        root_ca_cert_pem,
+        not_after,
     )
 }
 
@@ -594,6 +670,7 @@ pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
     }
 
     let mut spiffe_uri = None;
+    let mut lease_id = None;
     let mut dns_names = Vec::new();
     let mut ip_addrs = Vec::new();
     if let Ok(Some(san)) = cert.subject_alternative_name() {
@@ -609,6 +686,13 @@ pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
                 }
                 GeneralName::URI(u) if u.starts_with("spiffe://") => {
                     spiffe_uri = Some((*u).to_string());
+                }
+                GeneralName::URI(u) => {
+                    if let Some(raw) = u.strip_prefix("urn:ucloud:lease:") {
+                        if !raw.is_empty() {
+                            lease_id = Some(raw.to_string());
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -626,6 +710,7 @@ pub fn parse_cert_info(cert_pem: &str) -> Result<VerifiedCertInfo, PkiError> {
         common_name,
         role,
         kind,
+        lease_id,
         spiffe_uri,
         dns_names,
         ip_addrs,
@@ -951,5 +1036,36 @@ mod tests {
         let eku = x509.extended_key_usage().unwrap().unwrap().value;
         assert!(eku.server_auth);
         assert!(!eku.client_auth);
+    }
+
+    #[test]
+    fn elevated_user_cert_embeds_lease_id_and_short_ttl() {
+        let org_id = OrgId::new();
+        let pid = PrincipalId::new();
+        let pki =
+            generate_org_pki(&org_id, "acme", &PkiPolicy::default()).unwrap();
+        let (csr, _) = generate_p384_csr("alice", &[], &[]).unwrap();
+        let elevated = sign_elevated_user_csr(
+            &pki.identity_ca,
+            &pki.root_ca_cert_pem,
+            &csr,
+            &ElevatedUserCertRequest {
+                org_id: &org_id,
+                principal_id: &pid,
+                username: "alice",
+                kind: PrincipalKind::Human,
+                elevated_role: Role::OrgAdmin,
+                lease_id: "el_test123",
+                ttl_secs: 900,
+            },
+        )
+        .unwrap();
+        let info = parse_cert_info(&elevated.cert_pem).unwrap();
+        assert_eq!(info.common_name, "alice");
+        assert_eq!(info.role, Some(Role::OrgAdmin));
+        assert_eq!(info.kind, Some(PrincipalKind::Human));
+        assert_eq!(info.lease_id.as_deref(), Some("el_test123"));
+        let lifetime_secs = (info.not_after - info.not_before).num_seconds();
+        assert!((900..=1000).contains(&lifetime_secs));
     }
 }

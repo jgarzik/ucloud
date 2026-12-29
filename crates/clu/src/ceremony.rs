@@ -1170,6 +1170,7 @@ pub async fn cmd_recovery_admin_cert(
         csr_pem,
         nonce: hex::encode(nonce_bytes),
         issued_at: Utc::now(),
+        reset_elevation_auth: false,
     };
     let payload_json = serde_json::to_string(&payload)?;
     let mut msg = b"ucloud-admin-recovery-v1:".to_vec();

@@ -165,6 +165,95 @@ pub struct PrincipalRecord {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+impl PrincipalRecord {
+    /// Returns `true` when this principal is eligible to elevate to
+    /// `ClusterAdmin` or `OrgAdmin` via `clu sudo`.
+    pub fn is_admin_eligible(&self) -> bool {
+        matches!(self.role, Role::OrgAdmin | Role::ClusterAdmin)
+    }
+
+    /// Standing (non-elevated) role used day-to-day under Zero Standing
+    /// Privileges (ZSP). Admin-eligible humans default to `Operator` (which
+    /// provides read-only `ucloud-cluster-viewer` observability + own
+    /// namespace `edit`, without any standing cluster-admin or org-admin
+    /// mutations).
+    pub fn standing_role(&self) -> Role {
+        if self.is_admin_eligible() {
+            Role::Operator
+        } else {
+            self.role
+        }
+    }
+
+    /// Roles this principal may temporarily elevate into via `clu sudo`.
+    pub fn eligible_elevation_roles(&self) -> Vec<Role> {
+        match self.role {
+            Role::OrgAdmin => vec![Role::ClusterAdmin, Role::OrgAdmin],
+            Role::ClusterAdmin => vec![Role::ClusterAdmin],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns `true` if `target` is an allowed elevation target for this
+    /// principal.
+    pub fn can_elevate_to(&self, target: Role) -> bool {
+        self.eligible_elevation_roles().contains(&target)
+    }
+}
+
+/// Supported server-verified step-up authentication factors for `clu sudo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ElevationFactorKind {
+    Passphrase,
+    Totp,
+}
+
+impl std::fmt::Display for ElevationFactorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Passphrase => f.write_str("passphrase"),
+            Self::Totp => f.write_str("totp"),
+        }
+    }
+}
+
+impl std::str::FromStr for ElevationFactorKind {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "passphrase" => Ok(Self::Passphrase),
+            "totp" => Ok(Self::Totp),
+            other => Err(crate::CoreError::InvalidConfig(format!(
+                "unknown elevation factor `{other}` (expected `passphrase` or `totp`)"
+            ))),
+        }
+    }
+}
+
+/// Time-boxed, instantly revocable privilege elevation lease stored in
+/// `ucloud-etcd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElevationLeaseRecord {
+    pub lease_id: String,
+    pub principal_id: PrincipalId,
+    pub username: String,
+    pub elevated_role: Role,
+    pub cert_serial_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_service_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub factor: ElevationFactorKind,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
 /// Single-use time-bounded token for enrolling a user or joining a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
