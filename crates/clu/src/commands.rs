@@ -548,6 +548,17 @@ pub async fn cmd_status(
             "pending"
         }
     );
+    if st.storage_pool_count > 0 {
+        println!(
+            "Storage:      longhorn={}, {} pool(s) (run `clu df`)",
+            if st.storage_engine_ready {
+                "ready"
+            } else {
+                "initializing"
+            },
+            st.storage_pool_count
+        );
+    }
     let ssh_note = if st.ssh_sealed {
         match st.ssh_unsealed_until {
             Some(until) => format!(
@@ -568,7 +579,12 @@ pub async fn cmd_status(
 fn print_status_capacity_and_quota(st: &ClusterStatus) {
     if st.total_cpu_cores > 0 || st.total_memory_bytes > 0 {
         let ram = crate::format::format_bytes_binary(st.total_memory_bytes);
-        let storage = if st.total_storage_bytes > 0 {
+        let storage = if st.total_fs_bytes > 0 {
+            let total = crate::format::format_bytes_binary(st.total_fs_bytes);
+            let avail =
+                crate::format::format_bytes_binary(st.available_fs_bytes);
+            format!(", {total} fs ({avail} avail)")
+        } else if st.total_storage_bytes > 0 {
             let total =
                 crate::format::format_bytes_binary(st.total_storage_bytes);
             if st.unclaimed_storage_bytes > 0 {
@@ -1357,6 +1373,7 @@ pub struct NodeAddOpts {
     pub endpoint: Option<String>,
     pub hostname: Option<String>,
     pub role: NodeRole,
+    pub site: Option<String>,
     pub node_endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub out_dir: Option<PathBuf>,
@@ -1398,6 +1415,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             org: opts.org,
             endpoint: opts.endpoint,
             hostname,
+            site: opts.site,
             node_endpoint: opts.node_endpoint,
             ssh,
             stage_bins: opts.stage_bins_dir,
@@ -1431,7 +1449,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
                 role: opts.role,
                 endpoint: worker_endpoint,
                 keep_breakglass_ssh: opts.keep_breakglass_ssh,
-                site: None,
+                site: opts.site.clone(),
             },
         )
         .await?;
@@ -1444,22 +1462,13 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     // Only write join artifacts to disk for pull-join mode (no `--ssh`) or
     // when `--out-dir` is explicitly requested, avoiding stray local files.
     if ssh.is_none() || opts.out_dir.is_some() {
-        let out_dir = opts.out_dir.unwrap_or_else(|| {
-            PathBuf::from(format!("ucloud-node-{hostname}"))
-        });
-        std::fs::create_dir_all(&out_dir)?;
-        write_mode(
-            &out_dir.join("join-bundle.json"),
-            &serde_json::to_string_pretty(&resp.join_bundle)?,
-            0o600,
+        write_pull_join_artifacts(
+            &hostname,
+            opts.out_dir,
+            &resp.join_bundle,
+            &src,
+            &join_script,
         )?;
-        write_mode(
-            &out_dir.join("cloud-init.yaml"),
-            &emit_node_join_cloud_init(&resp.join_bundle, &src)?,
-            0o600,
-        )?;
-        write_mode(&out_dir.join("join.sh"), &join_script, 0o700)?;
-        println!("Join artifacts written to {}", out_dir.display());
     }
 
     println!(
@@ -1478,6 +1487,31 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         )?;
         println!("Worker `{hostname}` joined over SSH.");
     }
+    Ok(())
+}
+
+fn write_pull_join_artifacts(
+    hostname: &str,
+    out_dir: Option<PathBuf>,
+    join_bundle: &ucloud_bundle::NodeJoinBundle,
+    src: &BinarySource,
+    join_script: &str,
+) -> Result<()> {
+    let out_dir = out_dir
+        .unwrap_or_else(|| PathBuf::from(format!("ucloud-node-{hostname}")));
+    std::fs::create_dir_all(&out_dir)?;
+    write_mode(
+        &out_dir.join("join-bundle.json"),
+        &serde_json::to_string_pretty(join_bundle)?,
+        0o600,
+    )?;
+    write_mode(
+        &out_dir.join("cloud-init.yaml"),
+        &emit_node_join_cloud_init(join_bundle, src)?,
+        0o600,
+    )?;
+    write_mode(&out_dir.join("join.sh"), join_script, 0o700)?;
+    println!("Join artifacts written to {}", out_dir.display());
     Ok(())
 }
 
@@ -1627,6 +1661,7 @@ pub async fn cmd_node_list(
             vec![
                 n.hostname,
                 format!("{:?}", n.role).to_lowercase(),
+                n.site,
                 format!("{:?}", n.state).to_lowercase(),
                 n.wireguard_ip.to_string(),
                 ep,
@@ -1641,6 +1676,7 @@ pub async fn cmd_node_list(
         &[
             "NODE",
             "ROLE",
+            "SITE",
             "STATE",
             "WG IP",
             "ENDPOINT",
@@ -1751,6 +1787,7 @@ fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
         "Role:          {}",
         format!("{:?}", node.role).to_lowercase()
     );
+    println!("Site:          {}", node.site);
     println!(
         "State:         {}",
         format!("{:?}", node.state).to_lowercase()
@@ -1803,6 +1840,17 @@ fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
         println!(
             "Maintenance:   {maint} (packages: {})",
             node.reboot_required_pkgs.join(", ")
+        );
+    }
+    if let Some(fs) = &caps.root_fs {
+        let media =
+            fs.media_type.map(|m| format!(", {m}")).unwrap_or_default();
+        println!(
+            "Root FS:       {} ({} used, {} avail, {} reserved{media})",
+            crate::format::format_bytes_binary(fs.total_bytes),
+            crate::format::format_bytes_binary(fs.used_bytes),
+            crate::format::format_bytes_binary(fs.available_bytes),
+            crate::format::format_bytes_binary(fs.reserved_bytes),
         );
     }
     print_node_disks(&caps.disks);

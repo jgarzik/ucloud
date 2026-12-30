@@ -1465,3 +1465,112 @@ async fn clu_sudo_totp_enroll_elevate_and_replay_rejection_work_in_pty() {
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clu_df_storage_pools_and_node_site_flows_work_end_to_end() {
+    let work = TempDir::new().unwrap();
+    let admin_cfg = work.path().join("admin-cfg");
+    let init_out = seed_test_org_for_cli(work.path(), &admin_cfg);
+    let (endpoint, server) =
+        spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+    enroll_test_sudo(&admin_cfg, &endpoint);
+
+    // Standing user can inspect `clu df` and `clu df --nodes`.
+    let df0 = run_clu(&admin_cfg, &["--endpoint", &endpoint, "df"]);
+    assert_ok(&df0, "clu df");
+    let df0_txt = String::from_utf8_lossy(&df0.stdout);
+    assert!(df0_txt.contains("Storage Engine: longhorn"));
+    assert!(df0_txt.contains("default"));
+    assert!(df0_txt.contains("scratch"));
+    assert!(df0_txt.contains("ucloud (default)"));
+
+    let df_nodes =
+        run_clu(&admin_cfg, &["--endpoint", &endpoint, "df", "--nodes"]);
+    assert_ok(&df_nodes, "clu df --nodes");
+    assert!(String::from_utf8_lossy(&df_nodes.stdout).contains("node1"));
+
+    // Standing user is denied creating a storage pool without `clu sudo`.
+    let denied = run_clu(
+        &admin_cfg,
+        &[
+            "--endpoint",
+            &endpoint,
+            "storage",
+            "pool",
+            "create",
+            "fast",
+            "--site",
+            "us",
+            "--media",
+            "nvme",
+            "--replicas",
+            "2",
+        ],
+    );
+    assert!(!denied.status.success());
+
+    // Elevated admin sets node1 site to `us` -> `us` auto-becomes default pool.
+    let set_site = run_clu_sudo(
+        &admin_cfg,
+        &endpoint,
+        &["node", "set-site", "node1", "us"],
+    );
+    assert_ok(&set_site, "clu sudo clu node set-site node1 us");
+    assert!(
+        String::from_utf8_lossy(&set_site.stdout).contains("site set to `us`")
+    );
+
+    let df1 = run_clu(&admin_cfg, &["--endpoint", &endpoint, "df"]);
+    assert_ok(&df1, "clu df after set-site");
+    let df1_txt = String::from_utf8_lossy(&df1.stdout);
+    assert!(df1_txt.contains("ucloud-us (default)"));
+
+    // Elevated admin creates, shows, updates, and deletes a custom NVMe pool.
+    let create = run_clu_sudo(
+        &admin_cfg,
+        &endpoint,
+        &[
+            "storage",
+            "pool",
+            "create",
+            "fast",
+            "--site",
+            "us",
+            "--media",
+            "nvme",
+            "--replicas",
+            "2",
+        ],
+    );
+    assert_ok(&create, "clu storage pool create fast");
+    assert!(String::from_utf8_lossy(&create.stdout)
+        .contains("StorageClass `ucloud-fast`"));
+
+    let show = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "storage", "pool", "show", "fast"],
+    );
+    assert_ok(&show, "clu storage pool show fast");
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("Media:          nvme")
+    );
+
+    let upd = run_clu_sudo(
+        &admin_cfg,
+        &endpoint,
+        &["storage", "pool", "update", "fast", "--replicas", "3"],
+    );
+    assert_ok(&upd, "clu storage pool update fast");
+    assert!(String::from_utf8_lossy(&upd.stdout).contains("replicas=3"));
+
+    let del = run_clu_sudo(
+        &admin_cfg,
+        &endpoint,
+        &["storage", "pool", "delete", "fast"],
+    );
+    assert_ok(&del, "clu storage pool delete fast");
+    assert!(String::from_utf8_lossy(&del.stdout)
+        .contains("Deleted storage pool `fast`"));
+
+    server.abort();
+}
