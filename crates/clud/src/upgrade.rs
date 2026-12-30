@@ -477,6 +477,21 @@ async fn apply_ucloud_node_deb_upgrade(
             });
         }
     }
+    // Reconcile k3s node survival reservations drop-in on upgraded nodes (#2)
+    // and restart k3s/k3s-agent if newly installed or updated.
+    if let Ok(true) = crate::bootstrap::ensure_k3s_reservations_config() {
+        let k3s_unit = match state.role {
+            NodeRole::Controller => "k3s",
+            NodeRole::Worker => "k3s-agent",
+        };
+        if let Err(err) = run_cmd("systemctl", &["restart", k3s_unit]) {
+            warn!(
+                unit = k3s_unit,
+                error = %err,
+                "failed to restart k3s after applying reservations drop-in"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -723,6 +738,9 @@ async fn apply_k3s_upgrade(
         });
     }
     let _ = std::fs::remove_file(&staged);
+    if let Err(err) = crate::bootstrap::ensure_k3s_reservations_config() {
+        warn!(error = %err, "failed to write k3s reservations drop-in");
+    }
 
     let unit = match state.role {
         NodeRole::Controller => "k3s",
