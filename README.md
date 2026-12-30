@@ -28,16 +28,22 @@ all trust.
 - **Explicit single-node to HA progression:** Cluster 0 starts single-node
   even as workers join; a human `org-admin` flips a permanent one-way switch
   (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`.
-- **Full OS ownership:** Privileged `clud` manages the host OS (Ubuntu
-  `unattended-upgrades` with cluster-coordinated serial reboots, persistent
-  deny-by-default `nftables`, WireGuard with ML-KEM-1024 PSKs, `k3s`), while
-  unprivileged `ucloud-ctl` owns PKI, elevation leases, and governance.
+- **Total node ownership:** Every joined VM or dedicated server is a
+  disposable cluster appliance. Cluster management owns 100% of host
+  resources — OS and non-OS, compute, memory, network, storage, and
+  bare-metal lifecycle — with blanket authority to reconfigure, reclaim, or
+  remove anything not mandated by the base host OS or installed cluster
+  services. Privileged `clud` owns host administration (`unattended-upgrades`
+  with coordinated reboots, deny-by-default `nftables`, WireGuard with
+  ML-KEM-1024 PSKs, `k3s`, rolling upgrades), while unprivileged `ucloud-ctl`
+  owns PKI, elevation leases, and governance.
 - **Infrastructure independence:** No central SaaS provider, proprietary VPN
   coordinator, public DNS requirement, or blockchain dependency.
 
 **Non-goals:**
 
-- Supporting unmanaged host OS layouts that the cluster does not own.
+- Sharing nodes with out-of-band host workloads, supporting unmanaged host
+  OS layouts, or preserving non-cluster files on node disks.
 - Exposing raw OpenSSL workflows, manual CA file juggling, or workstation
   Ansible setups to admins or users.
 
@@ -101,12 +107,15 @@ clu node add --ssh ubuntu@203.0.113.20
 clu sudo -k
 ```
 
-To promote an existing single-node Cluster 0 to HA:
+To promote an existing single-node Cluster 0 with two `Ready` workers to HA
+in-place (zero SSH, `TCP 22` remains sealed):
 
 ```bash
-clu sudo clu cluster enable-ha
-clu sudo --ttl 30m clu node add node2 --role controller --ssh ubuntu@203.0.113.12
+clu sudo --ttl 30m clu cluster enable-ha
 ```
+
+See [doc/admin-guide.md](doc/admin-guide.md) to select specific workers
+(`--nodes`) or join fresh controller hosts over SSH.
 
 ### Enroll, connect, and deploy (user)
 
@@ -134,5 +143,5 @@ ML-KEM-1024 WireGuard PSK with Cluster 0, merges a namespace-scoped
 - [doc/reference.md](doc/reference.md) — full `ucloud.toml` schema, firewall
   port matrix, CLI summary, and troubleshooting commands
 - [CONTRIBUTING.md](CONTRIBUTING.md) — developer setup, debugging, linting,
-  and 4-VM KVM E2E test suites
+  and KVM E2E test suites
 - [doc/roadmap.md](doc/roadmap.md) — upcoming phases and open milestones

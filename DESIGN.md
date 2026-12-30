@@ -13,7 +13,8 @@ Ulti-cloud organizes infrastructure into four abstractions:
 - **Network:** Authenticated, encrypted WireGuard connectivity domain.
 - **Cluster:** Kubernetes scheduling, storage, and failure domain. Every
   organization has one logical **Cluster 0** as its operational brain.
-- **Node:** Physical or virtual host contributing compute, memory, or storage.
+- **Node:** Physical or virtual machine owned exclusively by the cluster as
+  a disposable appliance contributing compute, memory, and storage.
 
 Core commitments:
 
@@ -26,6 +27,36 @@ Core commitments:
   first-class X.509 principals bound by RBAC and operational constraints.
 - **Autonomous lifecycle management:** Extend Ubuntu `unattended-upgrades` to
   the fleet with health-aware, quorum-safe coordinated maintenance.
+
+### Node ownership model
+
+Ulti-cloud treats every joined virtual machine or dedicated bare-metal server
+as a single-purpose cluster appliance. Cluster management holds **100%
+exclusive control** of the entire machine — OS and non-OS — with no
+co-tenancy:
+
+- **Total resource authority:** Cluster management owns all CPU, memory,
+  accelerators, network interfaces, routing, firewall tables, kernel
+  parameters, OS packages, systemd units, and storage devices (both OS and
+  data disks), and assumes full host lifecycle responsibility — including
+  bare-metal firmware updates.
+- **Blanket reclamation permission:** Only the base host OS, installed
+  Ulti-cloud cluster services, and cluster-managed state or storage volumes
+  are preserved. Cluster management has implicit, unconditional authority to
+  modify, overwrite, reformat, prune, or delete any other file, directory,
+  package, user account, service, or block device without warning. Nothing
+  in `/home`, `/root`, `/opt`, `/tmp`, or out-of-band mounts is preserved.
+- **Ephemeral break-glass and disposability:** Break-glass SSH exists solely
+  for time-boxed emergency recovery while unsealed (`clu cluster unseal`)
+  and carries no persistence guarantee. Nodes are disposable: reimage and
+  rejoin damaged machines rather than hand-repairing host state.
+- **Current vs. planned enforcement:** Today `clud` enforces deny-by-default
+  `nftables` (including IMDS drops and SSH sealing), WireGuard `wg0`,
+  `sysctl`, `unattended-upgrades` with quorum-safe coordinated reboots, and
+  zero-SSH rolling `ucloud-node` (`.deb`), `ucloud-etcd`, and `k3s`
+  upgrades. Active unowned-file and package pruning, automated raw-disk
+  formatting, and bare-metal firmware updates (`fwupd`) are tracked in
+  [doc/roadmap.md](doc/roadmap.md).
 
 ## System topology
 
@@ -445,16 +476,17 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   Ulti-cloud builds standard Debian FHS `.deb` packages (`ucloud-node` bundling
   `/usr/bin/clud` and `/usr/bin/ucloud-ctl`, plus `ucloud-cli` for
   `/usr/bin/clu`) on `amd64` and `arm64` in GitHub Actions with Keyless
-  Sigstore OIDC build provenance attestations (zero stored signing keys). `ucloud-node` is held out
-  of blind `unattended-upgrades`. An elevated human `org-admin` runs
-  `clu sudo clu cluster upgrade` (`--version`, `--deb`, `--k3s-version`, or
-  `--etcd-version`): `ucloud-ctl` stages local `.deb` blobs content-addressed
-  on controller disk (never in etcd), executes strictly controllers-first (with
-  HA quorum checks and local controller last) followed by workers over existing
-  `wg0` mTLS heartbeats while `TCP 22` remains sealed, and `clud` runs
-  pre-restart smoke checks, `/v1/health` verification, and a post-restart
-  heartbeat watchdog that automatically rolls back and trips the cluster
-  circuit breaker on any failure.
+  Sigstore OIDC build provenance attestations (zero stored signing keys).
+  `ucloud-node` is held out of blind `unattended-upgrades`. An elevated
+  human `org-admin` runs `clu sudo clu cluster upgrade` (`--version`,
+  `--deb`, `--k3s-version`, or `--etcd-version`): `ucloud-ctl` stages local
+  `.deb` blobs content-addressed on controller disk (never in etcd), executes
+  strictly controllers-first (with HA quorum checks and local controller
+  last) followed by workers over existing `wg0` mTLS heartbeats while
+  `TCP 22` remains sealed, and `clud` runs pre-restart smoke checks,
+  `/v1/health` verification, and a post-restart heartbeat watchdog that
+  automatically rolls back and trips the cluster circuit breaker on any
+  failure.
 
 ## Core security invariants
 
