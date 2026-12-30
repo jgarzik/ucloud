@@ -430,6 +430,7 @@ pub async fn finalize_order(
         subject_cn: cn,
         owner_username: "system:acme".to_string(),
         owner_principal_id: None,
+        owner_node_id: None,
         dns_names: order.dns_names.clone(),
         issued_at: Utc::now(),
         expires_at: issued.expires_at,

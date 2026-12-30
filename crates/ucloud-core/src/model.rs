@@ -295,6 +295,8 @@ pub struct IssuedCertRecord {
     pub owner_username: String,
     #[serde(default)]
     pub owner_principal_id: Option<PrincipalId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node_id: Option<NodeId>,
     pub dns_names: Vec<String>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,

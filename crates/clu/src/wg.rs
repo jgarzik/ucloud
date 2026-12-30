@@ -444,11 +444,35 @@ pub fn cmd_wg_status(org: Option<&str>) -> Result<()> {
     println!("Config:    {}", state.config_path.display());
 
     let out = run_privileged_output("wg", &["show", &state.interface_name]);
-    match out {
-        Ok(text) if !text.trim().is_empty() => println!("\n{}", text.trim()),
-        _ => println!("Tunnel:    down (or `wg` requires sudo)"),
-    }
+    let iface_exists = Path::new("/sys/class/net")
+        .join(&state.interface_name)
+        .exists();
+    println!(
+        "{}",
+        format_wg_tunnel_status(
+            &state.interface_name,
+            out.ok().as_deref(),
+            iface_exists,
+        )
+    );
     Ok(())
+}
+
+fn format_wg_tunnel_status(
+    iface: &str,
+    wg_show_out: Option<&str>,
+    iface_exists: bool,
+) -> String {
+    if let Some(text) = wg_show_out.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("\n{text}")
+    } else if iface_exists {
+        format!(
+            "Tunnel:    up ({iface}; run `sudo wg show {iface}` for peer \
+             handshakes)"
+        )
+    } else {
+        "Tunnel:    down".to_string()
+    }
 }
 
 /// Lists registered WireGuard workstation devices visible to the caller.
@@ -746,5 +770,22 @@ mod tests {
             ),
             Some(PathBuf::from("/home/alice/.kube/config"))
         );
+    }
+
+    #[test]
+    fn wg_status_reports_up_from_sysfs_even_without_wg_sudo() {
+        let up = format_wg_tunnel_status("uc-work", None, true);
+        assert!(up.contains("up (uc-work"));
+        assert!(!up.contains("down"));
+
+        let down = format_wg_tunnel_status("uc-home", None, false);
+        assert_eq!(down, "Tunnel:    down");
+
+        let rich = format_wg_tunnel_status(
+            "uc-work",
+            Some("interface: uc-work\n  public key: ABC\n"),
+            true,
+        );
+        assert!(rich.contains("interface: uc-work"));
     }
 }

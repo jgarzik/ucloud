@@ -701,6 +701,10 @@ async fn get_status(
 
     let now = Utc::now();
     let self_id = state.local_node_id();
+    let total_nodes = nodes
+        .iter()
+        .filter(|n| n.state != NodeState::Revoked)
+        .count();
     let ready_nodes = nodes
         .iter()
         .filter(|n| effective_node_state(n, now, self_id) == NodeState::Ready)
@@ -738,7 +742,7 @@ async fn get_status(
         ready_controllers,
         manifest_authoritative_rev: manifest.authoritative.revision,
         manifest_cache_rev: manifest.bootstrap_cache.revision,
-        total_nodes: nodes.len(),
+        total_nodes,
         ready_nodes,
         total_principals: principals.iter().filter(|p| !p.revoked).count(),
         active_certs,
@@ -1188,6 +1192,7 @@ async fn revoke_controller(
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
+    let _ = revoke_node_certs(&state, &node).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
     let all_nodes: Vec<NodeRecord> =
@@ -1400,6 +1405,7 @@ async fn enroll_user(
         &principal.username,
         &principal.username,
         Some(principal.principal_id.clone()),
+        None,
         vec![],
     )
     .await?;
@@ -1543,6 +1549,7 @@ async fn recover_admin_cert(
         &principal.username,
         &principal.username,
         Some(principal.principal_id),
+        None,
         vec![],
     )
     .await?;
@@ -1607,6 +1614,7 @@ async fn renew_self_cert(
         &principal.username,
         &principal.username,
         Some(principal.principal_id),
+        None,
         vec![],
     )
     .await?;
@@ -2740,15 +2748,7 @@ async fn join_node(
     node.last_seen = Utc::now();
     put_json(state.store(), &node_key, &node).await?;
 
-    record_issued_cert(
-        &state,
-        &node_cert,
-        &hostname,
-        "system:nodes",
-        None,
-        dns_names,
-    )
-    .await?;
+    record_node_cert(&state, &node_cert, &node, dns_names).await?;
 
     let pq_psk_ciphertext_b64 = encapsulate_and_store_peer_psk(
         &state,
@@ -2922,15 +2922,7 @@ async fn renew_node_cert(
             client_auth: true,
         },
     )?;
-    record_issued_cert(
-        &state,
-        &cert,
-        &node.hostname,
-        "system:nodes",
-        None,
-        dns_names,
-    )
-    .await?;
+    record_node_cert(&state, &cert, &node, dns_names).await?;
     info!(
         node = %node.hostname,
         serial = %cert.serial_hex,
@@ -3100,6 +3092,7 @@ async fn revoke_node(
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
+    let _ = revoke_node_certs(&state, &node).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
     let all_nodes: Vec<NodeRecord> =
@@ -3206,6 +3199,7 @@ async fn issue_service_cert(
         &req.common_name,
         &caller.username,
         None,
+        None,
         req.dns_names,
     )
     .await?;
@@ -3300,12 +3294,31 @@ async fn update_node_control_fields_cas(
     Ok(())
 }
 
+async fn record_node_cert(
+    state: &AppState,
+    bundle: &IssuedCertBundle,
+    node: &NodeRecord,
+    dns_names: Vec<String>,
+) -> Result<(), CtlError> {
+    record_issued_cert(
+        state,
+        bundle,
+        &node.hostname,
+        "system:nodes",
+        None,
+        Some(node.node_id.clone()),
+        dns_names,
+    )
+    .await
+}
+
 async fn record_issued_cert(
     state: &AppState,
     bundle: &IssuedCertBundle,
     subject_cn: &str,
     owner_username: &str,
     owner_principal_id: Option<PrincipalId>,
+    owner_node_id: Option<NodeId>,
     dns_names: Vec<String>,
 ) -> Result<(), CtlError> {
     let rec = IssuedCertRecord {
@@ -3313,6 +3326,7 @@ async fn record_issued_cert(
         subject_cn: subject_cn.to_string(),
         owner_username: owner_username.to_string(),
         owner_principal_id,
+        owner_node_id,
         dns_names,
         issued_at: Utc::now(),
         expires_at: bundle.expires_at,
@@ -3324,6 +3338,37 @@ async fn record_issued_cert(
         &rec,
     )
     .await
+}
+
+/// Cascades revocation onto all active node mTLS certificates owned by `node`
+/// (matching exact `owner_node_id`, plus legacy records without `owner_node_id`
+/// matching `system:nodes` + `subject_cn`).
+async fn revoke_node_certs(
+    state: &AppState,
+    node: &NodeRecord,
+) -> Result<(), CtlError> {
+    let all_certs: Vec<IssuedCertRecord> =
+        list_json(state.store(), "/ucloud/certs/").await?;
+    let now = Utc::now();
+    for mut cert in all_certs {
+        if cert.revoked_at.is_some() {
+            continue;
+        }
+        let matches = cert.owner_node_id.as_ref() == Some(&node.node_id)
+            || (cert.owner_node_id.is_none()
+                && cert.owner_username == "system:nodes"
+                && cert.subject_cn == node.hostname);
+        if matches {
+            cert.revoked_at = Some(now);
+            put_json(
+                state.store(),
+                &format!("/ucloud/certs/{}", cert.serial_hex),
+                &cert,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn encapsulate_and_store_peer_psk(
@@ -6449,6 +6494,105 @@ mod tests {
         assert_eq!(
             st.last_plan.unwrap().state,
             ucloud_api::UpgradePlanState::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_node_cascades_cert_revocation_and_excludes_from_status_total_nodes(
+    ) {
+        let srv = spawn_test_server().await;
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-rev".into(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (worker_csr, _worker_key) =
+            ucloud_pki::generate_p384_csr("worker-rev", &[], &[]).unwrap();
+        let wg_kp = ucloud_pki::WireGuardKeypair::generate();
+        let pq_kp = ucloud_pki::PqPskKeypair::generate();
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                wireguard_pubkey: wg_kp.public_key_b64.clone(),
+                pq_encapsulation_key_b64: Some(pq_kp.encapsulation_key_b64()),
+                endpoint: None,
+                csr_pem: worker_csr,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker_id = joined.node.node_id.clone();
+
+        let st_before: ClusterStatus = srv
+            .standing_admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_before.total_nodes, 2);
+        assert_eq!(st_before.ready_nodes, 2);
+
+        let rev: RevokeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes/{worker_id}/revoke", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(rev.revoked);
+
+        // Bug 1: status.total_nodes must exclude revoked nodes (1/1 ready).
+        let st_after: ClusterStatus = srv
+            .standing_admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_after.total_nodes, 1);
+        assert_eq!(st_after.ready_nodes, 1);
+        assert!(st_after.active_certs < st_before.active_certs);
+
+        // Bug 2: revoked worker's node cert must be marked revoked in /v1/certs.
+        let certs: Vec<IssuedCertRecord> = srv
+            .standing_admin
+            .get(format!("{}/v1/certs", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker_cert = certs
+            .iter()
+            .find(|c| c.serial_hex == joined.node_cert.serial_hex)
+            .expect("worker cert record must exist");
+        assert!(
+            worker_cert.revoked_at.is_some(),
+            "revoked worker's node certificate must be marked revoked"
         );
     }
 }
