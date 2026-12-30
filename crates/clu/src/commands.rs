@@ -1225,6 +1225,13 @@ pub async fn cmd_user_quota_set(
             resp.effective.max_pods
         );
     }
+    if !resp.k8s_applied {
+        eprintln!(
+            "Warning: saved in Cluster 0, but Kubernetes ResourceQuota apply \
+             failed ({}); Cluster 0 will retry automatically.",
+            resp.k8s_error.as_deref().unwrap_or("k3s unreachable")
+        );
+    }
     Ok(())
 }
 
@@ -1651,6 +1658,41 @@ pub async fn cmd_node_list(
     Ok(())
 }
 
+/// Resolves a node by explicit `node_id` or hostname.
+///
+/// Exact `node_id` matches always succeed (including revoked records). For
+/// hostname lookups, non-revoked nodes are always preferred so a revoked
+/// historical record with the same hostname can never shadow a live node
+/// (#15). When only revoked record(s) match a hostname, returns an error
+/// instructing the caller to pass the explicit `node_id`.
+pub(crate) fn resolve_node_by_target<'a>(
+    nodes: &'a [NodeRecord],
+    target: &str,
+) -> Result<&'a NodeRecord> {
+    if let Some(exact_id) = nodes.iter().find(|n| n.node_id.as_str() == target)
+    {
+        return Ok(exact_id);
+    }
+    if let Some(active) = nodes.iter().find(|n| {
+        n.hostname == target && n.state != ucloud_core::NodeState::Revoked
+    }) {
+        return Ok(active);
+    }
+    let revoked_ids: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.hostname == target)
+        .map(|n| n.node_id.as_str())
+        .collect();
+    if !revoked_ids.is_empty() {
+        bail!(
+            "only revoked historical node record(s) match hostname `{target}` \
+             ({}); pass the explicit node ID to target a revoked record",
+            revoked_ids.join(", ")
+        );
+    }
+    bail!("node `{target}` not found (run `clu node list` to view nodes)")
+}
+
 pub async fn cmd_node_show(
     org: Option<&str>,
     endpoint: Option<String>,
@@ -1671,14 +1713,7 @@ pub async fn cmd_node_show(
             .filter(|n| n.state != ucloud_core::NodeState::Revoked)
             .collect()
     } else if let Some(q) = target {
-        vec![nodes
-            .into_iter()
-            .find(|n| n.hostname == q || n.node_id.as_str() == q)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "node `{q}` not found (run `clu node list` to view nodes)"
-                )
-            })?]
+        vec![resolve_node_by_target(&nodes, q)?.clone()]
     } else {
         let active: Vec<NodeRecord> = nodes
             .into_iter()
@@ -1786,6 +1821,10 @@ fn print_node_disks(disks: &[ucloud_core::DiskDevice]) {
                 "os"
             } else if d.mounted {
                 "mounted"
+            } else if d.media_type.is_none() {
+                "unknown"
+            } else if d.has_data {
+                "in-use"
             } else {
                 "free"
             };
@@ -1930,11 +1969,7 @@ pub async fn cmd_node_reboot(
         target.to_string()
     } else {
         let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-        nodes
-            .into_iter()
-            .find(|n| n.hostname == target)
-            .map(|n| n.node_id.to_string())
-            .ok_or_else(|| anyhow::anyhow!("node `{target}` not found"))?
+        resolve_node_by_target(&nodes, target)?.node_id.to_string()
     };
     let resp: NodeRebootResponse = client
         .post_json(
@@ -2052,29 +2087,20 @@ pub async fn cmd_node_revoke(
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint.clone()).await?;
     let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-    if let Some(target) = nodes
-        .iter()
-        .find(|n| n.node_id.as_str() == node_ref || n.hostname == node_ref)
-    {
-        if target.role == NodeRole::Controller {
-            return crate::ceremony::cmd_controller_revoke(
-                org,
-                endpoint,
-                &target.node_id,
-                kit_path,
-                passphrase,
-                shares,
-            )
-            .await;
-        }
-        let resp: RevokeResponse = client
-            .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
-            .await?;
-        println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
-        return Ok(());
+    let target = resolve_node_by_target(&nodes, node_ref)?;
+    if target.role == NodeRole::Controller {
+        return crate::ceremony::cmd_controller_revoke(
+            org,
+            endpoint,
+            &target.node_id,
+            kit_path,
+            passphrase,
+            shares,
+        )
+        .await;
     }
     let resp: RevokeResponse = client
-        .post_empty(&format!("/v1/nodes/{node_ref}/revoke"))
+        .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
         .await?;
     println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
     Ok(())
@@ -2875,5 +2901,51 @@ mod tests {
             resolve_next_node_hostname(NodeRole::Controller, &nodes),
             "node2"
         );
+    }
+
+    #[test]
+    fn resolve_node_by_target_prefers_live_node_over_revoked_same_hostname() {
+        let now = chrono::Utc::now();
+        let make = |name: &str, state: ucloud_core::NodeState| NodeRecord {
+            node_id: ucloud_core::NodeId::new(),
+            cluster_id: ucloud_core::ClusterId::new(),
+            hostname: name.to_string(),
+            role: NodeRole::Worker,
+            state,
+            wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
+            wireguard_pubkey: String::new(),
+            endpoint: None,
+            capabilities: ucloud_core::NodeCapabilities::default(),
+            enrolled_at: now,
+            last_seen: now,
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
+        };
+        let old_revoked = make("worker-1", ucloud_core::NodeState::Revoked);
+        let live_rejoined = make("worker-1", ucloud_core::NodeState::Ready);
+        let old_id = old_revoked.node_id.clone();
+        let live_id = live_rejoined.node_id.clone();
+
+        // Older revoked record sits first in the list (UUIDv7 order); hostname
+        // lookup MUST resolve the live node, never the stale revoked record (#15).
+        let nodes = vec![old_revoked.clone(), live_rejoined];
+        assert_eq!(
+            resolve_node_by_target(&nodes, "worker-1").unwrap().node_id,
+            live_id
+        );
+        // Explicit node ID still resolves the historical revoked record.
+        assert_eq!(
+            resolve_node_by_target(&nodes, old_id.as_str())
+                .unwrap()
+                .node_id,
+            old_id
+        );
+        // When only revoked record(s) match a hostname, require explicit node ID.
+        let revoked_only = vec![old_revoked];
+        assert!(resolve_node_by_target(&revoked_only, "worker-1").is_err());
     }
 }

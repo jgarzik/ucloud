@@ -27,17 +27,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite:
-          - run_kvm_e2e.py
-          - run_workstation_e2e.py
-          - run_reboot_e2e.py
-          - run_promote_e2e.py
-          - run_upgrade_e2e.py
-          - run_hardware_quota_e2e.py
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.suite == 'all' ||
-      inputs.suite == matrix.suite
+        suite: >-
+          ${{ fromJSON(inputs.suite == 'all'
+            && '["run_kvm_e2e.py","run_workstation_e2e.py","run_reboot_e2e.py","run_promote_e2e.py","run_upgrade_e2e.py","run_hardware_quota_e2e.py"]'
+            || format('["{0}"]', inputs.suite)) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
