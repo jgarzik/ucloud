@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -86,6 +86,11 @@ use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
     list_json, put_json,
 };
+use crate::upgrade::{
+    abort_upgrade_plan, create_upgrade_plan, download_upgrade_artifact,
+    evaluate_upgrade_for_heartbeat, get_upgrade_status, report_upgrade_result,
+    retry_upgrade_plan, stage_upgrade_artifact, MAX_STAGE_ARTIFACT_BYTES,
+};
 use crate::CtlError;
 
 /// Verified X.509 client certificate PEM extracted from the TLS session.
@@ -147,6 +152,23 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/nodes/{node_id}/promote/result",
             post(report_promotion_result),
         )
+        .route(
+            "/v1/nodes/{node_id}/upgrade/result",
+            post(report_upgrade_result),
+        )
+        .route(
+            "/v1/upgrades/stage",
+            post(stage_upgrade_artifact)
+                .layer(DefaultBodyLimit::max(MAX_STAGE_ARTIFACT_BYTES)),
+        )
+        .route(
+            "/v1/upgrades/artifacts/{artifact_id}",
+            get(download_upgrade_artifact),
+        )
+        .route("/v1/upgrades/plan", post(create_upgrade_plan))
+        .route("/v1/upgrades/status", get(get_upgrade_status))
+        .route("/v1/upgrades/abort", post(abort_upgrade_plan))
+        .route("/v1/upgrades/retry", post(retry_upgrade_plan))
         .route("/v1/maintenance", get(get_maintenance_status))
         .route("/v1/maintenance/pause", post(pause_maintenance))
         .route("/v1/maintenance/resume", post(resume_maintenance))
@@ -679,6 +701,10 @@ async fn get_status(
 
     let now = Utc::now();
     let self_id = state.local_node_id();
+    let total_nodes = nodes
+        .iter()
+        .filter(|n| n.state != NodeState::Revoked)
+        .count();
     let ready_nodes = nodes
         .iter()
         .filter(|n| effective_node_state(n, now, self_id) == NodeState::Ready)
@@ -716,7 +742,7 @@ async fn get_status(
         ready_controllers,
         manifest_authoritative_rev: manifest.authoritative.revision,
         manifest_cache_rev: manifest.bootstrap_cache.revision,
-        total_nodes: nodes.len(),
+        total_nodes,
         ready_nodes,
         total_principals: principals.iter().filter(|p| !p.revoked).count(),
         active_certs,
@@ -1166,6 +1192,7 @@ async fn revoke_controller(
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
+    let _ = revoke_node_certs(&state, &node).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
     let all_nodes: Vec<NodeRecord> =
@@ -1378,6 +1405,7 @@ async fn enroll_user(
         &principal.username,
         &principal.username,
         Some(principal.principal_id.clone()),
+        None,
         vec![],
     )
     .await?;
@@ -1521,6 +1549,7 @@ async fn recover_admin_cert(
         &principal.username,
         &principal.username,
         Some(principal.principal_id),
+        None,
         vec![],
     )
     .await?;
@@ -1585,6 +1614,7 @@ async fn renew_self_cert(
         &principal.username,
         &principal.username,
         Some(principal.principal_id),
+        None,
         vec![],
     )
     .await?;
@@ -2718,15 +2748,7 @@ async fn join_node(
     node.last_seen = Utc::now();
     put_json(state.store(), &node_key, &node).await?;
 
-    record_issued_cert(
-        &state,
-        &node_cert,
-        &hostname,
-        "system:nodes",
-        None,
-        dns_names,
-    )
-    .await?;
+    record_node_cert(&state, &node_cert, &node, dns_names).await?;
 
     let pq_psk_ciphertext_b64 = encapsulate_and_store_peer_psk(
         &state,
@@ -2839,6 +2861,14 @@ async fn node_heartbeat(
     let peer_psks = state.load_peer_psks(&node_id).await?;
     let promotion =
         load_heartbeat_promotion_directive(&state, &node_id).await?;
+    let upgrade = if promotion.is_none()
+        && !decision.lease_granted
+        && decision.lock_id.is_none()
+    {
+        evaluate_upgrade_for_heartbeat(&state, &node_id, now).await?
+    } else {
+        None
+    };
     Ok(Json(NodeHeartbeatResponse {
         manifest,
         wireguard_peers,
@@ -2847,6 +2877,7 @@ async fn node_heartbeat(
         reboot_lock_id: decision.lock_id,
         maintenance_policy: Some(state.config().maintenance.clone()),
         promotion,
+        upgrade,
     }))
 }
 
@@ -2891,15 +2922,7 @@ async fn renew_node_cert(
             client_auth: true,
         },
     )?;
-    record_issued_cert(
-        &state,
-        &cert,
-        &node.hostname,
-        "system:nodes",
-        None,
-        dns_names,
-    )
-    .await?;
+    record_node_cert(&state, &cert, &node, dns_names).await?;
     info!(
         node = %node.hostname,
         serial = %cert.serial_hex,
@@ -3069,6 +3092,7 @@ async fn revoke_node(
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
+    let _ = revoke_node_certs(&state, &node).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
     let all_nodes: Vec<NodeRecord> =
@@ -3175,6 +3199,7 @@ async fn issue_service_cert(
         &req.common_name,
         &caller.username,
         None,
+        None,
         req.dns_names,
     )
     .await?;
@@ -3269,12 +3294,31 @@ async fn update_node_control_fields_cas(
     Ok(())
 }
 
+async fn record_node_cert(
+    state: &AppState,
+    bundle: &IssuedCertBundle,
+    node: &NodeRecord,
+    dns_names: Vec<String>,
+) -> Result<(), CtlError> {
+    record_issued_cert(
+        state,
+        bundle,
+        &node.hostname,
+        "system:nodes",
+        None,
+        Some(node.node_id.clone()),
+        dns_names,
+    )
+    .await
+}
+
 async fn record_issued_cert(
     state: &AppState,
     bundle: &IssuedCertBundle,
     subject_cn: &str,
     owner_username: &str,
     owner_principal_id: Option<PrincipalId>,
+    owner_node_id: Option<NodeId>,
     dns_names: Vec<String>,
 ) -> Result<(), CtlError> {
     let rec = IssuedCertRecord {
@@ -3282,6 +3326,7 @@ async fn record_issued_cert(
         subject_cn: subject_cn.to_string(),
         owner_username: owner_username.to_string(),
         owner_principal_id,
+        owner_node_id,
         dns_names,
         issued_at: Utc::now(),
         expires_at: bundle.expires_at,
@@ -3293,6 +3338,37 @@ async fn record_issued_cert(
         &rec,
     )
     .await
+}
+
+/// Cascades revocation onto all active node mTLS certificates owned by `node`
+/// (matching exact `owner_node_id`, plus legacy records without `owner_node_id`
+/// matching `system:nodes` + `subject_cn`).
+async fn revoke_node_certs(
+    state: &AppState,
+    node: &NodeRecord,
+) -> Result<(), CtlError> {
+    let all_certs: Vec<IssuedCertRecord> =
+        list_json(state.store(), "/ucloud/certs/").await?;
+    let now = Utc::now();
+    for mut cert in all_certs {
+        if cert.revoked_at.is_some() {
+            continue;
+        }
+        let matches = cert.owner_node_id.as_ref() == Some(&node.node_id)
+            || (cert.owner_node_id.is_none()
+                && cert.owner_username == "system:nodes"
+                && cert.subject_cn == node.hostname);
+        if matches {
+            cert.revoked_at = Some(now);
+            put_json(
+                state.store(),
+                &format!("/ucloud/certs/{}", cert.serial_hex),
+                &cert,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn encapsulate_and_store_peer_psk(
@@ -6131,5 +6207,392 @@ mod tests {
             .unwrap();
         assert_eq!(done.phase, ucloud_api::PromotionPhase::Completed);
         assert!(done.apply_payload.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn zero_ssh_upgrade_enforces_rbac_controller_first_and_circuit_breaker(
+    ) {
+        let srv = spawn_test_server().await;
+        let ca_bundle = srv.init.manifest.ca_bundle_pem();
+
+        // 1. Standing (non-elevated) admin is rejected from staging/planning.
+        let denied = srv
+            .standing_admin
+            .post(format!("{}/v1/upgrades/stage", srv.base))
+            .body(b"fake-deb-payload".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Join a worker node so we have 1 controller + 1 worker.
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-upg".into(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (worker_csr, worker_key) =
+            ucloud_pki::generate_p384_csr("worker-upg", &[], &[]).unwrap();
+        let wg_kp = ucloud_pki::WireGuardKeypair::generate();
+        let pq_kp = ucloud_pki::PqPskKeypair::generate();
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                wireguard_pubkey: wg_kp.public_key_b64.clone(),
+                pq_encapsulation_key_b64: Some(pq_kp.encapsulation_key_b64()),
+                endpoint: None,
+                csr_pem: worker_csr,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker_id = joined.node.node_id.clone();
+        let worker_client = build_mtls_client(
+            &ca_bundle,
+            &joined.node_cert.chain_pem,
+            &worker_key,
+        )
+        .unwrap();
+        let node0_id = srv.init.bootstrap_bundle.node0_id.clone();
+        let node0_client = build_mtls_client(
+            &ca_bundle,
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Elevated org-admin stages a .deb payload over mTLS and creates a plan.
+        let payload_bytes = b"!<arch>\nfake-deb-content-v0.2.0".to_vec();
+        let staged: ucloud_api::StageUpgradeArtifactResponse = srv
+            .admin
+            .post(format!("{}/v1/upgrades/stage", srv.base))
+            .body(payload_bytes.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(staged.size_bytes, payload_bytes.len() as u64);
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "amd64".to_string(),
+            ucloud_api::UpgradeArchArtifact {
+                sha256: staged.sha256.clone(),
+                source: ucloud_api::UpgradeArtifactSource::Staged {
+                    artifact_id: staged.artifact_id.clone(),
+                },
+            },
+        );
+        let plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: vec![ucloud_api::UpgradeTarget {
+                    component: ucloud_api::UpgradeComponent::UcloudNodeDeb,
+                    version: "0.2.0".into(),
+                    artifacts,
+                }],
+                drain_nodes: Some(false),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan.state, ucloud_api::UpgradePlanState::Running);
+        assert_eq!(plan.nodes[0].role, NodeRole::Controller);
+        assert_eq!(plan.nodes[1].role, NodeRole::Worker);
+
+        // 4. Worker heartbeat MUST get upgrade=None while controller is still pending!
+        let hb_w1: NodeHeartbeatResponse = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: vec![],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(hb_w1.upgrade.is_none());
+
+        // 5. Controller heartbeat gets the upgrade directive & downloads staged deb.
+        let ctrl_hb: NodeHeartbeatResponse = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: vec![],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dir_c1 =
+            ctrl_hb.upgrade.expect("controller should receive upgrade");
+        assert_eq!(dir_c1.plan_id, plan.plan_id);
+        let dl = node0_client
+            .get(format!(
+                "{}/v1/upgrades/artifacts/{}",
+                srv.base, staged.artifact_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(dl.as_ref(), payload_bytes.as_slice());
+
+        // Controller reports completion.
+        let after_c: ucloud_api::ClusterUpgradePlan = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: plan.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_c.state, ucloud_api::UpgradePlanState::Running);
+
+        // 6. Now worker receives directive, simulates rollback -> circuit breaker trips!
+        let hb_w2: NodeHeartbeatResponse = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: vec![],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(hb_w2.upgrade.is_some());
+
+        let paused: ucloud_api::ClusterUpgradePlan = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: plan.plan_id.clone(),
+                succeeded: false,
+                rolled_back: true,
+                error: Some("simulated health check failure".into()),
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paused.state, ucloud_api::UpgradePlanState::Paused);
+        assert_eq!(
+            paused.nodes[1].phase,
+            ucloud_api::NodeUpgradePhase::RolledBack
+        );
+
+        // 7. Admin retries paused plan; worker completes -> plan moves to last_plan.
+        let resumed: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/retry", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resumed.state, ucloud_api::UpgradePlanState::Running);
+
+        let hb_w3: NodeHeartbeatResponse = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: vec![],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(hb_w3.upgrade.is_some());
+
+        let done: ucloud_api::ClusterUpgradePlan = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: plan.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(done.state, ucloud_api::UpgradePlanState::Completed);
+
+        let st: ucloud_api::UpgradeStatusResponse = srv
+            .admin
+            .get(format!("{}/v1/upgrades/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(st.active_plan.is_none());
+        assert_eq!(
+            st.last_plan.unwrap().state,
+            ucloud_api::UpgradePlanState::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_node_cascades_cert_revocation_and_excludes_from_status_total_nodes(
+    ) {
+        let srv = spawn_test_server().await;
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-rev".into(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (worker_csr, _worker_key) =
+            ucloud_pki::generate_p384_csr("worker-rev", &[], &[]).unwrap();
+        let wg_kp = ucloud_pki::WireGuardKeypair::generate();
+        let pq_kp = ucloud_pki::PqPskKeypair::generate();
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                wireguard_pubkey: wg_kp.public_key_b64.clone(),
+                pq_encapsulation_key_b64: Some(pq_kp.encapsulation_key_b64()),
+                endpoint: None,
+                csr_pem: worker_csr,
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker_id = joined.node.node_id.clone();
+
+        let st_before: ClusterStatus = srv
+            .standing_admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_before.total_nodes, 2);
+        assert_eq!(st_before.ready_nodes, 2);
+
+        let rev: RevokeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes/{worker_id}/revoke", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(rev.revoked);
+
+        // Bug 1: status.total_nodes must exclude revoked nodes (1/1 ready).
+        let st_after: ClusterStatus = srv
+            .standing_admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_after.total_nodes, 1);
+        assert_eq!(st_after.ready_nodes, 1);
+        assert!(st_after.active_certs < st_before.active_certs);
+
+        // Bug 2: revoked worker's node cert must be marked revoked in /v1/certs.
+        let certs: Vec<IssuedCertRecord> = srv
+            .standing_admin
+            .get(format!("{}/v1/certs", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker_cert = certs
+            .iter()
+            .find(|c| c.serial_hex == joined.node_cert.serial_hex)
+            .expect("worker cert record must exist");
+        assert!(
+            worker_cert.revoked_at.is_some(),
+            "revoked worker's node certificate must be marked revoked"
+        );
     }
 }

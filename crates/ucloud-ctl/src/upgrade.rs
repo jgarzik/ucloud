@@ -1,0 +1,827 @@
+//! Zero-SSH rolling cluster upgrade coordinator for `ucloud-node` (`.deb`),
+//! `ucloud-etcd`, and `k3s`.
+//!
+//! Enforces strict controller-first serial rollout with HA quorum gating,
+//! optional background `kubectl drain`, content-addressed mTLS artifact
+//! staging (never bloating `ucloud-etcd`), and an automatic circuit breaker
+//! when any node rolls back or fails health verification.
+
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use aws_lc_rs::digest::{digest, SHA256};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, StatusCode};
+use axum::response::Response;
+use axum::{Extension, Json};
+use chrono::{DateTime, Utc};
+use tracing::{info, warn};
+use ucloud_api::{
+    ClusterUpgradePlan, CreateUpgradePlanRequest, HeartbeatUpgradeDirective,
+    NodeUpgradePhase, NodeUpgradeProgress, ReportUpgradeResultRequest,
+    StageUpgradeArtifactResponse, UpgradeArtifactSource, UpgradeComponent,
+    UpgradePlanState, UpgradeStatusResponse, UpgradeTarget,
+};
+use ucloud_core::{authorize, Action, HaMode, NodeRole, NodeState, Role};
+use uuid::Uuid;
+
+use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
+use crate::server::{
+    authenticate_caller, effective_node_state, PeerClientCert,
+};
+use crate::state::AppState;
+use crate::store::{get_json, put_json};
+use crate::CtlError;
+
+pub const ACTIVE_UPGRADE_KEY: &str = "/ucloud/upgrades/active";
+pub const LAST_UPGRADE_KEY: &str = "/ucloud/upgrades/last";
+pub const MAX_STAGE_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
+const UPGRADE_NODE_TIMEOUT_SECS: i64 = 600;
+
+/// `POST /v1/upgrades/stage` — elevated human `OrgAdmin` uploads a `.deb`
+/// (or air-gapped binary) over mTLS; stored content-addressed by SHA-256 on
+/// controller disk (never in `ucloud-etcd`).
+pub async fn stage_upgrade_artifact(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    body: Bytes,
+) -> Result<Json<StageUpgradeArtifactResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::UpgradeCluster)?;
+
+    if body.is_empty() {
+        return Err(CtlError::BadRequest(
+            "upgrade artifact payload is empty".into(),
+        ));
+    }
+    let sha = hex::encode(digest(&SHA256, &body).as_ref());
+    let dir = state.upgrade_artifacts_dir();
+    let dest = dir.join(format!("{sha}.bin"));
+    let size_bytes = u64::try_from(body.len()).unwrap_or(0);
+    let data = body.to_vec();
+
+    tokio::task::spawn_blocking(move || write_artifact_atomic(&dest, &data))
+        .await
+        .map_err(|e| CtlError::Internal(format!("artifact write join: {e}")))?
+        .map_err(|e| {
+            CtlError::Internal(format!("storing staged upgrade artifact: {e}"))
+        })?;
+
+    info!(
+        artifact_id = %sha,
+        size_bytes,
+        by = %caller.username,
+        "staged zero-SSH upgrade artifact on controller"
+    );
+    Ok(Json(StageUpgradeArtifactResponse {
+        artifact_id: sha.clone(),
+        sha256: sha,
+        size_bytes,
+    }))
+}
+
+/// `GET /v1/upgrades/artifacts/{artifact_id}` — streams a content-addressed
+/// staged artifact over mTLS to cluster nodes (or elevated `OrgAdmin`).
+pub async fn download_upgrade_artifact(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    AxumPath(artifact_id): AxumPath<String>,
+) -> Result<Response, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    if caller.role != Role::Node && caller.role < Role::OrgAdmin {
+        return Err(CtlError::Forbidden(
+            "only cluster nodes or org-admin may download staged upgrade \
+             artifacts"
+                .into(),
+        ));
+    }
+    if !is_valid_sha256_hex(&artifact_id) {
+        return Err(CtlError::BadRequest(
+            "invalid upgrade artifact ID (expected 64 lowercase hex chars)"
+                .into(),
+        ));
+    }
+    let path = state
+        .upgrade_artifacts_dir()
+        .join(format!("{artifact_id}.bin"));
+    let bytes = tokio::fs::read(&path).await.map_err(|_| {
+        CtlError::NotFound(format!("staged artifact `{artifact_id}`"))
+    })?;
+    let actual = hex::encode(digest(&SHA256, &bytes).as_ref());
+    if actual != artifact_id {
+        return Err(CtlError::Internal(format!(
+            "on-disk artifact `{artifact_id}` failed SHA-256 integrity check"
+        )));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(bytes))
+        .map_err(|e| CtlError::Internal(e.to_string()))
+}
+
+/// `POST /v1/upgrades/plan` — elevated human `OrgAdmin` creates a durable
+/// rolling upgrade plan ordered controllers-first (local controller last),
+/// then workers.
+pub async fn create_upgrade_plan(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(req): Json<CreateUpgradePlanRequest>,
+) -> Result<Json<ClusterUpgradePlan>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::UpgradeCluster)?;
+
+    validate_upgrade_targets(&req.targets, &state.upgrade_artifacts_dir())?;
+
+    let _guard = state.maintenance_guard().lock().await;
+    if let Some(existing) =
+        get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
+            .await?
+    {
+        if matches!(
+            existing.state,
+            UpgradePlanState::Running | UpgradePlanState::Paused
+        ) {
+            return Err(CtlError::Conflict(format!(
+                "upgrade plan `{}` is already {}; abort or wait for it to \
+                 complete before starting another",
+                existing.plan_id, existing.state
+            )));
+        }
+    }
+
+    let all_nodes = state.load_merged_nodes().await?;
+    let ordered =
+        build_ordered_upgrade_queue(&all_nodes, state.local_node_id());
+    if ordered.is_empty() {
+        return Err(CtlError::BadRequest(
+            "no active nodes available to upgrade".into(),
+        ));
+    }
+
+    let drain_nodes = req.drain_nodes.unwrap_or_else(|| {
+        req.targets.iter().any(|t| {
+            matches!(
+                t.component,
+                UpgradeComponent::K3s | UpgradeComponent::Etcd
+            )
+        })
+    });
+    let now = Utc::now();
+    let plan = ClusterUpgradePlan {
+        plan_id: format!("upg_{}", Uuid::now_v7()),
+        state: UpgradePlanState::Running,
+        targets: req.targets,
+        created_by: caller.username,
+        created_at: now,
+        updated_at: now,
+        nodes: ordered,
+        pause_reason: None,
+        drain_nodes,
+    };
+    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    info!(
+        plan_id = %plan.plan_id,
+        nodes = plan.nodes.len(),
+        drain_nodes = plan.drain_nodes,
+        "created zero-SSH rolling cluster upgrade plan"
+    );
+    Ok(Json(plan))
+}
+
+/// `GET /v1/upgrades/status` — view active and last completed/aborted plans.
+pub async fn get_upgrade_status(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<UpgradeStatusResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadStatus)?;
+
+    let active_plan =
+        get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
+            .await?;
+    let last_plan =
+        get_json::<ClusterUpgradePlan>(state.store(), LAST_UPGRADE_KEY)
+            .await?;
+    Ok(Json(UpgradeStatusResponse {
+        active_plan,
+        last_plan,
+    }))
+}
+
+/// `POST /v1/upgrades/abort` — aborts an active or paused upgrade plan and
+/// uncordons any node mid-drain.
+pub async fn abort_upgrade_plan(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<ClusterUpgradePlan>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::UpgradeCluster)?;
+
+    let _guard = state.maintenance_guard().lock().await;
+    let mut plan: ClusterUpgradePlan =
+        get_json(state.store(), ACTIVE_UPGRADE_KEY)
+            .await?
+            .ok_or_else(|| {
+                CtlError::NotFound("no active upgrade plan".into())
+            })?;
+
+    if plan.drain_nodes && state.kubeconfig().is_some_and(Path::exists) {
+        for n in &plan.nodes {
+            if matches!(
+                n.phase,
+                NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
+            ) {
+                let _ =
+                    uncordon_k8s_node(state.kubeconfig(), &n.hostname).await;
+            }
+        }
+    }
+
+    plan.state = UpgradePlanState::Aborted;
+    plan.pause_reason = Some(format!("aborted by {}", caller.username));
+    plan.updated_at = Utc::now();
+    put_json(state.store(), LAST_UPGRADE_KEY, &plan).await?;
+    state.store().delete(ACTIVE_UPGRADE_KEY).await?;
+    info!(plan_id = %plan.plan_id, by = %caller.username, "aborted upgrade plan");
+    Ok(Json(plan))
+}
+
+/// `POST /v1/upgrades/retry` — resumes a paused upgrade plan by resetting
+/// failed/rolled-back nodes back to `Pending`.
+pub async fn retry_upgrade_plan(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<ClusterUpgradePlan>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::UpgradeCluster)?;
+
+    let _guard = state.maintenance_guard().lock().await;
+    let mut plan: ClusterUpgradePlan =
+        get_json(state.store(), ACTIVE_UPGRADE_KEY)
+            .await?
+            .ok_or_else(|| {
+                CtlError::NotFound("no active upgrade plan".into())
+            })?;
+    if plan.state != UpgradePlanState::Paused {
+        return Err(CtlError::Conflict(format!(
+            "upgrade plan `{}` is {}, not paused",
+            plan.plan_id, plan.state
+        )));
+    }
+    for n in &mut plan.nodes {
+        if matches!(
+            n.phase,
+            NodeUpgradePhase::Failed
+                | NodeUpgradePhase::RolledBack
+                | NodeUpgradePhase::Draining
+                | NodeUpgradePhase::Applying
+        ) {
+            n.phase = NodeUpgradePhase::Pending;
+            n.started_at = None;
+            n.finished_at = None;
+            n.error = None;
+            n.rolled_back = false;
+        }
+    }
+    plan.state = UpgradePlanState::Running;
+    plan.pause_reason = None;
+    plan.updated_at = Utc::now();
+    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    info!(plan_id = %plan.plan_id, by = %caller.username, "resumed paused upgrade plan");
+    Ok(Json(plan))
+}
+
+/// `POST /v1/nodes/{node_id}/upgrade/result` — called by `clud` after an
+/// upgrade succeeds or rolls back locally.
+pub async fn report_upgrade_result(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    AxumPath(node_id): AxumPath<String>,
+    Json(req): Json<ReportUpgradeResultRequest>,
+) -> Result<Json<ClusterUpgradePlan>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(
+        &caller,
+        &Action::NodeHeartbeat {
+            node_id: node_id.clone(),
+        },
+    )?;
+
+    let _guard = state.maintenance_guard().lock().await;
+    let mut plan: ClusterUpgradePlan =
+        get_json(state.store(), ACTIVE_UPGRADE_KEY)
+            .await?
+            .ok_or_else(|| {
+                CtlError::NotFound("no active upgrade plan".into())
+            })?;
+    if plan.plan_id != req.plan_id {
+        return Err(CtlError::Conflict(format!(
+            "upgrade result plan_id `{}` does not match active plan `{}`",
+            req.plan_id, plan.plan_id
+        )));
+    }
+
+    let now = Utc::now();
+    let (hostname, drain_nodes) =
+        apply_node_upgrade_outcome(&mut plan, &node_id, &req, now)?;
+
+    if drain_nodes && state.kubeconfig().is_some_and(Path::exists) {
+        if let Err(err) =
+            uncordon_k8s_node(state.kubeconfig(), &hostname).await
+        {
+            warn!(
+                node = %hostname,
+                error = %err,
+                "post-upgrade uncordon warning"
+            );
+        }
+    }
+
+    plan.updated_at = now;
+    if !req.succeeded {
+        let status_word = if req.rolled_back {
+            "rolled back"
+        } else {
+            "failed"
+        };
+        plan.state = UpgradePlanState::Paused;
+        plan.pause_reason = Some(format!(
+            "circuit breaker tripped: `{hostname}` {status_word} during upgrade"
+        ));
+        put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+        return Ok(Json(plan));
+    }
+
+    let all_done = plan
+        .nodes
+        .iter()
+        .all(|n| n.phase == NodeUpgradePhase::Completed);
+    if all_done {
+        plan.state = UpgradePlanState::Completed;
+        put_json(state.store(), LAST_UPGRADE_KEY, &plan).await?;
+        state.store().delete(ACTIVE_UPGRADE_KEY).await?;
+        info!(plan_id = %plan.plan_id, "cluster zero-SSH upgrade plan completed");
+    } else {
+        put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    }
+    Ok(Json(plan))
+}
+
+fn apply_node_upgrade_outcome(
+    plan: &mut ClusterUpgradePlan,
+    node_id: &str,
+    req: &ReportUpgradeResultRequest,
+    now: DateTime<Utc>,
+) -> Result<(String, bool), CtlError> {
+    let entry = plan
+        .nodes
+        .iter_mut()
+        .find(|n| n.node_id.as_str() == node_id)
+        .ok_or_else(|| {
+            CtlError::NotFound(format!(
+                "node `{node_id}` not in upgrade plan `{}`",
+                plan.plan_id
+            ))
+        })?;
+    entry.finished_at = Some(now);
+    if req.succeeded {
+        entry.phase = NodeUpgradePhase::Completed;
+        entry.error = None;
+        entry.rolled_back = false;
+        info!(
+            plan_id = %plan.plan_id,
+            node = %entry.hostname,
+            versions = ?req.applied_versions,
+            "node completed zero-SSH upgrade"
+        );
+    } else {
+        entry.phase = if req.rolled_back {
+            NodeUpgradePhase::RolledBack
+        } else {
+            NodeUpgradePhase::Failed
+        };
+        entry.rolled_back = req.rolled_back;
+        let err_msg = req
+            .error
+            .clone()
+            .unwrap_or_else(|| "unknown upgrade failure".to_string());
+        entry.error = Some(err_msg.clone());
+        warn!(
+            plan_id = %plan.plan_id,
+            node = %entry.hostname,
+            rolled_back = req.rolled_back,
+            error = %err_msg,
+            "node upgrade failed; tripping cluster upgrade circuit breaker"
+        );
+    }
+    Ok((entry.hostname.clone(), plan.drain_nodes))
+}
+
+/// Evaluates the active `ClusterUpgradePlan` during a node heartbeat,
+/// enforcing controller-first ordering, HA quorum safety, worker concurrency
+/// caps, and stuck-node circuit-breaking.
+pub async fn evaluate_upgrade_for_heartbeat(
+    state: &AppState,
+    node_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<HeartbeatUpgradeDirective>, CtlError> {
+    let guard = state.maintenance_guard().lock().await;
+    let Some(mut plan) =
+        get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
+            .await?
+    else {
+        return Ok(None);
+    };
+    if plan.state != UpgradePlanState::Running {
+        return Ok(None);
+    }
+
+    if trip_timeout_breaker_if_stuck(state, &mut plan, now).await? {
+        return Ok(None);
+    }
+
+    let Some(idx) = plan
+        .nodes
+        .iter()
+        .position(|n| n.node_id.as_str() == node_id)
+    else {
+        return Ok(None);
+    };
+
+    match plan.nodes[idx].phase {
+        NodeUpgradePhase::Applying => {
+            return Ok(Some(HeartbeatUpgradeDirective {
+                plan_id: plan.plan_id,
+                targets: plan.targets,
+            }));
+        }
+        NodeUpgradePhase::Pending => {}
+        NodeUpgradePhase::Draining
+        | NodeUpgradePhase::Completed
+        | NodeUpgradePhase::RolledBack
+        | NodeUpgradePhase::Failed => return Ok(None),
+    }
+
+    if !is_node_eligible_now(state, &plan, idx, now).await? {
+        return Ok(None);
+    }
+
+    let hostname = plan.nodes[idx].hostname.clone();
+    let plan_id = plan.plan_id.clone();
+    let targets = plan.targets.clone();
+    let needs_drain =
+        plan.drain_nodes && state.kubeconfig().is_some_and(Path::exists);
+
+    if needs_drain {
+        plan.nodes[idx].phase = NodeUpgradePhase::Draining;
+        plan.nodes[idx].started_at = Some(now);
+        plan.updated_at = now;
+        put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+        drop(guard);
+        spawn_upgrade_drain(
+            state.clone(),
+            plan_id,
+            node_id.to_string(),
+            hostname,
+        );
+        return Ok(None);
+    }
+
+    plan.nodes[idx].phase = NodeUpgradePhase::Applying;
+    plan.nodes[idx].started_at = Some(now);
+    plan.updated_at = now;
+    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    info!(
+        plan_id = %plan_id,
+        node = %hostname,
+        "granted zero-SSH upgrade lease to node"
+    );
+    Ok(Some(HeartbeatUpgradeDirective { plan_id, targets }))
+}
+
+async fn trip_timeout_breaker_if_stuck(
+    state: &AppState,
+    plan: &mut ClusterUpgradePlan,
+    now: DateTime<Utc>,
+) -> Result<bool, CtlError> {
+    let stuck = plan.nodes.iter().find(|n| {
+        matches!(
+            n.phase,
+            NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
+        ) && n.started_at.is_some_and(|t| {
+            (now - t).num_seconds() > UPGRADE_NODE_TIMEOUT_SECS
+        })
+    });
+    let Some(stuck_node) = stuck.cloned() else {
+        return Ok(false);
+    };
+    plan.state = UpgradePlanState::Paused;
+    plan.pause_reason = Some(format!(
+        "circuit breaker tripped: `{}` timed out in phase {} (> {}s)",
+        stuck_node.hostname, stuck_node.phase, UPGRADE_NODE_TIMEOUT_SECS
+    ));
+    plan.updated_at = now;
+    put_json(state.store(), ACTIVE_UPGRADE_KEY, plan).await?;
+    warn!(
+        plan_id = %plan.plan_id,
+        node = %stuck_node.hostname,
+        "upgrade circuit breaker tripped on node timeout"
+    );
+    Ok(true)
+}
+
+async fn is_node_eligible_now(
+    state: &AppState,
+    plan: &ClusterUpgradePlan,
+    idx: usize,
+    now: DateTime<Utc>,
+) -> Result<bool, CtlError> {
+    let controllers_pending = plan.nodes.iter().any(|n| {
+        n.role == NodeRole::Controller
+            && n.phase != NodeUpgradePhase::Completed
+    });
+
+    if controllers_pending {
+        if plan.nodes[idx].role != NodeRole::Controller {
+            return Ok(false);
+        }
+        let any_ctrl_in_flight = plan.nodes.iter().any(|n| {
+            n.role == NodeRole::Controller
+                && matches!(
+                    n.phase,
+                    NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
+                )
+        });
+        if any_ctrl_in_flight {
+            return Ok(false);
+        }
+        // Strict deterministic order: first Pending controller in queue.
+        let first_pending = plan.nodes.iter().position(|n| {
+            n.role == NodeRole::Controller
+                && n.phase == NodeUpgradePhase::Pending
+        });
+        if first_pending != Some(idx) {
+            return Ok(false);
+        }
+        return controllers_quorum_healthy_for_upgrade(state, now).await;
+    }
+
+    // All controllers completed — enforce worker concurrency limit.
+    let max_concurrent =
+        usize::from(state.config().maintenance.max_concurrent_nodes.max(1));
+    let in_flight = plan
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.phase,
+                NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
+            )
+        })
+        .count();
+    if in_flight >= max_concurrent {
+        return Ok(false);
+    }
+    let first_pending = plan
+        .nodes
+        .iter()
+        .position(|n| n.phase == NodeUpgradePhase::Pending);
+    Ok(first_pending == Some(idx))
+}
+
+async fn controllers_quorum_healthy_for_upgrade(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<bool, CtlError> {
+    let manifest = state.current_manifest().await?;
+    if manifest.authoritative.governance.ha_mode != HaMode::Ha {
+        return Ok(true);
+    }
+    let all_nodes = state.load_merged_nodes().await?;
+    let active_ctrls: Vec<_> = all_nodes
+        .iter()
+        .filter(|n| {
+            n.role == NodeRole::Controller && n.state != NodeState::Revoked
+        })
+        .collect();
+    if active_ctrls.len() <= 1 {
+        return Ok(true);
+    }
+    let ready_ctrls = active_ctrls
+        .iter()
+        .filter(|n| {
+            effective_node_state(n, now, state.local_node_id())
+                == NodeState::Ready
+        })
+        .count();
+    // Taking 1 controller down must still leave strict majority (> N/2).
+    let surviving_if_one_upgrades = ready_ctrls.saturating_sub(1);
+    let quorum_needed = (active_ctrls.len() / 2) + 1;
+    Ok(ready_ctrls == active_ctrls.len()
+        && surviving_if_one_upgrades >= quorum_needed)
+}
+
+fn spawn_upgrade_drain(
+    state: AppState,
+    plan_id: String,
+    node_id: String,
+    hostname: String,
+) {
+    tokio::spawn(async move {
+        let kc = state.kubeconfig();
+        let drain_res = match cordon_k8s_node(kc, &hostname).await {
+            Ok(()) => drain_k8s_node(kc, &hostname, false, 120).await,
+            Err(e) => Err(e),
+        };
+        let _guard = state.maintenance_guard().lock().await;
+        let Ok(Some(mut plan)) =
+            get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
+                .await
+        else {
+            return;
+        };
+        if plan.plan_id != plan_id || plan.state != UpgradePlanState::Running {
+            return;
+        }
+        let Some(entry) = plan
+            .nodes
+            .iter_mut()
+            .find(|n| n.node_id.as_str() == node_id)
+        else {
+            return;
+        };
+        match drain_res {
+            Ok(()) => {
+                entry.phase = NodeUpgradePhase::Applying;
+                plan.updated_at = Utc::now();
+                let _ =
+                    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await;
+                info!(
+                    plan_id = %plan_id,
+                    node = %hostname,
+                    "drained node cleanly; ready for zero-SSH upgrade apply"
+                );
+            }
+            Err(err) => {
+                let _ = uncordon_k8s_node(kc, &hostname).await;
+                entry.phase = NodeUpgradePhase::Failed;
+                entry.error = Some(format!("pre-upgrade drain failed: {err}"));
+                entry.finished_at = Some(Utc::now());
+                plan.state = UpgradePlanState::Paused;
+                plan.pause_reason = Some(format!(
+                    "pre-upgrade drain failed on `{hostname}`: {err}"
+                ));
+                plan.updated_at = Utc::now();
+                let _ =
+                    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await;
+                warn!(
+                    plan_id = %plan_id,
+                    node = %hostname,
+                    error = %err,
+                    "pre-upgrade drain failed; paused cluster upgrade plan"
+                );
+            }
+        }
+    });
+}
+
+fn build_ordered_upgrade_queue(
+    all_nodes: &[ucloud_core::NodeRecord],
+    local_node_id: Option<&ucloud_core::NodeId>,
+) -> Vec<NodeUpgradeProgress> {
+    let mut peer_ctrls = Vec::new();
+    let mut self_ctrl = Vec::new();
+    let mut workers = Vec::new();
+
+    for n in all_nodes {
+        if n.state == NodeState::Revoked {
+            continue;
+        }
+        let item = NodeUpgradeProgress {
+            node_id: n.node_id.clone(),
+            hostname: n.hostname.clone(),
+            role: n.role,
+            phase: NodeUpgradePhase::Pending,
+            started_at: None,
+            finished_at: None,
+            error: None,
+            rolled_back: false,
+        };
+        match n.role {
+            NodeRole::Controller => {
+                if local_node_id.is_some_and(|id| id == &n.node_id) {
+                    self_ctrl.push(item);
+                } else {
+                    peer_ctrls.push(item);
+                }
+            }
+            NodeRole::Worker => workers.push(item),
+        }
+    }
+    peer_ctrls.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    workers.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    peer_ctrls.extend(self_ctrl);
+    peer_ctrls.extend(workers);
+    peer_ctrls
+}
+
+fn validate_upgrade_targets(
+    targets: &[UpgradeTarget],
+    artifacts_dir: &Path,
+) -> Result<(), CtlError> {
+    if targets.is_empty() {
+        return Err(CtlError::BadRequest(
+            "upgrade plan must specify at least one target component".into(),
+        ));
+    }
+    for t in targets {
+        if t.version.trim().is_empty() {
+            return Err(CtlError::BadRequest(format!(
+                "target version for `{}` cannot be empty",
+                t.component
+            )));
+        }
+        if t.artifacts.is_empty() {
+            return Err(CtlError::BadRequest(format!(
+                "target `{}` must include at least one architecture artifact",
+                t.component
+            )));
+        }
+        for (arch, art) in &t.artifacts {
+            if !matches!(arch.as_str(), "amd64" | "arm64") {
+                return Err(CtlError::BadRequest(format!(
+                    "unsupported architecture `{arch}` (expected amd64 or arm64)"
+                )));
+            }
+            if !is_valid_sha256_hex(&art.sha256) {
+                return Err(CtlError::BadRequest(format!(
+                    "invalid SHA-256 digest for `{}` ({arch})",
+                    t.component
+                )));
+            }
+            match &art.source {
+                UpgradeArtifactSource::Staged { artifact_id } => {
+                    if !is_valid_sha256_hex(artifact_id)
+                        || artifact_id != &art.sha256
+                    {
+                        return Err(CtlError::BadRequest(format!(
+                            "staged artifact_id must match SHA-256 digest for \
+                             `{}` ({arch})",
+                            t.component
+                        )));
+                    }
+                    let path =
+                        artifacts_dir.join(format!("{artifact_id}.bin"));
+                    if !path.is_file() {
+                        return Err(CtlError::BadRequest(format!(
+                            "staged artifact `{artifact_id}` not found on \
+                             controller; upload via `/v1/upgrades/stage` first"
+                        )));
+                    }
+                }
+                UpgradeArtifactSource::Url { url } => {
+                    if !url.starts_with("https://") {
+                        return Err(CtlError::BadRequest(format!(
+                            "upgrade artifact URL must use https:// (got `{url}`)"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn write_artifact_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp =
+        parent.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp)?;
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(f);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}

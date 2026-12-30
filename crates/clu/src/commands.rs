@@ -28,7 +28,8 @@ use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
 
 use crate::ansible::{
-    apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker, SshTarget,
+    apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker,
+    run_stage2_worker_deb, SshTarget,
 };
 use crate::ceremony::{cmd_node_add_controller, ControllerAddOpts};
 use crate::client::CluClient;
@@ -1149,6 +1150,7 @@ pub struct NodeAddOpts {
     pub ssh_port: u16,
     pub ssh_key: Option<PathBuf>,
     pub stage_bins_dir: Option<PathBuf>,
+    pub deb: Option<PathBuf>,
     pub binary_base_url: Option<String>,
     pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
@@ -1185,6 +1187,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             node_endpoint: opts.node_endpoint,
             ssh,
             stage_bins: opts.stage_bins_dir,
+            deb: opts.deb,
             kit: opts.kit,
             passphrase: opts.passphrase,
             shares: opts.shares,
@@ -1252,6 +1255,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     if let Some(ssh) = ssh {
         push_worker_over_ssh(
             &ssh,
+            opts.deb.as_deref(),
             opts.stage_bins_dir.as_deref(),
             src.base_url.is_some(),
             &resp.join_bundle,
@@ -1264,11 +1268,18 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
 
 fn push_worker_over_ssh(
     ssh: &SshTarget,
+    deb: Option<&Path>,
     stage_bins_dir: Option<&Path>,
     has_binary_base_url: bool,
     join_bundle: &ucloud_bundle::NodeJoinBundle,
     join_script: &str,
 ) -> Result<()> {
+    if let Some(deb_path) = deb {
+        if !deb_path.is_file() {
+            bail!("ucloud-node package `{}` not found", deb_path.display());
+        }
+        return run_stage2_worker_deb(ssh, deb_path, join_bundle);
+    }
     // When `--binary-base-url` is specified without explicit `--stage-bins`,
     // always run the pull-join script so cross-architecture downloads are
     // never silently overridden by a local workstation `clud` binary.

@@ -20,8 +20,14 @@ use crate::ceremony::{
     generate_promotion_csrs, run_apply_promoted_controller,
 };
 use crate::os::{
-    firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
+    firewall_peer_sets, run_cmd, write_file_mode, FirewallSpec, OsDriver,
     UbuntuLtsDriver,
+};
+use crate::upgrade::{
+    clear_pending_upgrade, clear_rollback_report, execute_upgrade_directive,
+    load_pending_upgrade, load_rollback_report, post_upgrade_result,
+    record_pending_upgrade_hb_failure, verify_sha256_bytes,
+    UpgradeApplyOutcome,
 };
 
 const fn default_api_port() -> u16 {
@@ -91,6 +97,11 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             Ok(reconciled) => {
                 if reconciled {
                     needs_startup_reconcile = false;
+                } else {
+                    record_pending_upgrade_hb_failure(
+                        state_dir,
+                        "no controller endpoint reachable",
+                    );
                 }
             }
             Err(err) => {
@@ -98,6 +109,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
                     error = %err,
                     "heartbeat reconciliation failed; will retry"
                 );
+                record_pending_upgrade_hb_failure(state_dir, &err.to_string());
             }
         }
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
@@ -190,6 +202,8 @@ async fn heartbeat_once(
         let mut body: NodeHeartbeatResponse = resp.json().await?;
         current_manifest.verify_update(&body.manifest)?;
         let promotion = body.promotion.take();
+        let upgrade = body.upgrade.take();
+        let updated_manifest = body.manifest.clone();
         apply_heartbeat_response(
             driver,
             &manifest_path,
@@ -199,12 +213,38 @@ async fn heartbeat_once(
             body,
             force_reconcile,
         )?;
+        // Deliver any pending post-restart upgrade commit or rollback report
+        // before processing new directives so we never re-apply the same plan.
+        let committed_plan_id = flush_upgrade_watchdog_state(
+            &client,
+            ep,
+            &updated_manifest,
+            state_dir,
+            &state.node_id,
+        )
+        .await;
         if let Some(directive) = promotion {
             Box::pin(handle_promotion_directive(
                 driver, &client, ep, state_dir, state, directive,
             ))
             .await;
             return Ok(true);
+        }
+        if let Some(directive) = upgrade {
+            if committed_plan_id.as_deref() != Some(directive.plan_id.as_str())
+            {
+                Box::pin(handle_upgrade_directive(
+                    driver,
+                    &client,
+                    ep,
+                    &updated_manifest,
+                    state_dir,
+                    state,
+                    directive,
+                ))
+                .await;
+                return Ok(true);
+            }
         }
         if cert_needs_renewal(&cert_pem, Utc::now()) {
             if let Err(err) =
@@ -339,17 +379,69 @@ async fn download_and_apply_controller(
     let manifest = GlobalManifest::from_json(&manifest_raw)?;
     let cert_pem = std::fs::read_to_string(state_dir.join("node.crt"))?;
     let key_pem = std::fs::read_to_string(state_dir.join("node.key"))?;
+    // Fast path: if ucloud-node.deb already installed the matching ucloud-ctl
+    // binary locally, reuse it directly without streaming 18 MB over mTLS.
+    let ctl_bytes = if let Ok(local) =
+        std::fs::read("/usr/local/bin/ucloud-ctl")
+            .or_else(|_| std::fs::read("/usr/bin/ucloud-ctl"))
+    {
+        if verify_sha256_bytes(&local, ctl_binary_sha256).is_ok() {
+            info!(
+                node = %state.hostname,
+                "reusing pre-installed matching ucloud-ctl binary for HA promotion"
+            );
+            local
+        } else {
+            fetch_promotion_ctl_binary(
+                ep,
+                &manifest,
+                &cert_pem,
+                &key_pem,
+                &state.node_id,
+                &state.hostname,
+            )
+            .await?
+        }
+    } else {
+        fetch_promotion_ctl_binary(
+            ep,
+            &manifest,
+            &cert_pem,
+            &key_pem,
+            &state.node_id,
+            &state.hostname,
+        )
+        .await?
+    };
+
+    run_apply_promoted_controller(
+        driver,
+        payload,
+        &ctl_bytes,
+        ctl_binary_sha256,
+        state,
+        state_dir,
+    )
+    .await
+}
+
+async fn fetch_promotion_ctl_binary(
+    ep: &str,
+    manifest: &GlobalManifest,
+    cert_pem: &str,
+    key_pem: &str,
+    node_id: &NodeId,
+    hostname: &str,
+) -> Result<Vec<u8>> {
     let dl_client = build_mtls_client_with_timeout(
         &manifest.ca_bundle_pem(),
-        &cert_pem,
-        &key_pem,
+        cert_pem,
+        key_pem,
         Duration::from_secs(180),
     )?;
-
-    let url =
-        format!("{ep}/v1/nodes/{}/promote/binary/ucloud-ctl", state.node_id);
+    let url = format!("{ep}/v1/nodes/{node_id}/promote/binary/ucloud-ctl");
     info!(
-        node = %state.hostname,
+        node = %hostname,
         url = %url,
         "downloading ucloud-ctl binary over mTLS for HA promotion"
     );
@@ -365,20 +457,116 @@ async fn download_and_apply_controller(
             "ucloud-ctl binary download failed with {status}: {body}"
         );
     }
-    let ctl_bytes = resp
+    Ok(resp
         .bytes()
         .await
-        .context("reading ucloud-ctl binary stream")?;
+        .context("reading ucloud-ctl binary stream")?
+        .to_vec())
+}
 
-    run_apply_promoted_controller(
-        driver,
-        payload,
-        &ctl_bytes,
-        ctl_binary_sha256,
-        state,
-        state_dir,
+async fn flush_upgrade_watchdog_state(
+    client: &reqwest::Client,
+    ep: &str,
+    manifest: &GlobalManifest,
+    state_dir: &Path,
+    node_id: &NodeId,
+) -> Option<String> {
+    if let Some(rb) = load_rollback_report(state_dir) {
+        let req = ucloud_api::ReportUpgradeResultRequest {
+            plan_id: rb.plan_id.clone(),
+            succeeded: false,
+            rolled_back: true,
+            error: Some(rb.error),
+            applied_versions: BTreeMap::new(),
+        };
+        if post_upgrade_result(client, ep, manifest, node_id, &req).await {
+            clear_rollback_report(state_dir);
+        }
+        return Some(rb.plan_id);
+    }
+    if let Some(pending) = load_pending_upgrade(state_dir) {
+        info!(
+            plan_id = %pending.plan_id,
+            "new clud binary completed healthy heartbeat; committing upgrade"
+        );
+        let req = ucloud_api::ReportUpgradeResultRequest {
+            plan_id: pending.plan_id.clone(),
+            succeeded: true,
+            rolled_back: false,
+            error: None,
+            applied_versions: pending.applied_versions,
+        };
+        if post_upgrade_result(client, ep, manifest, node_id, &req).await {
+            clear_pending_upgrade(state_dir);
+        }
+        return Some(pending.plan_id);
+    }
+    None
+}
+
+async fn handle_upgrade_directive(
+    driver: &dyn OsDriver,
+    client: &reqwest::Client,
+    ep: &str,
+    manifest: &GlobalManifest,
+    state_dir: &Path,
+    state: &NodeStateFile,
+    directive: ucloud_api::HeartbeatUpgradeDirective,
+) {
+    match execute_upgrade_directive(
+        driver, ep, manifest, state_dir, state, &directive,
     )
     .await
+    {
+        Ok(UpgradeApplyOutcome::Completed(applied_versions)) => {
+            let req = ucloud_api::ReportUpgradeResultRequest {
+                plan_id: directive.plan_id,
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions,
+            };
+            let _ = post_upgrade_result(
+                client,
+                ep,
+                manifest,
+                &state.node_id,
+                &req,
+            )
+            .await;
+        }
+        Ok(UpgradeApplyOutcome::RestartCludForCommit) => {
+            info!(
+                plan_id = %directive.plan_id,
+                "ucloud-node.deb installed; restarting clud to commit upgrade"
+            );
+            let _ = run_cmd("systemctl", &["restart", "--no-block", "clud"]);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        Err(failure) => {
+            warn!(
+                plan_id = %directive.plan_id,
+                rolled_back = failure.rolled_back,
+                error = %failure.message,
+                "zero-SSH node upgrade failed"
+            );
+            let req = ucloud_api::ReportUpgradeResultRequest {
+                plan_id: directive.plan_id,
+                succeeded: false,
+                rolled_back: failure.rolled_back,
+                error: Some(failure.message),
+                applied_versions: BTreeMap::new(),
+            };
+            let _ = post_upgrade_result(
+                client,
+                ep,
+                manifest,
+                &state.node_id,
+                &req,
+            )
+            .await;
+        }
+    }
 }
 
 fn build_client_from_state_dir(state_dir: &Path) -> Result<reqwest::Client> {
@@ -694,6 +882,7 @@ mod tests {
             reboot_lock_id: None,
             maintenance_policy: None,
             promotion: None,
+            upgrade: None,
         };
 
         // 1st heartbeat with deleted PSK prunes state.peer_psks and reconciles
@@ -771,6 +960,7 @@ mod tests {
             reboot_lock_id: None,
             maintenance_policy: None,
             promotion: None,
+            upgrade: None,
         };
 
         // 1st attempt fails inside configure_wireguard.
@@ -803,6 +993,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ssh_seal_closes_port_22_and_expired_unseal_auto_reseals_locally() {
         let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
         let init =
@@ -850,6 +1041,7 @@ mod tests {
                 reboot_lock_id: None,
                 maintenance_policy: None,
                 promotion: None,
+                upgrade: None,
             },
             false,
         )
@@ -876,6 +1068,7 @@ mod tests {
                 reboot_lock_id: None,
                 maintenance_policy: None,
                 promotion: None,
+                upgrade: None,
             },
             false,
         )
@@ -970,6 +1163,7 @@ mod tests {
             reboot_lock_id: None,
             maintenance_policy: None,
             promotion: None,
+            upgrade: None,
         };
 
         let res1 = apply_heartbeat_response(

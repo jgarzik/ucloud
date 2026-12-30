@@ -48,7 +48,7 @@ pub struct DiskDevice {
     pub mounted: bool,
 }
 
-/// Hardware telemetry reported by `clud` heartbeats.
+/// Hardware and software version telemetry reported by `clud` heartbeats.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NodeCapabilities {
     pub cpu_cores: u32,
@@ -58,6 +58,12 @@ pub struct NodeCapabilities {
     pub kernel_version: String,
     pub k3s_version: Option<String>,
     pub disks: Vec<DiskDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ucloud_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etcd_version: Option<String>,
 }
 
 /// Registered cluster node stored in `ucloud-etcd`.
@@ -289,6 +295,8 @@ pub struct IssuedCertRecord {
     pub owner_username: String,
     #[serde(default)]
     pub owner_principal_id: Option<PrincipalId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_node_id: Option<NodeId>,
     pub dns_names: Vec<String>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,

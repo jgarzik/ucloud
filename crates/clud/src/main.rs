@@ -3,6 +3,7 @@ mod ceremony;
 mod daemon;
 mod join;
 mod os;
+mod upgrade;
 
 use std::path::PathBuf;
 
@@ -15,6 +16,7 @@ use crate::os::{OsDriver, UbuntuLtsDriver};
 #[derive(Parser)]
 #[command(
     name = "clud",
+    version,
     about = "Privileged Ulti-cloud host OS and node lifecycle daemon"
 )]
 struct Cli {

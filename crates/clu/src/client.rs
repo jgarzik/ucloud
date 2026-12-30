@@ -1,7 +1,11 @@
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use ucloud_api::{build_mtls_client, CertRenewRequest};
+use ucloud_api::{
+    build_mtls_client, build_mtls_client_with_timeout, CertRenewRequest,
+};
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle};
 use zeroize::Zeroize;
 
@@ -398,6 +402,70 @@ impl CluClient {
         bail!("all Cluster 0 endpoints unreachable: {last_err}");
     }
 
+    /// Uploads a raw binary/package payload (e.g. `.deb`) over mTLS to every
+    /// reachable Cluster 0 controller so HA peers each hold the content-addressed
+    /// artifact locally without storing large blobs in `ucloud-etcd`.
+    pub async fn post_bytes_all_controllers<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<T> {
+        let http = self.http_client_with_timeout(Duration::from_secs(300))?;
+        let mut first_ok: Option<T> = None;
+        let mut last_err = String::new();
+        let mut uploaded_count = 0usize;
+
+        for ep in self.endpoints() {
+            let url = format!("{ep}{path}");
+            match http
+                .post(&url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/octet-stream",
+                )
+                .body(bytes.to_vec())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    self.record_endpoint(&ep);
+                    uploaded_count += 1;
+                    if first_ok.is_none() {
+                        first_ok = Some(resp.json::<T>().await?);
+                    }
+                }
+                Ok(resp) if is_failover_status(resp.status()) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    last_err = format!("{url} returned {status}: {text}");
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        if let Some(dir) = &self.cached_slot_dir {
+                            crate::sudo_cache::wipe_cache_slot_dir(dir);
+                        }
+                    }
+                    let text = resp.text().await.unwrap_or_default();
+                    bail!("{url} returned {status}: {text}");
+                }
+                Err(err) => {
+                    last_err = format!("{url}: {err}");
+                }
+            }
+        }
+        if let Some(ok) = first_ok {
+            if uploaded_count > 1 {
+                eprintln!(
+                    "Staged artifact on {uploaded_count} Cluster 0 controller \
+                     endpoints."
+                );
+            }
+            return Ok(ok);
+        }
+        bail!("failed staging artifact on any controller endpoint: {last_err}")
+    }
+
     /// Rotates the local user/admin X.509 cert transparently over mTLS.
     pub async fn renew_self_cert(&mut self) -> Result<IssuedCertBundle> {
         let (csr_pem, new_key_pem) =
@@ -420,14 +488,26 @@ impl CluClient {
     }
 
     fn http_client(&self) -> Result<reqwest::Client> {
+        self.http_client_with_timeout(Duration::from_secs(30))
+    }
+
+    fn http_client_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<reqwest::Client> {
         let (cert, key) = match &self.elevation_creds {
             Some((c, k)) => (c.as_str(), k.as_str()),
             None => {
                 (self.ctx.cert_chain_pem.as_str(), self.ctx.key_pem.as_str())
             }
         };
-        build_mtls_client(&self.ctx.manifest.ca_bundle_pem(), cert, key)
-            .map_err(Into::into)
+        build_mtls_client_with_timeout(
+            &self.ctx.manifest.ca_bundle_pem(),
+            cert,
+            key,
+            timeout,
+        )
+        .map_err(Into::into)
     }
 }
 

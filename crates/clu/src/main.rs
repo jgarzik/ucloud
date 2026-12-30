@@ -9,6 +9,7 @@ mod kubeconfig;
 mod net;
 mod sudo;
 mod sudo_cache;
+mod upgrade;
 mod vault;
 mod wg;
 
@@ -198,6 +199,9 @@ struct BootstrapArgs {
     /// Local directory containing prebuilt `clud` and `ucloud-ctl` binaries.
     #[arg(long)]
     stage_bins: Option<PathBuf>,
+    /// Path to a verified `ucloud-node_<ver>_<arch>.deb` package to install.
+    #[arg(long)]
+    deb: Option<PathBuf>,
     /// Path to an offline recovery kit (or `.root.json`).
     #[arg(long)]
     kit: Option<PathBuf>,
@@ -312,6 +316,63 @@ enum ClusterCmd {
         /// Optional audit reason for unsealing SSH.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Zero-SSH rolling upgrade of `ucloud-node` (.deb), `ucloud-etcd`, and `k3s`.
+    Upgrade(UpgradeArgs),
+}
+
+#[derive(clap::Args)]
+struct UpgradeArgs {
+    /// Target GitHub Release version (e.g. `v0.2.0`) for `ucloud-node.deb`.
+    #[arg(long)]
+    version: Option<String>,
+    /// GitHub repository (`owner/repo`, or `UCLOUD_RELEASE_REPO` env var).
+    #[arg(long)]
+    repo: Option<String>,
+    /// Local `ucloud-node_<ver>_<arch>.deb` package(s) to stage over mTLS.
+    #[arg(long = "deb")]
+    debs: Vec<PathBuf>,
+    /// Target `k3s` version (e.g. `v1.31.6+k3s1`).
+    #[arg(long)]
+    k3s_version: Option<String>,
+    /// Explicit SHA-256 hex digest for `k3s` (`amd64`) when outside built-in catalog.
+    #[arg(long)]
+    k3s_sha256_amd64: Option<String>,
+    /// Explicit SHA-256 hex digest for `k3s` (`arm64`) when outside built-in catalog.
+    #[arg(long)]
+    k3s_sha256_arm64: Option<String>,
+    /// Target `ucloud-etcd` version (e.g. `v3.5.17`).
+    #[arg(long)]
+    etcd_version: Option<String>,
+    /// Explicit SHA-256 hex digest for `etcd` tarball (`amd64`) when outside catalog.
+    #[arg(long)]
+    etcd_sha256_amd64: Option<String>,
+    /// Explicit SHA-256 hex digest for `etcd` tarball (`arm64`) when outside catalog.
+    #[arg(long)]
+    etcd_sha256_arm64: Option<String>,
+    /// Force draining Kubernetes workloads on every node before applying upgrades.
+    #[arg(long)]
+    drain: Option<bool>,
+    /// Start the upgrade plan and exit immediately without waiting for completion.
+    #[arg(long)]
+    no_wait: bool,
+    /// Skip `gh attestation verify` Keyless Sigstore OIDC check (verify SHA-256 only).
+    #[arg(long)]
+    skip_provenance: bool,
+    #[command(subcommand)]
+    action: Option<UpgradeCmd>,
+}
+
+#[derive(Subcommand)]
+enum UpgradeCmd {
+    /// Show active and last completed/aborted cluster upgrade plans.
+    Status,
+    /// Abort an active or paused cluster upgrade plan.
+    Abort,
+    /// Resume a paused cluster upgrade plan after investigating a rollback/failure.
+    Retry {
+        #[arg(long)]
+        no_wait: bool,
     },
 }
 
@@ -593,6 +654,9 @@ enum NodeCmd {
         ssh_key: Option<PathBuf>,
         #[arg(long)]
         stage_bins: Option<PathBuf>,
+        /// Path to a verified `ucloud-node_<ver>_<arch>.deb` package to install.
+        #[arg(long)]
+        deb: Option<PathBuf>,
         #[arg(long)]
         binary_base_url: Option<String>,
         /// Offline recovery kit path (for controller ceremonies when root is offline).
@@ -757,6 +821,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 connect: b.connect,
                 seal: b.seal,
                 stage_bins: b.stage_bins,
+                deb: b.deb,
                 kit: b.kit,
                 passphrase: b.passphrase,
                 shares: b.shares,
@@ -937,6 +1002,41 @@ async fn dispatch_cluster(
             commands::cmd_cluster_unseal(org, endpoint, Some(&ttl), reason)
                 .await
         }
+        ClusterCmd::Upgrade(u) => match u.action {
+            Some(UpgradeCmd::Status) => {
+                upgrade::cmd_cluster_upgrade_status(org, endpoint).await
+            }
+            Some(UpgradeCmd::Abort) => {
+                upgrade::cmd_cluster_upgrade_abort(org, endpoint).await
+            }
+            Some(UpgradeCmd::Retry { no_wait }) => {
+                upgrade::cmd_cluster_upgrade_retry(
+                    org,
+                    endpoint,
+                    no_wait || u.no_wait,
+                )
+                .await
+            }
+            None => {
+                upgrade::cmd_cluster_upgrade(upgrade::ClusterUpgradeOpts {
+                    org: org.map(str::to_string),
+                    endpoint,
+                    version: u.version,
+                    repo: u.repo,
+                    debs: u.debs,
+                    k3s_version: u.k3s_version,
+                    k3s_sha256_amd64: u.k3s_sha256_amd64,
+                    k3s_sha256_arm64: u.k3s_sha256_arm64,
+                    etcd_version: u.etcd_version,
+                    etcd_sha256_amd64: u.etcd_sha256_amd64,
+                    etcd_sha256_arm64: u.etcd_sha256_arm64,
+                    drain: u.drain,
+                    no_wait: u.no_wait,
+                    skip_provenance: u.skip_provenance,
+                })
+                .await
+            }
+        },
     }
 }
 
@@ -1093,6 +1193,7 @@ async fn dispatch_node(
             ssh_port,
             ssh_key,
             stage_bins,
+            deb,
             binary_base_url,
             kit,
             passphrase,
@@ -1110,6 +1211,7 @@ async fn dispatch_node(
                 ssh_port,
                 ssh_key,
                 stage_bins_dir: stage_bins,
+                deb,
                 binary_base_url,
                 kit,
                 passphrase,

@@ -206,6 +206,9 @@ impl OsDriver for UbuntuLtsDriver {
         let kernel_version =
             read_kernel_version().unwrap_or_else(|| "unknown".to_string());
         let k3s_version = read_k3s_version();
+        let etcd_version = read_etcd_version();
+        let ucloud_version = Some(read_ucloud_version());
+        let arch = Some(deb_arch().to_string());
         let disks = discover_disks();
 
         NodeCapabilities {
@@ -216,6 +219,9 @@ impl OsDriver for UbuntuLtsDriver {
             kernel_version,
             k3s_version,
             disks,
+            arch,
+            ucloud_version,
+            etcd_version,
         }
     }
 
@@ -599,6 +605,51 @@ fn read_k3s_version() -> Option<String> {
         .lines()
         .next()
         .map(|s| s.trim().to_string())
+}
+
+pub fn deb_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "amd64",
+    }
+}
+
+fn read_ucloud_version() -> String {
+    if let Ok(out) = Command::new("dpkg-query")
+        .args(["-W", "-f=${Version}", "ucloud-node"])
+        .output()
+    {
+        if out.status.success() {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn read_etcd_version() -> Option<String> {
+    let out = Command::new("/usr/local/bin/etcd")
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rest) = line.strip_prefix("etcd Version:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                return Some(if v.starts_with('v') {
+                    v.to_string()
+                } else {
+                    format!("v{v}")
+                });
+            }
+        }
+    }
+    None
 }
 
 fn discover_disks() -> Vec<DiskDevice> {

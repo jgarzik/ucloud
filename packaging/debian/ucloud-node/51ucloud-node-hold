@@ -1,0 +1,6 @@
+// Managed by ucloud-node package.
+// Exclude ucloud-node from uncoordinated unattended-upgrades; Cluster 0
+// drives quorum-safe rolling upgrades via `clu cluster upgrade`.
+Unattended-Upgrade::Package-Blacklist {
+    "ucloud-node";
+};

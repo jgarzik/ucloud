@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # Maintain FHS compatibility symlinks in /usr/local/bin so existing
+        # systemd units and scripts referencing /usr/local/bin/{clud,ucloud-ctl}
+        # seamlessly invoke the packaged /usr/bin binaries.
+        # (Unattended-upgrades exclusion is enforced via
+        # /etc/apt/apt.conf.d/51ucloud-node-hold; dpkg holds its lock during
+        # postinst so `apt-mark hold` is applied outside dpkg by stage2/clud.)
+        mkdir -p /usr/local/bin
+        for bin in clud ucloud-ctl; do
+            target="/usr/bin/$bin"
+            link="/usr/local/bin/$bin"
+            if [ -x "$target" ]; then
+                ln -sfn "$target" "${link}.ucloud-tmp"
+                mv -f "${link}.ucloud-tmp" "$link"
+            fi
+        done
+        ;;
+esac
+
+exit 0
