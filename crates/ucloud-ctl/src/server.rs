@@ -786,6 +786,10 @@ async fn get_status(
         total_memory_bytes,
         total_storage_bytes,
         unclaimed_storage_bytes,
+        total_fs_bytes: 0,
+        available_fs_bytes: 0,
+        storage_pool_count: 0,
+        storage_engine_ready: false,
         total_gpus,
         default_user_quota,
     }))
@@ -989,6 +993,7 @@ async fn register_controller(
         hostname: req.hostname.clone(),
         role: NodeRole::Controller,
         state: NodeState::Ready,
+        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
         wireguard_ip: req.wireguard_ip,
         wireguard_pubkey: req.wireguard_pubkey,
         endpoint: req.endpoint,
@@ -2831,6 +2836,7 @@ async fn create_node(
         hostname: req.hostname.clone(),
         role: req.role,
         state: NodeState::Pending,
+        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
         wireguard_ip: wg_ip,
         wireguard_pubkey: String::new(),
         endpoint: req.endpoint,
@@ -3854,6 +3860,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("192.168.77.11:51820".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -4307,6 +4314,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -4406,6 +4414,7 @@ mod tests {
                 role: NodeRole::Controller,
                 endpoint: Some("192.168.77.12:51820".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -4534,6 +4543,7 @@ mod tests {
             .json(&RegisterControllerRequest {
                 node_id: node2_id.clone(),
                 hostname: "node2".to_string(),
+                site: None,
                 wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
                 wireguard_pubkey: n2_wg.public_key_b64.clone(),
                 endpoint: Some("192.168.77.12:51820".to_string()),
@@ -4677,6 +4687,7 @@ mod tests {
             hostname: "node2".to_string(),
             role: NodeRole::Controller,
             state: NodeState::Ready,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
             wireguard_pubkey: String::new(),
             endpoint: None,
@@ -5169,6 +5180,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("192.168.77.20:51820\nPostUp = id".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -5188,6 +5200,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("192.168.77.21:51820".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -5443,6 +5456,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6078,6 +6092,7 @@ mod tests {
                     role: NodeRole::Worker,
                     endpoint: None,
                     keep_breakglass_ssh: false,
+                    site: None,
                 })
                 .send()
                 .await
@@ -6134,6 +6149,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("203.0.113.20:51820".into()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6474,6 +6490,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6748,6 +6765,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6896,6 +6914,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await

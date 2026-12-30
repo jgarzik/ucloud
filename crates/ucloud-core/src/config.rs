@@ -559,6 +559,9 @@ pub struct Node0Config {
     pub hostname: String,
     pub endpoint: String,
     pub ssh_user: String,
+    /// Optional site/region label for Node 0 (defaults to `"default"`).
+    #[serde(default = "crate::model::default_node_site")]
+    pub site: String,
     /// Optional SSH public key to inject in Stage-1 cloud-init. Leave unset
     /// on OVH/AWS/Hetzner where the vendor injects your SSH key into `ubuntu`.
     pub ssh_pubkey: Option<String>,
@@ -573,6 +576,7 @@ impl Default for Node0Config {
             hostname: "node1".to_string(),
             endpoint: String::new(),
             ssh_user: "ubuntu".to_string(),
+            site: crate::model::default_node_site(),
             ssh_pubkey: None,
             keep_breakglass_ssh: true,
             delivery: BootstrapDelivery::CloudInit,
@@ -782,6 +786,7 @@ fn reject_unknown_toml_keys(val: &toml::Value) -> Result<(), CoreError> {
         "hostname",
         "endpoint",
         "ssh_user",
+        "site",
         "ssh_pubkey",
         "keep_breakglass_ssh",
         "delivery",

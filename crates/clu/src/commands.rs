@@ -1431,6 +1431,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
                 role: opts.role,
                 endpoint: worker_endpoint,
                 keep_breakglass_ssh: opts.keep_breakglass_ssh,
+                site: None,
             },
         )
         .await?;
@@ -2876,6 +2877,7 @@ mod tests {
             hostname: name.to_string(),
             role,
             state: ucloud_core::NodeState::Ready,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 1),
             wireguard_pubkey: String::new(),
             endpoint: None,
@@ -2912,6 +2914,7 @@ mod tests {
             hostname: name.to_string(),
             role: NodeRole::Worker,
             state,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
             wireguard_pubkey: String::new(),
             endpoint: None,

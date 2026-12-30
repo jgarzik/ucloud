@@ -253,6 +253,7 @@ impl OsDriver for UbuntuLtsDriver {
             arch,
             ucloud_version,
             etcd_version,
+            root_fs: None,
         }
     }
 

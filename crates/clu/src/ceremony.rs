@@ -1549,6 +1549,7 @@ async fn register_ha_controller_and_build_payload(
             &RegisterControllerRequest {
                 node_id: node_id.clone(),
                 hostname: hostname.to_string(),
+                site: None,
                 wireguard_ip: assigned_wg_ip,
                 wireguard_pubkey: csrs.wireguard_pubkey,
                 endpoint: Some(wg_endpoint),
@@ -2111,6 +2112,7 @@ mod tests {
             hostname: host.to_string(),
             role,
             state,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
             wireguard_pubkey: "PUB".to_string(),
             endpoint: None,

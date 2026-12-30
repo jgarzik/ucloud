@@ -123,6 +123,7 @@ pub enum Action {
     RevokeServiceCert { owner_username: String },
     ManageUsers,
     ManageUserQuotas,
+    ManageStorage,
     ManageNodes,
     SealClusterSsh,
     ApplyMaintenance { target_node_count: u16 },
@@ -218,6 +219,11 @@ pub fn authorize(
             Role::ClusterAdmin,
             "manage user resource quotas",
         ),
+        Action::ManageStorage => require_human_min_role(
+            caller,
+            Role::ClusterAdmin,
+            "manage cluster storage pools",
+        ),
         Action::ManageNodes => {
             require_min_role(caller, Role::ClusterAdmin, "manage nodes")
         }
@@ -239,19 +245,11 @@ pub fn authorize(
             Role::ClusterAdmin,
             "update manifest bootstrap cache",
         ),
-        Action::EnableHa | Action::UpdateGovernance => {
-            if caller.role == Role::OrgAdmin
-                && caller.kind == PrincipalKind::Human
-            {
-                Ok(())
-            } else {
-                Err(CoreError::Unauthorized(
-                    "HA and governance updates require human org-admin \
-                     approval (elevate via `clu sudo`)"
-                        .to_string(),
-                ))
-            }
-        }
+        Action::EnableHa | Action::UpdateGovernance => require_human_min_role(
+            caller,
+            Role::OrgAdmin,
+            "modify HA or governance policy",
+        ),
     }
 }
 
@@ -458,5 +456,9 @@ mod tests {
         let human_admin =
             caller("alice", PrincipalKind::Human, Role::OrgAdmin);
         assert!(authorize(&human_admin, &Action::UpdateGovernance).is_ok());
+        assert!(authorize(&human_admin, &Action::ManageStorage).is_ok());
+        assert!(authorize(&agent_admin, &Action::ManageStorage).is_err());
+        let dev = caller("alice", PrincipalKind::Human, Role::Developer);
+        assert!(authorize(&dev, &Action::ManageStorage).is_err());
     }
 }
