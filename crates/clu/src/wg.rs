@@ -281,20 +281,16 @@ fn resolve_route_conflicts(
     let uc_list: Vec<String> = uc_ifaces.into_iter().collect();
     let details = format_conflicts(&conflicts.iter().collect::<Vec<_>>());
 
-    let allow_replace = if replace {
-        true
-    } else if std::io::stdin().is_terminal() {
-        Confirm::new()
-            .with_prompt(format!(
-                "Route overlap with existing Ulti-cloud tunnel(s) ({details}). \
-                 Bring down {} and bring up `{own_iface}`?",
-                uc_list.join(", ")
-            ))
-            .default(false)
-            .interact()?
-    } else {
-        false
-    };
+    let allow_replace = replace
+        || (std::io::stdin().is_terminal()
+            && Confirm::new()
+                .with_prompt(format!(
+                    "Route overlap with existing Ulti-cloud tunnel(s) ({details}). \
+                     Bring down {} and bring up `{own_iface}`?",
+                    uc_list.join(", ")
+                ))
+                .default(false)
+                .interact()?);
 
     if !allow_replace {
         bail!(
