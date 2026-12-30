@@ -13,6 +13,22 @@ all trust.
 
 **Goals:**
 
+- **Single-server Linux experience at cluster scale:** Replicate familiar
+  single-server Linux administration (`ps`, `top`, `df`, `lsblk`, `lscpu`,
+  `kill`, `sudo`, `ulimit`, `apt-get`) across a fleet for a lights-out
+  24/7/365 experience. Users are unbounded by default — a sole user can
+  consume ~100% of available cluster CPU and RAM, while contention across
+  users is arbitrated via fair sharing and node system reservations, with
+  opt-in per-user caps (`clu user quota set`) for noisy neighbors or agents.
+- **Total node ownership:** Every joined VM or dedicated server is a
+  disposable cluster appliance. Cluster management owns 100% of host
+  resources — OS and non-OS, compute, memory, network, storage, and
+  bare-metal lifecycle — with blanket authority to reconfigure, reclaim, or
+  remove anything not mandated by the base host OS or installed cluster
+  services. Privileged `clud` owns host administration (`unattended-upgrades`
+  with coordinated reboots, deny-by-default `nftables`, WireGuard with
+  ML-KEM-1024 PSKs, `k3s`, rolling upgrades), while unprivileged `ucloud-ctl`
+  owns PKI, elevation leases, and governance.
 - **Secret-free host prep and local-Ansible bootstrap:** Provision Ubuntu LTS
   (24.04+) hosts with optional secret-free Stage 1 prep, then run embedded
   Stage 2 local-Ansible CSR ceremonies where private keys never cross the
@@ -28,15 +44,6 @@ all trust.
 - **Explicit single-node to HA progression:** Cluster 0 starts single-node
   even as workers join; a human `org-admin` flips a permanent one-way switch
   (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`.
-- **Total node ownership:** Every joined VM or dedicated server is a
-  disposable cluster appliance. Cluster management owns 100% of host
-  resources — OS and non-OS, compute, memory, network, storage, and
-  bare-metal lifecycle — with blanket authority to reconfigure, reclaim, or
-  remove anything not mandated by the base host OS or installed cluster
-  services. Privileged `clud` owns host administration (`unattended-upgrades`
-  with coordinated reboots, deny-by-default `nftables`, WireGuard with
-  ML-KEM-1024 PSKs, `k3s`, rolling upgrades), while unprivileged `ucloud-ctl`
-  owns PKI, elevation leases, and governance.
 - **Infrastructure independence:** No central SaaS provider, proprietary VPN
   coordinator, public DNS requirement, or blockchain dependency.
 

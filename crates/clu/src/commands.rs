@@ -536,6 +536,7 @@ pub async fn cmd_status(
         st.manifest_authoritative_rev, st.manifest_cache_rev
     );
     println!("Nodes:        {}/{} ready", st.ready_nodes, st.total_nodes);
+    print_status_capacity_and_quota(&st);
     println!("Principals:   {} active", st.total_principals);
     println!("Certificates: {} active", st.active_certs);
     println!(
@@ -562,6 +563,52 @@ pub async fn cmd_status(
     println!("SSH Policy:   {ssh_note}");
     warn_if_plaintext_backups_linger(&st.org_name);
     Ok(())
+}
+
+fn print_status_capacity_and_quota(st: &ClusterStatus) {
+    if st.total_cpu_cores > 0 || st.total_memory_bytes > 0 {
+        let ram = crate::format::format_bytes_binary(st.total_memory_bytes);
+        let storage = if st.total_storage_bytes > 0 {
+            let total =
+                crate::format::format_bytes_binary(st.total_storage_bytes);
+            if st.unclaimed_storage_bytes > 0 {
+                let free = crate::format::format_bytes_binary(
+                    st.unclaimed_storage_bytes,
+                );
+                format!(", {total} disk ({free} free)")
+            } else {
+                format!(", {total} disk")
+            }
+        } else {
+            String::new()
+        };
+        let gpu_label = if st.total_gpus == 1 { "GPU" } else { "GPUs" };
+        println!(
+            "Capacity:     {} vCPU, {ram} RAM{storage}, {} {gpu_label}",
+            st.total_cpu_cores, st.total_gpus
+        );
+    }
+    if let Some(q) = &st.default_user_quota {
+        match q.mode {
+            ucloud_core::UserQuotaMode::Unlimited => {
+                println!(
+                    "User Quota:   unlimited (fair-share; opt-in caps via `clu user quota set`)"
+                );
+            }
+            ucloud_core::UserQuotaMode::Auto => {
+                println!(
+                    "User Quota:   default {} CPU / {} RAM / {} pods (auto)",
+                    q.cpu_limits, q.memory_limits, q.max_pods
+                );
+            }
+            ucloud_core::UserQuotaMode::Fixed => {
+                println!(
+                    "User Quota:   default {} CPU / {} RAM / {} pods (fixed)",
+                    q.cpu_limits, q.memory_limits, q.max_pods
+                );
+            }
+        }
+    }
 }
 
 pub async fn cmd_cluster_seal(
@@ -1018,6 +1065,173 @@ pub async fn cmd_user_show(
     if let Some(max) = u.constraints.max_concurrent_nodes {
         println!("Max nodes:    {max}");
     }
+    if let Ok(q) = client
+        .get_json::<ucloud_api::UserQuotaResponse>(&format!(
+            "/v1/users/{}/quota",
+            u.username
+        ))
+        .await
+    {
+        print_user_quota_summary(&q);
+    }
+    Ok(())
+}
+
+fn format_quota_val(v: &str) -> &str {
+    if v.is_empty() {
+        "unlimited"
+    } else {
+        v
+    }
+}
+
+fn format_quota_pods(pods: u32) -> String {
+    if pods == 0 {
+        "unlimited".to_string()
+    } else {
+        pods.to_string()
+    }
+}
+
+fn print_user_quota_summary(q: &ucloud_api::UserQuotaResponse) {
+    if q.effective.is_unlimited() {
+        println!("Quota:        unlimited [cluster default, fair-share]");
+        return;
+    }
+    let source = if q.is_override {
+        "per-user override"
+    } else {
+        match q.effective.mode {
+            ucloud_core::UserQuotaMode::Unlimited => "cluster default",
+            ucloud_core::UserQuotaMode::Auto => "cluster default (auto)",
+            ucloud_core::UserQuotaMode::Fixed => "cluster default (fixed)",
+        }
+    };
+    println!(
+        "Quota:        CPU req={} / lim={}, RAM req={} / lim={}, pods={} [{source}]",
+        format_quota_val(&q.effective.cpu_requests),
+        format_quota_val(&q.effective.cpu_limits),
+        format_quota_val(&q.effective.memory_requests),
+        format_quota_val(&q.effective.memory_limits),
+        format_quota_pods(q.effective.max_pods)
+    );
+}
+
+pub async fn cmd_user_quota_show(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    username: Option<&str>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let default_user = ctx.meta.username.clone();
+    let target = username.unwrap_or(&default_user);
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let q: ucloud_api::UserQuotaResponse = client
+        .get_json(&format!("/v1/users/{target}/quota"))
+        .await?;
+    println!("User:            {} ({})", q.username, q.k8s_namespace);
+    println!(
+        "Source:          {}",
+        if q.is_override {
+            "per-user override"
+        } else {
+            "cluster default"
+        }
+    );
+    if q.effective.is_unlimited() {
+        println!("Limits:          unlimited (Linux fair-share default)");
+        return Ok(());
+    }
+    println!(
+        "CPU:             requests={}, limits={}",
+        format_quota_val(&q.effective.cpu_requests),
+        format_quota_val(&q.effective.cpu_limits)
+    );
+    println!(
+        "Memory:          requests={}, limits={}",
+        format_quota_val(&q.effective.memory_requests),
+        format_quota_val(&q.effective.memory_limits)
+    );
+    println!(
+        "Max Pods:        {}",
+        format_quota_pods(q.effective.max_pods)
+    );
+    if q.is_override {
+        if q.cluster_default.is_unlimited() {
+            println!("Cluster Default: unlimited (fair-share)");
+        } else {
+            println!(
+                "Cluster Default: {} CPU / {} RAM / {} pods",
+                q.cluster_default.cpu_limits,
+                q.cluster_default.memory_limits,
+                q.cluster_default.max_pods
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn cmd_user_quota_set(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    username: &str,
+    req: ucloud_api::SetUserQuotaRequest,
+) -> Result<()> {
+    if !req.reset
+        && req.cpu_requests.is_none()
+        && req.cpu_limits.is_none()
+        && req.memory_requests.is_none()
+        && req.memory_limits.is_none()
+        && req.max_pods.is_none()
+    {
+        bail!(
+            "specify at least one quota flag (`--cpu`, `--memory`, \
+             `--cpu-requests`, `--cpu-limits`, `--memory-requests`, \
+             `--memory-limits`, `--max-pods`)"
+        );
+    }
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
+    let resp: ucloud_api::UserQuotaResponse = client
+        .put_json(&format!("/v1/users/{username}/quota"), &req)
+        .await?;
+    if resp.is_override {
+        println!(
+            "Updated quota override for `{}` ({}): CPU req={} / lim={}, \
+             RAM req={} / lim={}, max_pods={}",
+            resp.username,
+            resp.k8s_namespace,
+            format_quota_val(&resp.effective.cpu_requests),
+            format_quota_val(&resp.effective.cpu_limits),
+            format_quota_val(&resp.effective.memory_requests),
+            format_quota_val(&resp.effective.memory_limits),
+            format_quota_pods(resp.effective.max_pods)
+        );
+    } else if resp.effective.is_unlimited() {
+        println!(
+            "Reset quota for `{}` ({}) to cluster default: unlimited (fair-share)",
+            resp.username, resp.k8s_namespace
+        );
+    } else {
+        println!(
+            "Reset quota for `{}` ({}) to cluster default: CPU req={} / lim={}, \
+             RAM req={} / lim={}, max_pods={}",
+            resp.username,
+            resp.k8s_namespace,
+            resp.effective.cpu_requests,
+            resp.effective.cpu_limits,
+            resp.effective.memory_requests,
+            resp.effective.memory_limits,
+            resp.effective.max_pods
+        );
+    }
+    if !resp.k8s_applied {
+        eprintln!(
+            "Warning: saved in Cluster 0, but Kubernetes ResourceQuota apply \
+             failed ({}); Cluster 0 will retry automatically.",
+            resp.k8s_error.as_deref().unwrap_or("k3s unreachable")
+        );
+    }
     Ok(())
 }
 
@@ -1381,6 +1595,7 @@ fn ensure_endpoint_port(raw: &str, wg_port: u16) -> String {
 pub async fn cmd_node_list(
     org: Option<&str>,
     endpoint: Option<String>,
+    include_all: bool,
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
@@ -1389,6 +1604,13 @@ pub async fn cmd_node_list(
         println!("No nodes registered.");
         return Ok(());
     }
+    let hidden_revoked = if include_all {
+        0
+    } else {
+        let before = nodes.len();
+        nodes.retain(|n| n.state != ucloud_core::NodeState::Revoked);
+        before - nodes.len()
+    };
     nodes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
     let rows: Vec<Vec<String>> = nodes
         .into_iter()
@@ -1400,6 +1622,7 @@ pub async fn cmd_node_list(
                 .map_or("-", crate::format::strip_endpoint_port)
                 .to_string();
             let hw = format_node_hw_summary(&n.capabilities);
+            let storage = format_node_storage_summary(&n.capabilities.disks);
             vec![
                 n.hostname,
                 format!("{:?}", n.role).to_lowercase(),
@@ -1407,6 +1630,7 @@ pub async fn cmd_node_list(
                 n.wireguard_ip.to_string(),
                 ep,
                 hw,
+                storage,
                 maint,
                 n.node_id.to_string(),
             ]
@@ -1420,47 +1644,106 @@ pub async fn cmd_node_list(
             "WG IP",
             "ENDPOINT",
             "HARDWARE",
+            "STORAGE",
             "MAINTENANCE",
             "ID",
         ],
         &rows,
     );
+    if hidden_revoked > 0 {
+        println!(
+            "({hidden_revoked} revoked node(s) hidden; pass `--all` to show)"
+        );
+    }
     Ok(())
+}
+
+/// Resolves a node by explicit `node_id` or hostname.
+///
+/// Exact `node_id` matches always succeed (including revoked records). For
+/// hostname lookups, non-revoked nodes are always preferred so a revoked
+/// historical record with the same hostname can never shadow a live node
+/// (#15). When only revoked record(s) match a hostname, returns an error
+/// instructing the caller to pass the explicit `node_id`.
+pub(crate) fn resolve_node_by_target<'a>(
+    nodes: &'a [NodeRecord],
+    target: &str,
+) -> Result<&'a NodeRecord> {
+    if let Some(exact_id) = nodes.iter().find(|n| n.node_id.as_str() == target)
+    {
+        return Ok(exact_id);
+    }
+    if let Some(active) = nodes.iter().find(|n| {
+        n.hostname == target && n.state != ucloud_core::NodeState::Revoked
+    }) {
+        return Ok(active);
+    }
+    let revoked_ids: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.hostname == target)
+        .map(|n| n.node_id.as_str())
+        .collect();
+    if !revoked_ids.is_empty() {
+        bail!(
+            "only revoked historical node record(s) match hostname `{target}` \
+             ({}); pass the explicit node ID to target a revoked record",
+            revoked_ids.join(", ")
+        );
+    }
+    bail!("node `{target}` not found (run `clu node list` to view nodes)")
 }
 
 pub async fn cmd_node_show(
     org: Option<&str>,
     endpoint: Option<String>,
     target: Option<&str>,
+    show_all: bool,
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    let mut nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
     if nodes.is_empty() {
         bail!("no nodes registered in cluster");
     }
-    let node = match target {
-        Some(q) => nodes
+    nodes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+
+    let selected: Vec<NodeRecord> = if show_all {
+        nodes
             .into_iter()
-            .find(|n| n.hostname == q || n.node_id.as_str() == q)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "node `{q}` not found (run `clu node list` to view nodes)"
-                )
-            })?,
-        None if nodes.len() == 1 => nodes.into_iter().next().unwrap(),
-        None => {
+            .filter(|n| n.state != ucloud_core::NodeState::Revoked)
+            .collect()
+    } else if let Some(q) = target {
+        vec![resolve_node_by_target(&nodes, q)?.clone()]
+    } else {
+        let active: Vec<NodeRecord> = nodes
+            .into_iter()
+            .filter(|n| n.state != ucloud_core::NodeState::Revoked)
+            .collect();
+        if active.len() == 1 {
+            active
+        } else {
             let names: Vec<String> =
-                nodes.iter().map(|n| n.hostname.clone()).collect();
+                active.iter().map(|n| n.hostname.clone()).collect();
             bail!(
-                "multiple nodes exist ({}); specify a node: `clu node show \
-                 <hostname-or-id>`",
+                "multiple active nodes exist ({}); run `clu node list` \
+                 for a summary, `clu node show <hostname-or-id>` for \
+                 one node, or `clu node show --all` for all nodes",
                 names.join(", ")
             );
         }
     };
 
     let now = chrono::Utc::now();
+    for (idx, node) in selected.iter().enumerate() {
+        if idx > 0 {
+            println!("\n------------------------------------------------------------");
+        }
+        print_node_detail(node, now);
+    }
+    Ok(())
+}
+
+fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
     let caps = &node.capabilities;
     println!("Node:          {} ({})", node.hostname, node.node_id);
     println!(
@@ -1512,7 +1795,7 @@ pub async fn cmd_node_show(
         crate::format::format_utc_ts(node.last_seen),
         crate::format::format_relative_age(node.last_seen, now)
     );
-    let maint = format_node_maintenance(&node);
+    let maint = format_node_maintenance(node);
     if node.reboot_required_pkgs.is_empty() {
         println!("Maintenance:   {maint}");
     } else {
@@ -1522,7 +1805,7 @@ pub async fn cmd_node_show(
         );
     }
     print_node_disks(&caps.disks);
-    Ok(())
+    print_node_gpus(&caps.gpus);
 }
 
 fn print_node_disks(disks: &[ucloud_core::DiskDevice]) {
@@ -1534,26 +1817,97 @@ fn print_node_disks(disks: &[ucloud_core::DiskDevice]) {
     let disk_rows: Vec<Vec<String>> = disks
         .iter()
         .map(|d| {
+            let role = if d.os_disk {
+                "os"
+            } else if d.mounted {
+                "mounted"
+            } else if d.media_type.is_none() {
+                "unknown"
+            } else if d.has_data {
+                "in-use"
+            } else {
+                "free"
+            };
+            let mounts = if d.mountpoints.is_empty() {
+                "-".to_string()
+            } else {
+                d.mountpoints.join(",")
+            };
             vec![
                 d.path.clone(),
                 crate::format::format_bytes_binary(d.size_bytes),
-                if d.rotational {
-                    "HDD".to_string()
-                } else {
-                    "SSD/NVMe".to_string()
-                },
-                if d.mounted {
-                    "yes".to_string()
-                } else {
-                    "no".to_string()
-                },
+                d.effective_media_type().to_string(),
+                role.to_string(),
+                mounts,
+                d.model.as_deref().unwrap_or("-").to_string(),
             ]
         })
         .collect();
     crate::format::print_table(
-        &["DEVICE", "SIZE", "TYPE", "MOUNTED"],
+        &["DEVICE", "SIZE", "TYPE", "ROLE", "MOUNTS", "MODEL"],
         &disk_rows,
     );
+}
+
+fn print_node_gpus(gpus: &[ucloud_core::GpuDevice]) {
+    if gpus.is_empty() {
+        return;
+    }
+    println!("\nGPUs:");
+    let rows: Vec<Vec<String>> = gpus
+        .iter()
+        .map(|g| {
+            let vram = g.vram_bytes.map_or_else(
+                || "-".to_string(),
+                crate::format::format_bytes_binary,
+            );
+            vec![
+                g.pci_address.clone(),
+                g.vendor.to_string(),
+                g.model.clone(),
+                vram,
+                g.driver.as_deref().unwrap_or("-").to_string(),
+                if g.compute_ready { "ready" } else { "unready" }.to_string(),
+            ]
+        })
+        .collect();
+    crate::format::print_table(
+        &["PCI", "VENDOR", "MODEL", "VRAM", "DRIVER", "COMPUTE"],
+        &rows,
+    );
+}
+
+fn format_node_storage_summary(disks: &[ucloud_core::DiskDevice]) -> String {
+    let mut by_media: std::collections::BTreeMap<&'static str, (usize, u64)> =
+        std::collections::BTreeMap::new();
+    for d in disks {
+        if d.size_bytes == 0 {
+            continue;
+        }
+        let label = match d.effective_media_type() {
+            ucloud_core::DiskMediaType::Nvme => "NVMe",
+            ucloud_core::DiskMediaType::Ssd => "SSD",
+            ucloud_core::DiskMediaType::Hdd => "HDD",
+        };
+        let entry = by_media.entry(label).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(d.size_bytes);
+    }
+    if by_media.is_empty() {
+        return "-".to_string();
+    }
+    let parts: Vec<String> = by_media
+        .into_iter()
+        .map(|(label, (cnt, total))| {
+            let sz = crate::format::format_bytes_binary(total);
+            if cnt > 1 {
+                format!("{cnt}x ({sz}) {label}")
+            } else {
+                format!("{sz} {label}")
+            }
+        })
+        .collect();
+    parts.join(" + ")
 }
 
 fn format_node_maintenance(n: &NodeRecord) -> String {
@@ -1573,8 +1927,13 @@ fn format_node_hw_summary(caps: &ucloud_core::NodeCapabilities) -> String {
         return "-".to_string();
     }
     let mem = crate::format::format_bytes_binary(caps.memory_bytes);
-    if caps.gpu_count > 0 {
-        format!("{}c / {mem} / {} GPU", caps.cpu_cores, caps.gpu_count)
+    let gpu_cnt = caps.effective_gpu_count();
+    if gpu_cnt > 0 {
+        let vendor = caps
+            .gpus
+            .first()
+            .map_or(String::new(), |g| format!("{} ", g.vendor));
+        format!("{}c / {mem} / {gpu_cnt} {vendor}GPU", caps.cpu_cores)
     } else {
         format!("{}c / {mem}", caps.cpu_cores)
     }
@@ -1585,8 +1944,13 @@ fn format_node_hw_detail(caps: &ucloud_core::NodeCapabilities) -> String {
         return "not yet reported".to_string();
     }
     let mem = crate::format::format_bytes_binary(caps.memory_bytes);
-    if caps.gpu_count > 0 {
-        format!("{} vCPU, {mem} RAM, {} GPU", caps.cpu_cores, caps.gpu_count)
+    let gpu_cnt = caps.effective_gpu_count();
+    if gpu_cnt > 0 {
+        let vendor = caps
+            .gpus
+            .first()
+            .map_or(String::new(), |g| format!("{} ", g.vendor));
+        format!("{} vCPU, {mem} RAM, {gpu_cnt} {vendor}GPU", caps.cpu_cores)
     } else {
         format!("{} vCPU, {mem} RAM", caps.cpu_cores)
     }
@@ -1605,11 +1969,7 @@ pub async fn cmd_node_reboot(
         target.to_string()
     } else {
         let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-        nodes
-            .into_iter()
-            .find(|n| n.hostname == target)
-            .map(|n| n.node_id.to_string())
-            .ok_or_else(|| anyhow::anyhow!("node `{target}` not found"))?
+        resolve_node_by_target(&nodes, target)?.node_id.to_string()
     };
     let resp: NodeRebootResponse = client
         .post_json(
@@ -1727,29 +2087,20 @@ pub async fn cmd_node_revoke(
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint.clone()).await?;
     let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-    if let Some(target) = nodes
-        .iter()
-        .find(|n| n.node_id.as_str() == node_ref || n.hostname == node_ref)
-    {
-        if target.role == NodeRole::Controller {
-            return crate::ceremony::cmd_controller_revoke(
-                org,
-                endpoint,
-                &target.node_id,
-                kit_path,
-                passphrase,
-                shares,
-            )
-            .await;
-        }
-        let resp: RevokeResponse = client
-            .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
-            .await?;
-        println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
-        return Ok(());
+    let target = resolve_node_by_target(&nodes, node_ref)?;
+    if target.role == NodeRole::Controller {
+        return crate::ceremony::cmd_controller_revoke(
+            org,
+            endpoint,
+            &target.node_id,
+            kit_path,
+            passphrase,
+            shares,
+        )
+        .await;
     }
     let resp: RevokeResponse = client
-        .post_empty(&format!("/v1/nodes/{node_ref}/revoke"))
+        .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
         .await?;
     println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
     Ok(())
@@ -2550,5 +2901,51 @@ mod tests {
             resolve_next_node_hostname(NodeRole::Controller, &nodes),
             "node2"
         );
+    }
+
+    #[test]
+    fn resolve_node_by_target_prefers_live_node_over_revoked_same_hostname() {
+        let now = chrono::Utc::now();
+        let make = |name: &str, state: ucloud_core::NodeState| NodeRecord {
+            node_id: ucloud_core::NodeId::new(),
+            cluster_id: ucloud_core::ClusterId::new(),
+            hostname: name.to_string(),
+            role: NodeRole::Worker,
+            state,
+            wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
+            wireguard_pubkey: String::new(),
+            endpoint: None,
+            capabilities: ucloud_core::NodeCapabilities::default(),
+            enrolled_at: now,
+            last_seen: now,
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
+        };
+        let old_revoked = make("worker-1", ucloud_core::NodeState::Revoked);
+        let live_rejoined = make("worker-1", ucloud_core::NodeState::Ready);
+        let old_id = old_revoked.node_id.clone();
+        let live_id = live_rejoined.node_id.clone();
+
+        // Older revoked record sits first in the list (UUIDv7 order); hostname
+        // lookup MUST resolve the live node, never the stale revoked record (#15).
+        let nodes = vec![old_revoked.clone(), live_rejoined];
+        assert_eq!(
+            resolve_node_by_target(&nodes, "worker-1").unwrap().node_id,
+            live_id
+        );
+        // Explicit node ID still resolves the historical revoked record.
+        assert_eq!(
+            resolve_node_by_target(&nodes, old_id.as_str())
+                .unwrap()
+                .node_id,
+            old_id
+        );
+        // When only revoked record(s) match a hostname, require explicit node ID.
+        let revoked_only = vec![old_revoked];
+        assert!(resolve_node_by_target(&revoked_only, "worker-1").is_err());
     }
 }

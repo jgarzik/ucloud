@@ -7,10 +7,11 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use tracing::{info, warn};
 use ucloud_core::{
-    validate_wg_endpoint, DiskDevice, MaintenancePolicy, NodeCapabilities,
-    NodeId, NodeRole, WireGuardPeer,
+    validate_wg_endpoint, DiskDevice, DiskMediaType, GpuDevice, GpuVendor,
+    MaintenancePolicy, NodeCapabilities, NodeId, NodeRole, WireGuardPeer,
 };
 
 /// Ephemeral path passed to `wg syncconf wg0 <path>`.
@@ -210,15 +211,18 @@ impl OsDriver for UbuntuLtsDriver {
         let ucloud_version = Some(read_ucloud_version());
         let arch = Some(deb_arch().to_string());
         let disks = discover_disks();
+        let gpus = discover_gpus();
+        let gpu_count = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
 
         NodeCapabilities {
             cpu_cores,
             memory_bytes,
-            gpu_count: 0,
+            gpu_count,
             os_pretty_name,
             kernel_version,
             k3s_version,
             disks,
+            gpus,
             arch,
             ucloud_version,
             etcd_version,
@@ -652,36 +656,509 @@ fn read_etcd_version() -> Option<String> {
     None
 }
 
+#[derive(Debug, Deserialize)]
+struct LsblkOutput {
+    #[serde(default)]
+    blockdevices: Vec<LsblkEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LsblkEntry {
+    name: String,
+    #[serde(default)]
+    size: Option<serde_json::Value>,
+    #[serde(default)]
+    rota: Option<serde_json::Value>,
+    #[serde(default)]
+    ro: Option<serde_json::Value>,
+    #[serde(default, rename = "type")]
+    dev_type: Option<String>,
+    #[serde(default)]
+    tran: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    fstype: Option<String>,
+    #[serde(default)]
+    pttype: Option<String>,
+    #[serde(default)]
+    mountpoint: Option<String>,
+    #[serde(default)]
+    mountpoints: Option<Vec<Option<String>>>,
+    #[serde(default)]
+    children: Vec<LsblkEntry>,
+}
+
+fn json_val_to_u64(v: Option<&serde_json::Value>) -> Option<u64> {
+    match v? {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_val_to_bool(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) != 0,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim(), "1" | "true" | "TRUE")
+        }
+        _ => false,
+    }
+}
+
+fn collect_mountpoints_recursive(
+    entry: &LsblkEntry,
+    out: &mut BTreeSet<String>,
+) {
+    if let Some(mp) = &entry.mountpoint {
+        let trimmed = mp.trim();
+        if !trimmed.is_empty() {
+            out.insert(trimmed.to_string());
+        }
+    }
+    if let Some(mps) = &entry.mountpoints {
+        for mp in mps.iter().flatten() {
+            let trimmed = mp.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_string());
+            }
+        }
+    }
+    for child in &entry.children {
+        collect_mountpoints_recursive(child, out);
+    }
+}
+
+fn is_os_mountpoint(mp: &str) -> bool {
+    matches!(
+        mp,
+        "/" | "/boot"
+            | "/boot/efi"
+            | "/usr"
+            | "/var"
+            | "/var/lib/ucloud"
+            | "/var/lib/rancher"
+            | "[SWAP]"
+    )
+}
+
+fn has_signatures_or_children(entry: &LsblkEntry) -> bool {
+    if !entry.children.is_empty() {
+        return true;
+    }
+    if entry
+        .fstype
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if entry
+        .pttype
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+fn sysfs_block_has_holders(name: &str) -> bool {
+    let holders = Path::new("/sys/block").join(name).join("holders");
+    std::fs::read_dir(holders).is_ok_and(|mut it| it.next().is_some())
+}
+
+#[cfg(test)]
+fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
+    parse_lsblk_json_with_holders(raw, false)
+}
+
+fn parse_lsblk_json_with_holders(
+    raw: &str,
+    check_sysfs_holders: bool,
+) -> Result<Vec<DiskDevice>> {
+    let parsed: LsblkOutput =
+        serde_json::from_str(raw).context("parsing lsblk JSON output")?;
+    let mut disks = Vec::new();
+    for entry in &parsed.blockdevices {
+        if entry.dev_type.as_deref() != Some("disk") {
+            continue;
+        }
+        // Skip read-only block devices (e.g. VirtIO cloud-init `cidata` /
+        // OpenStack `config-2` seed ISOs exposed as `type="disk", ro=true`).
+        if json_val_to_bool(entry.ro.as_ref()) {
+            continue;
+        }
+        if entry.name.starts_with("loop")
+            || entry.name.starts_with("sr")
+            || entry.name.starts_with("zram")
+            || entry.name.starts_with("ram")
+            || entry.name.starts_with("fd")
+        {
+            continue;
+        }
+        let Some(size_bytes) = json_val_to_u64(entry.size.as_ref()) else {
+            continue;
+        };
+        if size_bytes == 0 {
+            continue;
+        }
+        let rotational = json_val_to_bool(entry.rota.as_ref());
+        let tran = entry
+            .tran
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let media_type = if tran == "nvme" || entry.name.starts_with("nvme") {
+            DiskMediaType::Nvme
+        } else if rotational {
+            DiskMediaType::Hdd
+        } else {
+            DiskMediaType::Ssd
+        };
+        let model = entry
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut mp_set = BTreeSet::new();
+        collect_mountpoints_recursive(entry, &mut mp_set);
+        let mountpoints: Vec<String> = mp_set.into_iter().collect();
+        let mounted = !mountpoints.is_empty();
+        let os_disk = mountpoints.iter().any(|m| is_os_mountpoint(m));
+        let has_data = mounted
+            || has_signatures_or_children(entry)
+            || (check_sysfs_holders && sysfs_block_has_holders(&entry.name));
+        disks.push(DiskDevice {
+            path: format!("/dev/{}", entry.name),
+            size_bytes,
+            rotational,
+            mounted,
+            media_type: Some(media_type),
+            model,
+            mountpoints,
+            os_disk,
+            has_data,
+        });
+    }
+    disks.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(disks)
+}
+
 fn discover_disks() -> Vec<DiskDevice> {
-    let Ok(output) = Command::new("lsblk")
-        .args(["-b", "-d", "-n", "-o", "NAME,SIZE,ROTA,MOUNTPOINT"])
-        .output()
-    else {
+    let cols_modern =
+        "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,FSTYPE,PTTYPE,MOUNTPOINTS";
+    let cols_legacy =
+        "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,FSTYPE,PTTYPE,MOUNTPOINT";
+    let timeout = std::time::Duration::from_secs(5);
+    let output = run_cmd_with_timeout(
+        "lsblk",
+        &["-J", "-b", "-o", cols_modern],
+        timeout,
+    )
+    .or_else(|| {
+        run_cmd_with_timeout(
+            "lsblk",
+            &["-J", "-b", "-o", cols_legacy],
+            timeout,
+        )
+    });
+    let Some(stdout) = output else {
+        warn!("lsblk -J failed or timed out while discovering disks");
         return Vec::new();
     };
-    if !output.status.success() {
-        warn!("lsblk returned non-zero while discovering disks");
-        return Vec::new();
+    match parse_lsblk_json_with_holders(&stdout, true) {
+        Ok(disks) => disks,
+        Err(err) => {
+            warn!(error = %err, "failed to parse lsblk JSON");
+            Vec::new()
+        }
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let name = parts.next()?;
-            if name.starts_with("loop") || name.starts_with("sr") {
+}
+
+/// Discovers discrete and integrated compute GPUs from Linux PCI sysfs,
+/// excluding BMC and virtual display adapters (ASPEED, Matrox, QXL, Bochs,
+/// VMware, VirtualBox, Hyper-V, VirtIO).
+pub fn discover_gpus_from_sysfs(
+    pci_root: &Path,
+    dev_root: &Path,
+    probe_host_tools: bool,
+) -> Vec<GpuDevice> {
+    let Ok(entries) = std::fs::read_dir(pci_root) else {
+        return Vec::new();
+    };
+    let nvidia_meta = if probe_host_tools {
+        query_nvidia_smi_metadata()
+    } else {
+        BTreeMap::new()
+    };
+    let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+
+    let mut gpus = Vec::new();
+    for dev_dir in dirs {
+        let Some(pci_address) = dev_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        let Some(class_hex) = read_trimmed_lower(&dev_dir.join("class"))
+        else {
+            continue;
+        };
+        let Some(vendor_id) = read_trimmed_lower(&dev_dir.join("vendor"))
+        else {
+            continue;
+        };
+        if is_bmc_or_virtual_gpu_vendor(&vendor_id) {
+            continue;
+        }
+        let is_display_class = class_hex.starts_with("0x0300")
+            || class_hex.starts_with("0x0302")
+            || class_hex.starts_with("0x0380");
+        // AMD Instinct MI300-series accelerators report PCI class 0x1200
+        // (processing accelerator); accept 0x1200 for known GPU vendors (#14).
+        let is_known_gpu_vendor =
+            matches!(vendor_id.as_str(), "0x1002" | "0x10de" | "0x8086");
+        let is_gpu_accel =
+            class_hex.starts_with("0x1200") && is_known_gpu_vendor;
+        if !is_display_class && !is_gpu_accel {
+            continue;
+        }
+        let device_id = read_trimmed_lower(&dev_dir.join("device"))
+            .unwrap_or_else(|| "0x0000".to_string());
+        let vendor = match vendor_id.as_str() {
+            "0x1002" => GpuVendor::Amd,
+            "0x10de" => GpuVendor::Nvidia,
+            "0x8086" => GpuVendor::Intel,
+            _ => GpuVendor::Other,
+        };
+        let driver =
+            std::fs::read_link(dev_dir.join("driver"))
+                .ok()
+                .and_then(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToString::to_string)
+                });
+
+        let nv = nvidia_meta.get(&pci_address.to_ascii_lowercase());
+        let vram_bytes = read_u64_file(&dev_dir.join("mem_info_vram_total"))
+            .or_else(|| nv.and_then(|m| m.1));
+        let model = nv
+            .map(|m| m.0.clone())
+            .or_else(|| {
+                if probe_host_tools {
+                    query_lspci_model(&pci_address)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                format!("{vendor} PCI {vendor_id}:{device_id}")
+            });
+        let compute_ready = match vendor {
+            GpuVendor::Amd => {
+                dev_root.join("kfd").exists()
+                    && driver.as_deref() == Some("amdgpu")
+            }
+            GpuVendor::Nvidia => {
+                dev_root.join("nvidiactl").exists()
+                    || driver.as_deref() == Some("nvidia")
+            }
+            GpuVendor::Intel => {
+                dev_root.join("dri").exists()
+                    && matches!(driver.as_deref(), Some("i915" | "xe"))
+            }
+            GpuVendor::Other => driver.is_some(),
+        };
+
+        gpus.push(GpuDevice {
+            vendor,
+            model,
+            pci_address,
+            vendor_id,
+            device_id,
+            vram_bytes,
+            driver,
+            compute_ready,
+        });
+    }
+    gpus
+}
+
+fn discover_gpus() -> Vec<GpuDevice> {
+    const GPU_CACHE_TTL: std::time::Duration =
+        std::time::Duration::from_secs(300);
+    static GPU_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(std::time::Instant, Vec<GpuDevice>)>,
+    > = std::sync::OnceLock::new();
+
+    if let Some(cache) = GPU_CACHE.get() {
+        if let Ok(guard) = cache.lock() {
+            if guard.0.elapsed() < GPU_CACHE_TTL {
+                return guard.1.clone();
+            }
+        }
+    }
+    let fresh = discover_gpus_from_sysfs(
+        Path::new("/sys/bus/pci/devices"),
+        Path::new("/dev"),
+        true,
+    );
+    let now = std::time::Instant::now();
+    if let Some(cache) = GPU_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (now, fresh.clone());
+        }
+    } else {
+        let _ = GPU_CACHE.set(std::sync::Mutex::new((now, fresh.clone())));
+    }
+    fresh
+}
+
+/// Runs a host probe command with a hard wall-clock timeout, killing and
+/// reaping the child process if it stalls (e.g. a hung `nvidia-smi` when a
+/// GPU falls off the PCIe bus) so `clud` heartbeats never wedge (#6).
+fn run_cmd_with_timeout(
+    bin: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = reader.join().unwrap_or_default();
+                return status.success().then_some(text);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    warn!(
+                        bin,
+                        timeout_ms = timeout.as_millis(),
+                        "host probe timed out; killing child process"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
-            let size_bytes = parts.next()?.parse::<u64>().ok()?;
-            let rotational = parts.next()? == "1";
-            let mounted = parts.next().is_some();
-            Some(DiskDevice {
-                path: format!("/dev/{name}"),
-                size_bytes,
-                rotational,
-                mounted,
-            })
-        })
-        .collect()
+        }
+    }
+}
+
+fn is_bmc_or_virtual_gpu_vendor(vendor_id: &str) -> bool {
+    matches!(
+        vendor_id,
+        "0x1a03" // ASPEED BMC
+            | "0x102b" // Matrox BMC
+            | "0x1013" // Cirrus Logic
+            | "0x1234" // QEMU / Bochs VGA
+            | "0x1b36" // Red Hat QXL
+            | "0x15ad" // VMware SVGA
+            | "0x80ee" // VirtualBox
+            | "0x1414" // Microsoft Hyper-V
+            | "0x1af4" // VirtIO GPU
+    )
+}
+
+fn read_trimmed_lower(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn read_u64_file(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn query_lspci_model(pci_address: &str) -> Option<String> {
+    let line = run_cmd_with_timeout(
+        "lspci",
+        &["-s", pci_address, "-mm"],
+        std::time::Duration::from_secs(3),
+    )?;
+    // Format: 01:00.0 "VGA compatible controller" "AMD/ATI" "Navi 31 [Radeon RX 7900 XTX]" ...
+    let quoted: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+    quoted
+        .get(2)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn query_nvidia_smi_metadata() -> BTreeMap<String, (String, Option<u64>)> {
+    let mut map = BTreeMap::new();
+    let Some(stdout) = run_cmd_with_timeout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=pci.bus_id,name,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        std::time::Duration::from_secs(3),
+    ) else {
+        return map;
+    };
+    for line in stdout.lines() {
+        let mut parts = line.split(',').map(str::trim);
+        let Some(raw_bus) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let vram_mib = parts.next().and_then(|s| s.parse::<u64>().ok());
+        // nvidia-smi prints 8-hex-digit domain (`00000000:01:00.0`), while
+        // Linux sysfs uses 4 hex digits (`0000:01:00.0`).
+        let norm_bus = raw_bus
+            .to_ascii_lowercase()
+            .strip_prefix("0000")
+            .filter(|rest| rest.starts_with("0000:"))
+            .map_or_else(|| raw_bus.to_ascii_lowercase(), ToString::to_string);
+        map.insert(
+            norm_bus,
+            (name.to_string(), vram_mib.map(|m| m * 1024 * 1024)),
+        );
+    }
+    map
 }
 
 #[cfg(test)]
@@ -883,5 +1360,215 @@ mod tests {
             !wg_general_line.contains("10250"),
             "workstations on wg0 must not have general access to kubelet 10250: {wg_general_line}"
         );
+    }
+
+    #[test]
+    fn parse_lsblk_json_detects_mounted_os_raid_and_unclaimed_disks() {
+        let sample = r#"{
+            "blockdevices": [
+                {
+                    "name": "loop0",
+                    "size": 104857600,
+                    "rota": false,
+                    "type": "loop",
+                    "mountpoints": ["/snap/core22/1"]
+                },
+                {
+                    "name": "vdb",
+                    "size": 376832,
+                    "rota": false,
+                    "ro": true,
+                    "type": "disk",
+                    "mountpoints": [null]
+                },
+                {
+                    "name": "nvme0n1",
+                    "size": 1920383410176,
+                    "rota": false,
+                    "type": "disk",
+                    "tran": "nvme",
+                    "model": "SAMSUNG MZQL21T9HCJR",
+                    "mountpoints": [null],
+                    "children": [
+                        {
+                            "name": "nvme0n1p1",
+                            "size": 536870912,
+                            "type": "part",
+                            "mountpoints": ["/boot/efi"]
+                        },
+                        {
+                            "name": "nvme0n1p2",
+                            "size": 1919846000000,
+                            "type": "part",
+                            "mountpoints": [null],
+                            "children": [
+                                {
+                                    "name": "md2",
+                                    "size": 1919712000000,
+                                    "type": "raid1",
+                                    "mountpoints": ["/"]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "name": "nvme1n1",
+                    "size": 1920383410176,
+                    "rota": false,
+                    "type": "disk",
+                    "tran": "nvme",
+                    "model": "SAMSUNG MZQL21T9HCJR",
+                    "mountpoints": [null]
+                },
+                {
+                    "name": "sda",
+                    "size": 8001563222016,
+                    "rota": true,
+                    "type": "disk",
+                    "tran": "sata",
+                    "model": "ST8000NM000A",
+                    "mountpoints": [null]
+                }
+            ]
+        }"#;
+
+        let disks = parse_lsblk_json(sample).unwrap();
+        assert_eq!(disks.len(), 3);
+
+        let os_nvme = &disks[0];
+        assert_eq!(os_nvme.path, "/dev/nvme0n1");
+        assert_eq!(os_nvme.media_type, Some(DiskMediaType::Nvme));
+        assert_eq!(os_nvme.model.as_deref(), Some("SAMSUNG MZQL21T9HCJR"));
+        assert!(
+            os_nvme.mounted,
+            "child md2/efi mounts must mark parent mounted"
+        );
+        assert!(os_nvme.os_disk);
+        assert!(!os_nvme.is_unclaimed());
+        assert_eq!(os_nvme.mountpoints, vec!["/", "/boot/efi"]);
+
+        let free_nvme = &disks[1];
+        assert_eq!(free_nvme.path, "/dev/nvme1n1");
+        assert!(!free_nvme.mounted);
+        assert!(!free_nvme.os_disk);
+        assert!(!free_nvme.has_data);
+        assert!(free_nvme.is_unclaimed());
+
+        let free_hdd = &disks[2];
+        assert_eq!(free_hdd.path, "/dev/sda");
+        assert_eq!(free_hdd.media_type, Some(DiskMediaType::Hdd));
+        assert!(free_hdd.rotational);
+        assert!(free_hdd.is_unclaimed());
+    }
+
+    #[test]
+    fn parse_lsblk_json_marks_zfs_and_unmounted_partitioned_disks_in_use() {
+        let sample = r#"{
+            "blockdevices": [
+                {
+                    "name": "sdb",
+                    "size": 4000787030016,
+                    "rota": true,
+                    "type": "disk",
+                    "tran": "sata",
+                    "fstype": "zfs_member",
+                    "mountpoints": [null]
+                },
+                {
+                    "name": "sdc",
+                    "size": 2000398934016,
+                    "rota": false,
+                    "type": "disk",
+                    "tran": "sata",
+                    "pttype": "gpt",
+                    "mountpoints": [null],
+                    "children": [
+                        {"name": "sdc1", "size": 2000000000000, "type": "part", "fstype": "ext4", "mountpoints": [null]}
+                    ]
+                }
+            ]
+        }"#;
+        let disks = parse_lsblk_json(sample).unwrap();
+        assert_eq!(disks.len(), 2);
+        assert!(disks[0].has_data && !disks[0].is_unclaimed());
+        assert!(disks[1].has_data && !disks[1].is_unclaimed());
+    }
+
+    #[test]
+    fn discover_gpus_from_sysfs_filters_bmc_and_detects_amd_and_nvidia() {
+        let tmp = std::env::temp_dir()
+            .join(format!("ucloud-gpu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pci = tmp.join("pci");
+        let dev = tmp.join("dev");
+        let drivers = tmp.join("drivers");
+        std::fs::create_dir_all(pci.join("0000:01:00.0")).unwrap();
+        std::fs::create_dir_all(pci.join("0000:02:00.0")).unwrap();
+        std::fs::create_dir_all(pci.join("0000:03:00.0")).unwrap();
+        std::fs::create_dir_all(pci.join("0000:04:00.0")).unwrap();
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::create_dir_all(drivers.join("amdgpu")).unwrap();
+        std::fs::create_dir_all(drivers.join("nvidia")).unwrap();
+
+        // 01:00.0 = ASPEED BMC VGA (must be ignored)
+        std::fs::write(pci.join("0000:01:00.0/class"), "0x030000\n").unwrap();
+        std::fs::write(pci.join("0000:01:00.0/vendor"), "0x1a03\n").unwrap();
+        std::fs::write(pci.join("0000:01:00.0/device"), "0x2000\n").unwrap();
+
+        // 02:00.0 = AMD GPU with 24GiB VRAM and /dev/kfd compute node
+        std::fs::write(pci.join("0000:02:00.0/class"), "0x030000\n").unwrap();
+        std::fs::write(pci.join("0000:02:00.0/vendor"), "0x1002\n").unwrap();
+        std::fs::write(pci.join("0000:02:00.0/device"), "0x744c\n").unwrap();
+        std::fs::write(
+            pci.join("0000:02:00.0/mem_info_vram_total"),
+            "25769803776\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            drivers.join("amdgpu"),
+            pci.join("0000:02:00.0/driver"),
+        )
+        .unwrap();
+        std::fs::write(dev.join("kfd"), "").unwrap();
+
+        // 03:00.0 = Headless NVIDIA 3D controller (class 0x030200)
+        std::fs::write(pci.join("0000:03:00.0/class"), "0x030200\n").unwrap();
+        std::fs::write(pci.join("0000:03:00.0/vendor"), "0x10de\n").unwrap();
+        std::fs::write(pci.join("0000:03:00.0/device"), "0x2330\n").unwrap();
+        std::os::unix::fs::symlink(
+            drivers.join("nvidia"),
+            pci.join("0000:03:00.0/driver"),
+        )
+        .unwrap();
+
+        // 04:00.0 = AMD Instinct MI300X (PCI class 0x120000 processing accelerator)
+        std::fs::write(pci.join("0000:04:00.0/class"), "0x120000\n").unwrap();
+        std::fs::write(pci.join("0000:04:00.0/vendor"), "0x1002\n").unwrap();
+        std::fs::write(pci.join("0000:04:00.0/device"), "0x74a1\n").unwrap();
+        std::os::unix::fs::symlink(
+            drivers.join("amdgpu"),
+            pci.join("0000:04:00.0/driver"),
+        )
+        .unwrap();
+
+        let gpus = discover_gpus_from_sysfs(&pci, &dev, false);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0].vendor, GpuVendor::Amd);
+        assert_eq!(gpus[0].pci_address, "0000:02:00.0");
+        assert_eq!(gpus[0].vram_bytes, Some(25_769_803_776));
+        assert_eq!(gpus[0].driver.as_deref(), Some("amdgpu"));
+        assert!(gpus[0].compute_ready);
+
+        assert_eq!(gpus[1].vendor, GpuVendor::Nvidia);
+        assert_eq!(gpus[1].pci_address, "0000:03:00.0");
+        assert_eq!(gpus[1].driver.as_deref(), Some("nvidia"));
+        assert!(gpus[1].compute_ready);
+
+        assert_eq!(gpus[2].vendor, GpuVendor::Amd);
+        assert_eq!(gpus[2].pci_address, "0000:04:00.0");
+        assert!(gpus[2].compute_ready);
     }
 }

@@ -27,11 +27,9 @@ jobs:
       - name: Validate Python scripts and E2E harnesses
         run: |
           python3 -m py_compile scripts/build-deb.py
-          python3 -m py_compile tests/e2e/run_kvm_e2e.py
-          python3 -m py_compile tests/e2e/run_workstation_e2e.py
-          python3 -m py_compile tests/e2e/run_reboot_e2e.py
-          python3 -m py_compile tests/e2e/run_promote_e2e.py
-          python3 -m py_compile tests/e2e/run_upgrade_e2e.py
+          for script in tests/e2e/*.py; do
+            python3 -m py_compile "$script"
+          done
       - name: Lint Debian maintainer scripts
         run: |
           shellcheck packaging/debian/ucloud-node/postinst packaging/debian/ucloud-node/prerm
@@ -43,6 +41,15 @@ jobs:
             /tmp/ansible-lint-venv/bin/ansible-playbook --syntax-check "$pb"
           done
           /tmp/ansible-lint-venv/bin/ansible-lint ansible/playbooks/*.yml
+
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests natively on arm64
+        run: nice cargo test --workspace
 
   build-deb:
     runs-on: ubuntu-24.04

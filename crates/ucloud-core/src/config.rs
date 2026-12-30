@@ -271,10 +271,38 @@ fn parse_hhmm(raw: &str) -> Option<u32> {
     }
 }
 
+/// Strategy for computing cluster-wide default user namespace quotas.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UserQuotaMode {
+    /// Linux single-server fair-share default: no hard `ResourceQuota` wall
+    /// for users. A sole user can consume ~100% of available cluster CPU and
+    /// RAM (protected by node system reservations and fair-share scheduling
+    /// under contention). Admins may still apply opt-in per-user caps via
+    /// `clu sudo clu user quota set`.
+    #[default]
+    Unlimited,
+    /// Dynamically compute default caps from average non-revoked node
+    /// capacity (`avg_ram / 2`, `avg_cpu / 2`, floored at configured
+    /// minimums) with `requests == limits`.
+    Auto,
+    /// Enforce the exact static values configured in `UserQuotaDefaults`.
+    Fixed,
+}
+
 /// Default per-user Kubernetes resource quota applied to user namespaces.
+///
+/// When `[user_quotas]` is omitted on a fresh cluster, `Default::default()`
+/// sets `mode = Unlimited` (Linux single-server fair-share). When an existing
+/// v0.1.0 persisted config or explicit `[user_quotas]` table omits `mode`,
+/// deserialization defaults `mode` to `Fixed` so existing caps are never
+/// silently dropped on upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default = "UserQuotaDefaults::legacy_fixed_default")]
 pub struct UserQuotaDefaults {
+    pub mode: UserQuotaMode,
     pub cpu_requests: String,
     pub cpu_limits: String,
     pub memory_requests: String,
@@ -285,12 +313,219 @@ pub struct UserQuotaDefaults {
 impl Default for UserQuotaDefaults {
     fn default() -> Self {
         Self {
-            cpu_requests: "4".to_string(),
+            mode: UserQuotaMode::Unlimited,
+            cpu_requests: "8".to_string(),
             cpu_limits: "8".to_string(),
-            memory_requests: "8Gi".to_string(),
+            memory_requests: "16Gi".to_string(),
             memory_limits: "16Gi".to_string(),
             max_pods: 32,
         }
+    }
+}
+
+impl UserQuotaDefaults {
+    fn legacy_fixed_default() -> Self {
+        Self {
+            mode: UserQuotaMode::Fixed,
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when no hard `ResourceQuota` ceiling applies.
+    #[must_use]
+    pub fn is_unlimited(&self) -> bool {
+        self.mode == UserQuotaMode::Unlimited
+    }
+}
+
+/// Validates a positive Kubernetes CPU quantity (e.g. `8`, `500m`) and rejects
+/// memory suffixes, zero, quotes, or whitespace.
+pub fn validate_k8s_cpu_quantity(raw: &str) -> Result<(), CoreError> {
+    parse_k8s_cpu_millis(raw).map(|_| ()).ok_or_else(|| {
+        CoreError::InvalidConfig(format!(
+            "invalid Kubernetes CPU quantity `{raw}` \
+             (use positive cores or millicores, e.g. `4`, `500m`, `24`)"
+        ))
+    })
+}
+
+/// Validates a positive Kubernetes memory quantity (e.g. `256Mi`, `64Gi`,
+/// `1Ti`, `1000k`) using Kubernetes' exact SI/IEC suffixes (lowercase `k`,
+/// never `K`) and enforcing a minimum of `16Mi` so bare numbers like `96`
+/// (96 bytes) are rejected.
+pub fn validate_k8s_memory_quantity(raw: &str) -> Result<(), CoreError> {
+    const MIN_MEM_BYTES: u128 = 16 * 1024 * 1024;
+    let Some(bytes) = parse_k8s_memory_bytes(raw) else {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid Kubernetes memory quantity `{raw}` \
+             (use e.g. `256Mi`, `16Gi`, `96Gi`, `1Ti`; note lowercase `k`)"
+        )));
+    };
+    if bytes < MIN_MEM_BYTES {
+        return Err(CoreError::InvalidConfig(format!(
+            "Kubernetes memory quantity `{raw}` is below the 16Mi minimum \
+             (did you omit a unit like `Mi` or `Gi`?)"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses a positive Kubernetes CPU quantity into millicores (`1` -> `1000`,
+/// `500m` -> `500`).
+#[must_use]
+pub fn parse_k8s_cpu_millis(raw: &str) -> Option<u64> {
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
+    if let Some(millis_str) = raw.strip_suffix('m') {
+        if millis_str.is_empty()
+            || !millis_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let m: u64 = millis_str.parse().ok()?;
+        (m > 0).then_some(m)
+    } else if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let cores: u64 = raw.parse().ok()?;
+        if cores == 0 {
+            return None;
+        }
+        cores.checked_mul(1000)
+    } else {
+        None
+    }
+}
+
+/// Parses a Kubernetes CPU quantity (e.g. `8`, `2500m`) into whole vCPUs
+/// (rounded up when non-zero).
+#[must_use]
+pub fn parse_k8s_cpu_cores(raw: &str) -> Option<u64> {
+    let millis = parse_k8s_cpu_millis(raw)?;
+    Some(millis.div_ceil(1000).max(1))
+}
+
+/// Parses a positive Kubernetes memory quantity into bytes. Rejects `m`
+/// (millicores) and uppercase `K` (invalid in Kubernetes; SI kilo is `k`).
+#[must_use]
+pub fn parse_k8s_memory_bytes(raw: &str) -> Option<u128> {
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
+    let digit_end =
+        raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let val: u64 = raw[..digit_end].parse().ok()?;
+    if val == 0 {
+        return None;
+    }
+    let mult: u128 = match &raw[digit_end..] {
+        "" => 1,
+        "Ki" => 1024,
+        "Mi" => 1024 * 1024,
+        "Gi" => 1024 * 1024 * 1024,
+        "Ti" => 1024 * 1024 * 1024 * 1024,
+        "Pi" => 1024 * 1024 * 1024 * 1024 * 1024,
+        "k" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        "P" => 1_000_000_000_000_000,
+        _ => return None,
+    };
+    u128::from(val).checked_mul(mult)
+}
+
+/// Parses a Kubernetes memory quantity (e.g. `16Gi`, `4096Mi`) into GiB
+/// (rounded up when non-zero).
+#[must_use]
+pub fn parse_k8s_memory_gib(raw: &str) -> Option<u64> {
+    const GIB: u128 = 1024 * 1024 * 1024;
+    let bytes = parse_k8s_memory_bytes(raw)?;
+    let gib = bytes.div_ceil(GIB).max(1);
+    u64::try_from(gib).ok()
+}
+
+fn validate_user_quotas(q: &UserQuotaDefaults) -> Result<(), CoreError> {
+    if q.is_unlimited() {
+        return Ok(());
+    }
+    if !q.cpu_requests.is_empty() {
+        validate_k8s_cpu_quantity(&q.cpu_requests)?;
+    }
+    if !q.cpu_limits.is_empty() {
+        validate_k8s_cpu_quantity(&q.cpu_limits)?;
+    }
+    if !q.memory_requests.is_empty() {
+        validate_k8s_memory_quantity(&q.memory_requests)?;
+    }
+    if !q.memory_limits.is_empty() {
+        validate_k8s_memory_quantity(&q.memory_limits)?;
+    }
+    Ok(())
+}
+
+/// Computes the effective cluster default user quota from non-revoked cluster
+/// nodes.
+///
+/// In `UserQuotaMode::Unlimited` (default) or `UserQuotaMode::Fixed`, returns
+/// `floor` unchanged. In `UserQuotaMode::Auto`, averages CPU and RAM across
+/// all non-revoked nodes with reported capabilities (stable across transient
+/// reboots), halves the average, floors at `max(8 CPU, floor.cpu_limits)` and
+/// `max(16Gi, floor.memory_limits)`, and sets `requests == limits`.
+#[must_use]
+pub fn compute_auto_user_quotas(
+    nodes: &[crate::NodeRecord],
+    floor: &UserQuotaDefaults,
+) -> UserQuotaDefaults {
+    const GIB: u128 = 1024 * 1024 * 1024;
+    if floor.mode != UserQuotaMode::Auto {
+        return floor.clone();
+    }
+
+    let floor_cpu = parse_k8s_cpu_cores(&floor.cpu_limits).unwrap_or(8).max(8);
+    let floor_mem_gib = parse_k8s_memory_gib(&floor.memory_limits)
+        .unwrap_or(16)
+        .max(16);
+
+    let mut cpu_sum: u64 = 0;
+    let mut cpu_nodes: u64 = 0;
+    let mut mem_sum: u128 = 0;
+    let mut mem_nodes: u128 = 0;
+
+    for node in nodes {
+        if node.state == crate::NodeState::Revoked {
+            continue;
+        }
+        if node.capabilities.cpu_cores > 0 {
+            cpu_sum =
+                cpu_sum.saturating_add(u64::from(node.capabilities.cpu_cores));
+            cpu_nodes += 1;
+        }
+        if node.capabilities.memory_bytes > 0 {
+            mem_sum = mem_sum
+                .saturating_add(u128::from(node.capabilities.memory_bytes));
+            mem_nodes += 1;
+        }
+    }
+
+    let avg_half_cpu = cpu_sum.checked_div(cpu_nodes).map_or(0, |avg| avg / 2);
+    let avg_half_mem_gib = mem_sum.checked_div(mem_nodes).map_or(0, |avg| {
+        let avg_gib = avg / GIB;
+        u64::try_from(avg_gib / 2).unwrap_or(u64::MAX)
+    });
+
+    let target_cpu = avg_half_cpu.max(floor_cpu);
+    let target_mem_gib = avg_half_mem_gib.max(floor_mem_gib);
+
+    UserQuotaDefaults {
+        mode: UserQuotaMode::Auto,
+        cpu_requests: target_cpu.to_string(),
+        cpu_limits: target_cpu.to_string(),
+        memory_requests: format!("{target_mem_gib}Gi"),
+        memory_limits: format!("{target_mem_gib}Gi"),
+        max_pods: floor.max_pods.max(32),
     }
 }
 
@@ -429,6 +664,7 @@ impl ClusterConfig {
         validate_cidrs(&self.network)?;
         validate_pki_policy(&self.pki)?;
         validate_maintenance_policy(&self.maintenance)?;
+        validate_user_quotas(&self.user_quotas)?;
         Ok(())
     }
 
@@ -582,6 +818,7 @@ fn reject_unknown_toml_keys(val: &toml::Value) -> Result<(), CoreError> {
         "auto_enable_distributed_min_nodes",
     ];
     const QUOTA_KEYS: &[&str] = &[
+        "mode",
         "cpu_requests",
         "cpu_limits",
         "memory_requests",

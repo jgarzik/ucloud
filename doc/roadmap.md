@@ -7,17 +7,20 @@ Open milestones and planned phases.
 - Automatic activation of Longhorn (distributed block and RWX shared
   filesystem) and Garage or SeaweedFS (S3-compatible object storage) once
   two or more storage-eligible nodes join.
-- Automated discovery, wiping/formatting, and claiming of non-OS-root block
-  devices under the total node ownership contract, paired with `clud` GPU
-  and NVMe labels and taints for capability-aware scheduling.
+- Automated wiping, formatting, and claiming of unclaimed non-OS-root block
+  devices under the total node ownership contract, plus automatic AMD/NVIDIA
+  Kubernetes GPU device plugin deployment and optional GPU node taints
+  building on `clud` storage/GPU discovery and `ucloud.io/*` node labels.
 - Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
   in Global Manifest recovery metadata.
 
 ## Phase 3: Linux-inspired workload UX and autonomous host lifecycle
 
-- Cluster-wide user workload commands in `clu` abstracting Kubernetes
-  complexity (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
-  `clu df`, `clu ulimit`, `clu service`).
+- Cluster-wide user workload commands in `clu` replicating single-server
+  Linux ergonomics (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
+  `clu df`, `clu ulimit`, `clu service`), plus cluster-wide fair-share
+  queueing (Kueue `FairSharing`) and `PriorityClass` tiers for multi-user
+  batch and GPU contention.
 - Kubernetes `exec` credential plugin (`clu kube-credential`) so bare
   `kubectl` dynamically honors active per-terminal `clu sudo` leases without
   modifying `~/.kube/config`.

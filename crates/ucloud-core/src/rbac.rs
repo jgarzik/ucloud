@@ -122,6 +122,7 @@ pub enum Action {
     IssueServiceCert { dns_names: Vec<String> },
     RevokeServiceCert { owner_username: String },
     ManageUsers,
+    ManageUserQuotas,
     ManageNodes,
     SealClusterSsh,
     ApplyMaintenance { target_node_count: u16 },
@@ -212,6 +213,11 @@ pub fn authorize(
         Action::ManageUsers => {
             require_human_min_role(caller, Role::OrgAdmin, "manage users")
         }
+        Action::ManageUserQuotas => require_human_min_role(
+            caller,
+            Role::ClusterAdmin,
+            "manage user resource quotas",
+        ),
         Action::ManageNodes => {
             require_min_role(caller, Role::ClusterAdmin, "manage nodes")
         }

@@ -1184,14 +1184,8 @@ fn select_ha_promotion_targets(
             if trimmed.is_empty() {
                 continue;
             }
-            let node = all_nodes
-                .iter()
-                .find(|n| {
-                    n.hostname == trimmed || n.node_id.as_str() == trimmed
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!("node `{trimmed}` not found in Cluster 0")
-                })?;
+            let node =
+                crate::commands::resolve_node_by_target(all_nodes, trimmed)?;
             if node.state == NodeState::Revoked {
                 bail!("node `{}` is revoked", node.hostname);
             }
@@ -1261,13 +1255,11 @@ async fn promote_worker_zero_ssh(
     target_ref: &str,
 ) -> Result<()> {
     let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-    let node = nodes
-        .iter()
-        .find(|n| n.hostname == target_ref || n.node_id.as_str() == target_ref)
-        .ok_or_else(|| {
-            anyhow::anyhow!("node `{target_ref}` not found in Cluster 0")
-        })?
-        .clone();
+    let node =
+        crate::commands::resolve_node_by_target(&nodes, target_ref)?.clone();
+    if node.state == NodeState::Revoked {
+        bail!("node `{}` ({}) is revoked", node.hostname, node.node_id);
+    }
 
     if node.role == NodeRole::Controller && node.state == NodeState::Ready {
         println!(

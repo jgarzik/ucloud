@@ -467,6 +467,37 @@ pub fn ensure_k3s_binary() -> Result<()> {
 }
 
 /// Renders the `k3s.service` systemd unit for a primary (`--cluster-init`) or
+/// Path for the k3s config drop-in enforcing node survival reservations and
+/// eviction thresholds on both fresh installs and upgraded v0.1.0 nodes (#2, #12).
+pub const K3S_RESERVATIONS_DROPIN_PATH: &str =
+    "/etc/rancher/k3s/config.yaml.d/10-ucloud-reservations.yaml";
+
+/// Renders the k3s `config.yaml.d` drop-in reserving host/control-plane CPU,
+/// RAM, and disk headroom and preserving `imagefs` + `nodefs` eviction gates.
+#[must_use]
+pub fn render_k3s_reservations_config() -> &'static str {
+    concat!(
+        "# Managed by Ulti-cloud clud. Protects host/control-plane daemons under full load.\n",
+        "kubelet-arg:\n",
+        "  - \"kube-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi\"\n",
+        "  - \"system-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi\"\n",
+        "  - \"eviction-hard=memory.available<150Mi,nodefs.available<5%,imagefs.available<5%,nodefs.inodesFree<5%\"\n",
+    )
+}
+
+/// Ensures `/etc/rancher/k3s/config.yaml.d/10-ucloud-reservations.yaml` is
+/// present and up to date. Returns `Ok(true)` when the file was created or
+/// modified so callers (e.g. rolling upgrade) know whether to restart k3s.
+pub fn ensure_k3s_reservations_config() -> Result<bool> {
+    let path = Path::new(K3S_RESERVATIONS_DROPIN_PATH);
+    let desired = render_k3s_reservations_config();
+    if std::fs::read_to_string(path).ok().as_deref() == Some(desired) {
+        return Ok(false);
+    }
+    write_file_mode(path, desired, 0o644)?;
+    Ok(true)
+}
+
 /// secondary HA (`--server <url>`) controller. Tokens are read strictly from
 /// `0600` `/etc/rancher/k3s/k3s.env`, never placed on command-line argv.
 pub fn render_k3s_server_unit(
@@ -612,6 +643,7 @@ fn install_k3s_server_inner(
 ) -> Result<()> {
     ensure_k3s_binary()?;
     std::fs::create_dir_all("/etc/rancher/k3s")?;
+    ensure_k3s_reservations_config()?;
     write_k3s_server_env(token, agent_token)?;
     let unit = render_k3s_server_unit(
         wg_ip,
@@ -646,6 +678,7 @@ pub fn install_k3s_agent(
 ) -> Result<()> {
     ensure_k3s_binary()?;
     std::fs::create_dir_all("/etc/rancher/k3s")?;
+    ensure_k3s_reservations_config()?;
     let env = format!("K3S_URL={server_url}\nK3S_TOKEN={agent_token}\n");
     write_file_mode(Path::new("/etc/rancher/k3s/k3s-agent.env"), &env, 0o600)?;
     let unit = render_k3s_agent_unit(wg_ip);
@@ -1083,6 +1116,14 @@ mod tests {
         assert!(srv.contains("--cluster-init"));
         assert!(srv.contains("wg-quick@wg0.service"));
         assert!(!srv.contains("K3S_TOKEN"));
+
+        let res_cfg = render_k3s_reservations_config();
+        assert!(res_cfg.contains("kube-reserved="));
+        assert!(res_cfg.contains("system-reserved="));
+        assert!(res_cfg.contains("memory.available<150Mi"));
+        assert!(res_cfg.contains("nodefs.available<5%"));
+        assert!(res_cfg.contains("imagefs.available<5%"));
+        assert!(res_cfg.contains("nodefs.inodesFree<5%"));
 
         let agent = render_k3s_agent_unit(Ipv4Addr::new(10, 90, 0, 2));
         assert!(

@@ -52,6 +52,7 @@ nice python3 tests/e2e/run_workstation_e2e.py
 nice python3 tests/e2e/run_reboot_e2e.py
 nice python3 tests/e2e/run_promote_e2e.py
 nice python3 tests/e2e/run_upgrade_e2e.py
+nice python3 tests/e2e/run_hardware_quota_e2e.py
 ```
 
 - `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
@@ -68,6 +69,10 @@ nice python3 tests/e2e/run_upgrade_e2e.py
 - `run_upgrade_e2e.py`: proves Day-1 `.deb` install, zero-SSH rolling
   `ucloud-node` `.deb` upgrades, broken-package auto-rollback + circuit
   breaker, and pinned `k3s`/`ucloud-etcd` rolling upgrades.
+- `run_hardware_quota_e2e.py`: proves real `lsblk -J` OS vs. unclaimed raw
+  disk discovery (filtering read-only cloud-init ISOs), QEMU virtual VGA
+  filtering, live `ucloud.io/*` `k3s` node labeling, and live `k3s`
+  `ResourceQuota` admission enforcement via `clu user quota set|reset`.
 
 ## Workspace structure
 

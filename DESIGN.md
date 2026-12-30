@@ -58,6 +58,39 @@ co-tenancy:
   formatting, and bare-metal firmware updates (`fwupd`) are tracked in
   [doc/roadmap.md](doc/roadmap.md).
 
+### Single-server Linux experience at cluster scale
+
+Ulti-cloud's second foundational pillar is replicating familiar single-server
+Linux administration across a multi-node fleet for a lights-out 24/7/365
+operating model. Most administrators, users, and AI agents already know single
+Linux hosts — `ps` lists processes, `df` and `lsblk` guide storage planning,
+`lscpu` / `/proc/cpuinfo` expose hardware, `kill` terminates runaways, `sudo`
+elevates temporarily, `ulimit` sets optional caps, and `apt-get` /
+`unattended-upgrades` keep long-running services patched. Ulti-cloud mirrors
+that mental model cluster-wide:
+
+- **Unbounded users by default:** On a single Linux server, a user can run
+  arbitrary workloads and — when alone on the machine — consume nearly 100% of
+  available CPU and RAM without asking an admin to raise an artificial quota.
+  By default (`[user_quotas].mode = "unlimited"`), Ulti-cloud creates no hard
+  `ResourceQuota` wall and no hard `LimitRange` CPU/RAM ceiling on user
+  namespaces.
+- **Neutral traffic cop under contention:** Every node reserves headroom for
+  control-plane and OS survival (`k3s` `kube-reserved`, `system-reserved`, and
+  `eviction-hard`, analogous to `system.slice` and `OOMScoreAdjust`). User
+  containers receive light default `requests` so Linux CFS (`cpu.weight`)
+  shares CPU fairly when multiple users contend, while bursting to 100% when
+  cores are idle, and `kubelet` QoS eviction protects Guaranteed/Burstable
+  workloads under memory pressure.
+- **Opt-in `ulimit`-style guardrails:** Hard caps remain available where they
+  belong — noisy neighbors, guest accounts, autonomous AI agents, or strict
+  multi-tenant orgs — via `clu sudo clu user quota set|reset` (or opt-in
+  cluster-wide `[user_quotas].mode = "auto"` / `"fixed"`).
+- **Lights-out fleet operations:** Hardware inventory (`clu status`,
+  `clu node list`, `clu node show`), `ucloud.io/*` capability labels,
+  quorum-safe coordinated OS patching/reboots, and zero-SSH rolling software
+  upgrades eliminate routine per-host babysitting.
+
 ## System topology
 
 Privilege separation splits host OS ownership (`clud`) from CA, elevation,

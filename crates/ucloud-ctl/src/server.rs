@@ -33,21 +33,23 @@ use ucloud_api::{
     RegisterControllerResponse, RegisterWgDeviceRequest,
     RegisterWgDeviceResponse, ResumeMaintenanceRequest,
     RevokeControllerRequest, RevokeResponse, SealClusterSshRequest,
-    UnsealClusterSshRequest, UpdateManifestRequest, UserEnrollRequest,
-    UserEnrollResponse, DEFAULT_ELEVATION_SHELL_TTL_SECS,
-    DEFAULT_SSH_UNSEAL_TTL_SECS, MAX_ELEVATION_TTL_SECS,
-    MAX_SSH_UNSEAL_TTL_SECS,
+    SetUserQuotaRequest, UnsealClusterSshRequest, UpdateManifestRequest,
+    UserEnrollRequest, UserEnrollResponse, UserQuotaResponse,
+    DEFAULT_ELEVATION_SHELL_TTL_SECS, DEFAULT_SSH_UNSEAL_TTL_SECS,
+    MAX_ELEVATION_TTL_SECS, MAX_SSH_UNSEAL_TTL_SECS,
 };
 use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
 };
 use ucloud_core::{
-    authorize, validate_dns_label, validate_wg_endpoint, Action,
-    CallerIdentity, ClusterSshPolicy, ClusterStatus, ElevationFactorKind,
-    ElevationLeaseRecord, EnrollmentTokenRecord, HaMode, IssuedCertRecord,
-    MaintenanceState, NodeCapabilities, NodeId, NodeRecord, NodeRole,
-    NodeState, NodeStatusRecord, PolicyConstraints, PrincipalId,
-    PrincipalKind, PrincipalRecord, Role, TokenPurpose, WgDeviceRecord,
+    authorize, compute_auto_user_quotas, validate_dns_label,
+    validate_k8s_cpu_quantity, validate_k8s_memory_quantity,
+    validate_wg_endpoint, Action, CallerIdentity, ClusterSshPolicy,
+    ClusterStatus, ElevationFactorKind, ElevationLeaseRecord,
+    EnrollmentTokenRecord, HaMode, IssuedCertRecord, MaintenanceState,
+    NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
+    NodeStatusRecord, PolicyConstraints, PrincipalId, PrincipalKind,
+    PrincipalRecord, Role, TokenPurpose, UserQuotaMode, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -119,6 +121,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/users", get(list_users).post(create_user))
         .route("/v1/users/{username}/invite", post(reinvite_user))
         .route("/v1/users/{username}/revoke", post(revoke_user))
+        .route(
+            "/v1/users/{username}/quota",
+            get(get_user_quota).put(set_user_quota),
+        )
         .route(
             "/v1/wg/devices",
             get(list_wg_devices).post(register_wg_device),
@@ -732,6 +738,32 @@ async fn get_status(
         .ssh_unsealed_until
         .filter(|until| manifest.bootstrap_cache.ssh_sealed && *until > now);
 
+    let mut total_cpu_cores: u64 = 0;
+    let mut total_memory_bytes: u64 = 0;
+    let mut total_storage_bytes: u64 = 0;
+    let mut unclaimed_storage_bytes: u64 = 0;
+    let mut total_gpus: u32 = 0;
+    for n in nodes.iter().filter(|n| n.state != NodeState::Revoked) {
+        total_cpu_cores = total_cpu_cores
+            .saturating_add(u64::from(n.capabilities.cpu_cores));
+        total_memory_bytes =
+            total_memory_bytes.saturating_add(n.capabilities.memory_bytes);
+        total_gpus =
+            total_gpus.saturating_add(n.capabilities.effective_gpu_count());
+        for d in &n.capabilities.disks {
+            total_storage_bytes =
+                total_storage_bytes.saturating_add(d.size_bytes);
+            if d.is_unclaimed() {
+                unclaimed_storage_bytes =
+                    unclaimed_storage_bytes.saturating_add(d.size_bytes);
+            }
+        }
+    }
+    let default_user_quota = Some(compute_auto_user_quotas(
+        &nodes,
+        &state.config().user_quotas,
+    ));
+
     Ok(Json(ClusterStatus {
         org_id: manifest.authoritative.org_id,
         org_name: manifest.authoritative.org_name,
@@ -750,6 +782,12 @@ async fn get_status(
         cert_manager_ready,
         ssh_sealed: manifest.bootstrap_cache.ssh_sealed,
         ssh_unsealed_until,
+        total_cpu_cores,
+        total_memory_bytes,
+        total_storage_bytes,
+        unclaimed_storage_bytes,
+        total_gpus,
+        default_user_quota,
     }))
 }
 
@@ -1288,6 +1326,7 @@ async fn create_user(
         revoked: false,
         created_at: Utc::now(),
         revoked_at: None,
+        quota_override: None,
     };
     put_json(state.store(), &key, &principal).await?;
 
@@ -1307,12 +1346,18 @@ async fn create_user(
     put_json(state.store(), &format!("/ucloud/tokens/{hash}"), &token_rec)
         .await?;
 
-    reconcile_user_namespace(
+    let (effective_quota, _, _) =
+        state.effective_quota_for_principal(&principal).await?;
+    if reconcile_user_namespace(
         state.kubeconfig(),
         &principal,
-        &state.config().user_quotas,
+        &effective_quota,
     )
-    .await;
+    .await
+    .is_err()
+    {
+        state.mark_quota_user_dirty(&principal.username).await;
+    }
 
     let manifest = state.current_manifest().await?;
     let invite = UserInviteBundle {
@@ -1329,6 +1374,173 @@ async fn create_user(
         principal,
         invite,
         invite_compact,
+    }))
+}
+
+async fn get_user_quota(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(username): Path<String>,
+) -> Result<Json<UserQuotaResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadStatus)?;
+
+    let principal: PrincipalRecord =
+        get_json(state.store(), &format!("/ucloud/principals/{username}"))
+            .await?
+            .ok_or_else(|| CtlError::NotFound(format!("user `{username}`")))?;
+    let (effective, is_override, cluster_default) =
+        state.effective_quota_for_principal(&principal).await?;
+    Ok(Json(UserQuotaResponse {
+        username: principal.username,
+        k8s_namespace: principal.k8s_namespace,
+        effective,
+        is_override,
+        cluster_default,
+        k8s_applied: true,
+        k8s_error: None,
+    }))
+}
+
+fn build_updated_user_quota(
+    existing: Option<&ucloud_core::UserQuotaDefaults>,
+    cluster_default: &ucloud_core::UserQuotaDefaults,
+    req: SetUserQuotaRequest,
+) -> Result<Option<ucloud_core::UserQuotaDefaults>, CtlError> {
+    if req.reset {
+        return Ok(None);
+    }
+    let has_any = req.cpu_requests.is_some()
+        || req.cpu_limits.is_some()
+        || req.memory_requests.is_some()
+        || req.memory_limits.is_some()
+        || req.max_pods.is_some();
+    if !has_any {
+        return Err(CtlError::BadRequest(
+            "specify at least one quota field or `reset: true`".into(),
+        ));
+    }
+    let mut next = existing.cloned().unwrap_or_else(|| {
+        if cluster_default.is_unlimited() {
+            // Starting an opt-in cap on an unlimited cluster only constrains
+            // the specific resources the admin explicitly passes.
+            ucloud_core::UserQuotaDefaults {
+                mode: UserQuotaMode::Fixed,
+                cpu_requests: String::new(),
+                cpu_limits: String::new(),
+                memory_requests: String::new(),
+                memory_limits: String::new(),
+                max_pods: 0,
+            }
+        } else {
+            cluster_default.clone()
+        }
+    });
+    next.mode = UserQuotaMode::Fixed;
+    if let Some(v) = req.cpu_requests {
+        validate_k8s_cpu_quantity(&v)?;
+        next.cpu_requests = v;
+    }
+    if let Some(v) = req.cpu_limits {
+        validate_k8s_cpu_quantity(&v)?;
+        next.cpu_limits = v;
+    }
+    if let Some(v) = req.memory_requests {
+        validate_k8s_memory_quantity(&v)?;
+        next.memory_requests = v;
+    }
+    if let Some(v) = req.memory_limits {
+        validate_k8s_memory_quantity(&v)?;
+        next.memory_limits = v;
+    }
+    if let Some(pods) = req.max_pods {
+        if pods == 0 {
+            return Err(CtlError::BadRequest(
+                "max_pods must be greater than zero".into(),
+            ));
+        }
+        next.max_pods = pods;
+    }
+    Ok(Some(next))
+}
+
+async fn set_user_quota(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Path(username): Path<String>,
+    Json(req): Json<SetUserQuotaRequest>,
+) -> Result<Json<UserQuotaResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageUserQuotas)?;
+
+    let _quota_guard = state.lock_quota_reconcile().await;
+
+    let key = format!("/ucloud/principals/{username}");
+    let (mut principal, cas_rev): (PrincipalRecord, i64) =
+        get_json_with_rev(state.store(), &key)
+            .await?
+            .ok_or_else(|| CtlError::NotFound(format!("user `{username}`")))?;
+    if principal.revoked {
+        return Err(CtlError::BadRequest(format!(
+            "user `{username}` is revoked"
+        )));
+    }
+
+    let cluster_default = state.effective_default_user_quota().await?;
+    principal.quota_override = build_updated_user_quota(
+        principal.quota_override.as_ref(),
+        &cluster_default,
+        req,
+    )?;
+
+    let swapped =
+        compare_and_put_json(state.store(), &key, cas_rev, &principal).await?;
+    if !swapped {
+        return Err(CtlError::Conflict(
+            "concurrent principal update; retry quota change".into(),
+        ));
+    }
+
+    let (effective, is_override) = match &principal.quota_override {
+        Some(ov) => (ov.clone(), true),
+        None => (cluster_default.clone(), false),
+    };
+    let (k8s_applied, k8s_error) = match reconcile_user_namespace(
+        state.kubeconfig(),
+        &principal,
+        &effective,
+    )
+    .await
+    {
+        Ok(()) => {
+            state.clear_quota_user_dirty(&principal.username).await;
+            (true, None)
+        }
+        Err(err) => {
+            state.mark_quota_user_dirty(&principal.username).await;
+            (false, Some(err))
+        }
+    };
+
+    info!(
+        actor = %caller.username,
+        target = %principal.username,
+        is_override,
+        k8s_applied,
+        cpu = %effective.cpu_limits,
+        memory = %effective.memory_limits,
+        max_pods = effective.max_pods,
+        "updated user Kubernetes resource quota"
+    );
+
+    Ok(Json(UserQuotaResponse {
+        username: principal.username,
+        k8s_namespace: principal.k8s_namespace,
+        effective,
+        is_override,
+        cluster_default,
+        k8s_applied,
+        k8s_error,
     }))
 }
 
@@ -1629,6 +1841,9 @@ async fn revoke_user(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageUsers)?;
 
+    let _quota_guard = state.lock_quota_reconcile().await;
+    state.clear_quota_user_dirty(&username).await;
+
     let key = format!("/ucloud/principals/{username}");
     let principal: PrincipalRecord = get_json(state.store(), &key)
         .await?
@@ -1709,6 +1924,9 @@ async fn reinvite_user(
 ) -> Result<Json<CreateUserResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageUsers)?;
+
+    let _quota_guard = state.lock_quota_reconcile().await;
+    state.clear_quota_user_dirty(&username).await;
 
     let key = format!("/ucloud/principals/{username}");
     let principal: PrincipalRecord = get_json(state.store(), &key)
@@ -1907,10 +2125,12 @@ async fn issue_kubeconfig(
     }
 
     let ttl_secs: u64 = 24 * 3600;
+    let (effective_quota, _, _) =
+        state.effective_quota_for_principal(&principal).await?;
     let token = issue_user_kubeconfig_token(
         state.kubeconfig(),
         &principal,
-        &state.config().user_quotas,
+        &effective_quota,
         ttl_secs,
     )
     .await
@@ -2367,11 +2587,13 @@ async fn provision_k8s_for_persisted_lease(
     principal: &PrincipalRecord,
     ttl_secs: u64,
 ) -> Result<Option<String>, CtlError> {
+    let (effective_quota, _, _) =
+        state.effective_quota_for_principal(principal).await?;
     match issue_elevated_kubeconfig_token(
         state.kubeconfig(),
         &lease.lease_id,
         principal,
-        &state.config().user_quotas,
+        &effective_quota,
         ttl_secs,
     )
     .await
@@ -2854,6 +3076,23 @@ async fn node_heartbeat(
     );
     if next_ctrl != orig_ctrl {
         update_node_control_fields_cas(&state, &key, next_ctrl).await?;
+    }
+
+    if req.k3s_ready && state.kubeconfig().is_some() {
+        let bg_state = state.clone();
+        let bg_node_id = node.node_id.clone();
+        let bg_hostname = node.hostname.clone();
+        let bg_caps = node.capabilities.clone();
+        tokio::spawn(async move {
+            bg_state
+                .maybe_reconcile_node_labels(
+                    &bg_node_id,
+                    &bg_hostname,
+                    &bg_caps,
+                )
+                .await;
+            bg_state.maybe_reconcile_default_user_quotas().await;
+        });
     }
 
     let manifest = state.current_manifest().await?;
@@ -6594,5 +6833,202 @@ mod tests {
             worker_cert.revoked_at.is_some(),
             "revoked worker's node certificate must be marked revoked"
         );
+    }
+
+    fn sample_big_worker_caps() -> NodeCapabilities {
+        use ucloud_core::{DiskDevice, DiskMediaType, GpuDevice, GpuVendor};
+
+        NodeCapabilities {
+            cpu_cores: 32,
+            memory_bytes: 128 * 1024 * 1024 * 1024,
+            gpu_count: 1,
+            os_pretty_name: "Ubuntu 24.04 LTS".to_string(),
+            kernel_version: "6.8.0".to_string(),
+            k3s_version: Some("v1.31.6+k3s1".to_string()),
+            disks: vec![
+                DiskDevice {
+                    path: "/dev/nvme0n1".to_string(),
+                    size_bytes: 1_000_000_000_000,
+                    rotational: false,
+                    mounted: true,
+                    media_type: Some(DiskMediaType::Nvme),
+                    model: Some("NVME-OS".to_string()),
+                    mountpoints: vec!["/".to_string()],
+                    os_disk: true,
+                    has_data: true,
+                },
+                DiskDevice {
+                    path: "/dev/sda".to_string(),
+                    size_bytes: 8_000_000_000_000,
+                    rotational: true,
+                    mounted: false,
+                    media_type: Some(DiskMediaType::Hdd),
+                    model: Some("HDD-DATA".to_string()),
+                    mountpoints: Vec::new(),
+                    os_disk: false,
+                    has_data: false,
+                },
+            ],
+            gpus: vec![GpuDevice {
+                vendor: GpuVendor::Amd,
+                model: "AMD Radeon".to_string(),
+                pci_address: "0000:02:00.0".to_string(),
+                vendor_id: "0x1002".to_string(),
+                device_id: "0x744c".to_string(),
+                vram_bytes: Some(24 * 1024 * 1024 * 1024),
+                driver: Some("amdgpu".to_string()),
+                compute_ready: true,
+            }],
+            ..NodeCapabilities::default()
+        }
+    }
+
+    async fn join_worker_with_caps(
+        srv: &TestServer,
+        hostname: &str,
+        capabilities: NodeCapabilities,
+    ) -> NodeJoinResponse {
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: hostname.to_string(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (node_csr, _node_key) =
+            ucloud_pki::generate_p384_csr(hostname, &[], &[]).unwrap();
+        let wg_kp = ucloud_pki::WireGuardKeypair::generate();
+        srv.pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                csr_pem: node_csr,
+                wireguard_pubkey: wg_kp.public_key_b64.clone(),
+                endpoint: None,
+                pq_encapsulation_key_b64: None,
+                capabilities,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn auto_user_quotas_and_per_user_quota_overrides_enforce_zsp() {
+        let srv = spawn_test_server().await;
+        let joined = join_worker_with_caps(
+            &srv,
+            "worker-big",
+            sample_big_worker_caps(),
+        )
+        .await;
+        assert_eq!(joined.node.hostname, "worker-big");
+
+        // Status aggregates fleet capacity & Linux unlimited fair-share default.
+        let st: ClusterStatus = srv
+            .standing_admin
+            .get(format!("{}/v1/status", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st.total_cpu_cores, 32);
+        assert_eq!(st.total_gpus, 1);
+        assert_eq!(st.total_storage_bytes, 9_000_000_000_000);
+        assert_eq!(st.unclaimed_storage_bytes, 8_000_000_000_000);
+        let default_q = st.default_user_quota.expect("default_user_quota");
+        assert!(default_q.is_unlimited());
+
+        // Standing non-elevated admin can READ quota, but CANNOT mutate (ZSP 403).
+        let q0: UserQuotaResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/users/alice/quota", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!q0.is_override);
+        assert!(q0.effective.is_unlimited());
+
+        let denied = srv
+            .standing_admin
+            .put(format!("{}/v1/users/alice/quota", srv.base))
+            .json(&SetUserQuotaRequest {
+                memory_requests: Some("96Gi".to_string()),
+                memory_limits: Some("96Gi".to_string()),
+                ..SetUserQuotaRequest::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Invalid quantity returns 400.
+        let bad = srv
+            .admin
+            .put(format!("{}/v1/users/alice/quota", srv.base))
+            .json(&SetUserQuotaRequest {
+                memory_limits: Some("96gb".to_string()),
+                ..SetUserQuotaRequest::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Elevated admin sets per-user override for large-RAM LLM job.
+        let q1: UserQuotaResponse = srv
+            .admin
+            .put(format!("{}/v1/users/alice/quota", srv.base))
+            .json(&SetUserQuotaRequest {
+                cpu_requests: Some("24".to_string()),
+                cpu_limits: Some("24".to_string()),
+                memory_requests: Some("96Gi".to_string()),
+                memory_limits: Some("96Gi".to_string()),
+                max_pods: Some(64),
+                reset: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(q1.is_override);
+        assert_eq!(q1.effective.cpu_limits, "24");
+        assert_eq!(q1.effective.memory_limits, "96Gi");
+        assert_eq!(q1.effective.max_pods, 64);
+
+        // Reset restores unlimited fair-share cluster default.
+        let q2: UserQuotaResponse = srv
+            .admin
+            .put(format!("{}/v1/users/alice/quota", srv.base))
+            .json(&SetUserQuotaRequest {
+                reset: true,
+                ..SetUserQuotaRequest::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!q2.is_override);
+        assert!(q2.effective.is_unlimited());
     }
 }

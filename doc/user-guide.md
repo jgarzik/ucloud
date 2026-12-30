@@ -40,10 +40,11 @@ clu whoami
 Inspect cluster health, nodes, bare-metal hardware, and principals:
 
 ```bash
-clu status          # or: clu cluster status
-clu node list       # alias: clu node ls
-clu node show       # alias: clu node inspect [node]
-clu user show       # alias: clu user inspect [user]
+clu status             # or: clu cluster status (includes fleet capacity)
+clu node list          # alias: clu node ls (add --all for revoked nodes)
+clu node show --all    # alias: clu node inspect [node]
+clu user show          # alias: clu user inspect [user] (includes quota)
+clu user quota show    # inspect your effective Kubernetes ResourceQuota
 ```
 
 Verify or refresh your local signed Global Manifest when needed:
@@ -82,9 +83,11 @@ clu wg revoke <device-id>           # Revoke a lost laptop immediately
 ## Access your Kubernetes namespace (`kubectl`)
 
 Every principal receives a personal Kubernetes namespace (`u-<username>`)
-with Pod Security `baseline`, `ResourceQuota`, `LimitRange`, and scoped RBAC.
-Cluster nodes are sealed, cluster-owned appliances with no host shell access
-or host-filesystem persistence; store durable workload data in Kubernetes
+with Pod Security `baseline`, fair-share `LimitRange` default requests (no
+hard CPU/RAM wall by default, matching a single Linux server; admins may apply
+opt-in per-user `ResourceQuota` caps), and scoped RBAC. Cluster nodes are
+sealed, cluster-owned appliances with no host shell access or host-filesystem
+persistence; store durable workload data in Kubernetes
 `PersistentVolumeClaim`s or cluster-managed storage:
 
 - `viewer`: read-only (`view`) in `u-<username>`.
