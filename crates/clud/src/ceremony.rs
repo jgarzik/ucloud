@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use ucloud_bundle::{
     BootstrapBundle, ControllerApplyPayload, ControllerCsrReport,
@@ -25,8 +27,8 @@ use crate::bootstrap::{
 };
 use crate::daemon::NodeStateFile;
 use crate::os::{
-    firewall_peer_sets, run_cmd, write_file_mode, FirewallSpec, OsDriver,
-    UbuntuLtsDriver,
+    firewall_peer_sets, run_cmd, write_bytes_mode, write_file_mode,
+    FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
 
 const PENDING_KEYS_PATH: &str = "/var/lib/ucloud/ctl/pending-keys.json";
@@ -741,4 +743,340 @@ fn persist_controller_node_state(
         0o600,
     )?;
     Ok(())
+}
+
+/// Zero-SSH worker -> controller promotion Phase 1: generates fresh local
+/// Identity CA and Infrastructure CA private keys while preserving the
+/// worker's existing `wg0` WireGuard keypair so the tunnel never drops.
+pub fn generate_promotion_csrs(
+    org_id: &OrgId,
+    hostname: &str,
+    existing_wg_private_key: &str,
+) -> Result<ControllerCsrReport> {
+    ensure_system_user("ucloud")?;
+    ensure_system_user("ucloud-etcd")?;
+    std::fs::create_dir_all("/var/lib/ucloud/ctl")?;
+    run_cmd("chmod", &["0755", "/var/lib/ucloud"])?;
+
+    let report = generate_promotion_csrs_to_path(
+        org_id,
+        hostname,
+        existing_wg_private_key,
+        Path::new(PENDING_KEYS_PATH),
+    )?;
+    info!(
+        hostname,
+        "generated local controller CA CSRs for zero-SSH promotion"
+    );
+    Ok(report)
+}
+
+fn generate_promotion_csrs_to_path(
+    org_id: &OrgId,
+    hostname: &str,
+    existing_wg_private_key: &str,
+    pending_path: &Path,
+) -> Result<ControllerCsrReport> {
+    let wg_kp = WireGuardKeypair::from_private_b64(existing_wg_private_key)
+        .context("deriving existing WireGuard public key for promotion")?;
+    let (identity_csr, identity_key) =
+        generate_sub_ca_csr(&format!("{hostname} User Identity CA"), org_id)?;
+    let (infra_csr, infra_key) =
+        generate_sub_ca_csr(&format!("{hostname} Infrastructure CA"), org_id)?;
+    let pq_kp = PqPskKeypair::generate();
+
+    let pending = PendingControllerKeys {
+        org_id: org_id.clone(),
+        hostname: hostname.to_string(),
+        identity_ca_key_pem: identity_key,
+        infra_ca_key_pem: infra_key,
+        wireguard_private_key: wg_kp.private_key_b64.clone(),
+        wireguard_public_key: wg_kp.public_key_b64.clone(),
+    };
+    write_file_mode(
+        pending_path,
+        &serde_json::to_string_pretty(&pending)?,
+        0o600,
+    )?;
+
+    Ok(ControllerCsrReport {
+        version: 1,
+        org_id: org_id.clone(),
+        hostname: hostname.to_string(),
+        identity_ca_csr_pem: identity_csr,
+        infra_ca_csr_pem: infra_csr,
+        wireguard_pubkey: wg_kp.public_key_b64.clone(),
+        pq_encapsulation_key_b64: pq_kp.encapsulation_key_b64(),
+    })
+}
+
+/// Verifies `expected_sha256` against `bytes` and atomically installs the
+/// executable binary at `dest` with mode `0755`.
+pub fn verify_and_install_ctl_binary(
+    dest: &Path,
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<()> {
+    let actual = hex::encode(Sha256::digest(bytes));
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if actual != expected {
+        bail!(
+            "ucloud-ctl binary SHA-256 mismatch: expected {expected}, \
+             got {actual}"
+        );
+    }
+    write_bytes_mode(dest, bytes, 0o755)
+}
+
+/// Zero-SSH worker -> controller promotion Phase 2: verifies and installs
+/// `ucloud-ctl`, joins `ucloud-etcd` Raft, starts `ucloud-ctl`, transitions
+/// `k3s-agent` -> `k3s server`, and updates `state` while keeping TCP 22
+/// sealed according to the signed Global Manifest.
+pub async fn run_apply_promoted_controller(
+    driver: &dyn OsDriver,
+    payload: &ControllerApplyPayload,
+    ctl_binary_bytes: &[u8],
+    expected_ctl_sha256: &str,
+    state: &mut NodeStateFile,
+    state_dir: &Path,
+) -> Result<()> {
+    payload
+        .manifest
+        .verify()
+        .context("Global Manifest verification failed in promotion apply")?;
+    let ha = payload
+        .ha_join
+        .as_ref()
+        .context("promotion apply payload missing ha_join metadata")?;
+
+    verify_and_install_ctl_binary(
+        Path::new("/usr/local/bin/ucloud-ctl"),
+        ctl_binary_bytes,
+        expected_ctl_sha256,
+    )?;
+
+    let pending: PendingControllerKeys = serde_json::from_str(
+        &std::fs::read_to_string(PENDING_KEYS_PATH)
+            .context("reading local pending-keys.json for promotion")?,
+    )?;
+    if pending.org_id != payload.manifest.authoritative.org_id
+        || pending.hostname != payload.hostname
+    {
+        bail!("pending promotion keys do not match payload org_id/hostname");
+    }
+
+    let identity_ca = CaMaterial {
+        cert_pem: payload.identity_ca_cert_pem.clone(),
+        key_pem: pending.identity_ca_key_pem.clone(),
+    };
+    let infra_ca = CaMaterial {
+        cert_pem: payload.infra_ca_cert_pem.clone(),
+        key_pem: pending.infra_ca_key_pem.clone(),
+    };
+
+    driver.configure_wireguard(
+        payload.wireguard_ip,
+        payload.wireguard_prefix_len,
+        payload.config.network.wireguard_port,
+        &pending.wireguard_private_key,
+        &payload.manifest.bootstrap_cache.wireguard_peers,
+        &ha.peer_psks,
+    )?;
+
+    let desired_ssh = payload
+        .manifest
+        .bootstrap_cache
+        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&payload.manifest.bootstrap_cache.wireguard_peers);
+    driver.apply_firewall(&FirewallSpec {
+        wireguard_port: payload.config.network.wireguard_port,
+        api_port: payload.config.network.api_port,
+        expose_api_port: payload
+            .config
+            .network
+            .expose_external_api
+            .then_some(payload.config.network.api_port),
+        expose_public_ingress: payload.config.network.expose_public_ingress,
+        allow_breakglass_ssh: desired_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
+    })?;
+
+    wait_for_ha_raft_peer(&ha.etcd_initial_cluster, payload.wireguard_ip)
+        .await;
+
+    clear_stale_etcd_data_if_inactive();
+
+    let certs = issue_local_controller_certs(payload, &infra_ca)?;
+    start_controller_etcd_and_ctl(
+        driver,
+        payload,
+        &identity_ca,
+        &infra_ca,
+        &certs,
+        &pending,
+        &PrincipalId::default(),
+    )
+    .await?;
+
+    teardown_k3s_agent()?;
+    start_controller_k3s(driver, payload, &infra_ca)?;
+
+    persist_promoted_node_state(
+        state_dir,
+        payload,
+        &certs.node,
+        &pending,
+        ha.peer_psks.clone(),
+        desired_ssh,
+        state,
+    )?;
+
+    let _ = std::fs::remove_file(PENDING_KEYS_PATH);
+    info!(
+        hostname = %payload.hostname,
+        "zero-SSH worker -> controller HA promotion complete"
+    );
+    Ok(())
+}
+
+fn clear_stale_etcd_data_if_inactive() {
+    let active = std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", "ucloud-etcd"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !active {
+        let _ = std::fs::remove_dir_all("/var/lib/ucloud/etcd/data");
+    }
+}
+
+fn teardown_k3s_agent() -> Result<()> {
+    let _ = run_cmd("systemctl", &["stop", "k3s-agent"]);
+    let _ = run_cmd("systemctl", &["disable", "k3s-agent"]);
+    for path in [
+        "/etc/systemd/system/k3s-agent.service",
+        "/etc/systemd/system/k3s-agent.service.d/10-ucloud-wg.conf",
+        "/etc/rancher/k3s/k3s-agent.env",
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    run_cmd("systemctl", &["daemon-reload"])?;
+    Ok(())
+}
+
+fn persist_promoted_node_state(
+    state_dir: &Path,
+    payload: &ControllerApplyPayload,
+    node_cert: &ucloud_pki::IssuedCertBundle,
+    pending: &PendingControllerKeys,
+    peer_psks: BTreeMap<ucloud_core::NodeId, String>,
+    desired_ssh: bool,
+    state: &mut NodeStateFile,
+) -> Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    write_file_mode(
+        &state_dir.join("manifest.json"),
+        &payload.manifest.to_pretty_json()?,
+        0o644,
+    )?;
+    write_file_mode(&state_dir.join("node.crt"), &node_cert.chain_pem, 0o644)?;
+    write_file_mode(
+        &state_dir.join("node.key"),
+        node_cert
+            .key_pem
+            .as_deref()
+            .context("missing promoted node key")?,
+        0o600,
+    )?;
+
+    state.role = NodeRole::Controller;
+    state
+        .wireguard_private_key
+        .clone_from(&pending.wireguard_private_key);
+    state.peer_psks = peer_psks;
+    state.api_port = payload.config.network.api_port;
+    state.expose_api_port = payload
+        .config
+        .network
+        .expose_external_api
+        .then_some(payload.config.network.api_port);
+    state.expose_public_ingress = payload.config.network.expose_public_ingress;
+    state.applied_allow_breakglass_ssh = Some(desired_ssh);
+    state.applied_maintenance_policy =
+        Some(payload.config.maintenance.clone());
+
+    write_file_mode(
+        &state_dir.join("state.json"),
+        &serde_json::to_string_pretty(state)?,
+        0o600,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promotion_csrs_preserve_existing_wireguard_keypair() {
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-prom-csr-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pending_path = tmp.join("pending-keys.json");
+
+        let wg = WireGuardKeypair::generate();
+        let org_id = OrgId::new();
+        let report = generate_promotion_csrs_to_path(
+            &org_id,
+            "worker-1",
+            &wg.private_key_b64,
+            &pending_path,
+        )
+        .unwrap();
+
+        assert_eq!(report.org_id, org_id);
+        assert_eq!(report.hostname, "worker-1");
+        assert_eq!(report.wireguard_pubkey, wg.public_key_b64);
+        assert!(report
+            .identity_ca_csr_pem
+            .contains("BEGIN CERTIFICATE REQUEST"));
+        assert!(report
+            .infra_ca_csr_pem
+            .contains("BEGIN CERTIFICATE REQUEST"));
+
+        let saved: PendingControllerKeys = serde_json::from_str(
+            &std::fs::read_to_string(&pending_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.wireguard_private_key, wg.private_key_b64);
+        assert_eq!(saved.wireguard_public_key, wg.public_key_b64);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ctl_binary_install_verifies_sha256_and_rejects_corruption() {
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-bin-sha-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("ucloud-ctl");
+
+        let bytes = b"fake-elf-binary-payload";
+        let good_sha = hex::encode(Sha256::digest(bytes));
+
+        let err = verify_and_install_ctl_binary(
+            &dest,
+            bytes,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(!dest.exists());
+
+        verify_and_install_ctl_binary(&dest, bytes, &good_sha).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

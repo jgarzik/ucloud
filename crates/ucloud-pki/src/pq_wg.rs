@@ -28,6 +28,25 @@ impl WireGuardKeypair {
             public_key_b64: B64.encode(public.to_bytes()),
         }
     }
+
+    /// Reconstructs a `WireGuardKeypair` from an existing base64-encoded
+    /// Curve25519 private key so in-place worker -> controller promotion
+    /// preserves the live `wg0` tunnel keypair without disruption.
+    pub fn from_private_b64(private_key_b64: &str) -> Result<Self, PkiError> {
+        let raw = Zeroizing::new(
+            B64.decode(private_key_b64.trim())
+                .map_err(|e| PkiError::Encoding(e.to_string()))?,
+        );
+        let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+            PkiError::Key("WireGuard private key must be 32 bytes".into())
+        })?;
+        let secret = X25519Secret::from(arr);
+        let public = X25519Public::from(&secret);
+        Ok(Self {
+            private_key_b64: B64.encode(secret.to_bytes()),
+            public_key_b64: B64.encode(public.to_bytes()),
+        })
+    }
 }
 
 /// FIPS 203 ML-KEM-1024 keypair for deriving post-quantum WireGuard PSKs.
@@ -98,6 +117,10 @@ mod tests {
     fn ml_kem_1024_derives_matching_wireguard_psk() {
         let wg = WireGuardKeypair::generate();
         assert_eq!(B64.decode(&wg.public_key_b64).unwrap().len(), 32);
+        let restored =
+            WireGuardKeypair::from_private_b64(&wg.private_key_b64).unwrap();
+        assert_eq!(restored.public_key_b64, wg.public_key_b64);
+        assert!(WireGuardKeypair::from_private_b64("not-valid").is_err());
 
         let receiver = PqPskKeypair::generate();
         let (ct_b64, sender_psk) =

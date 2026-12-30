@@ -8,13 +8,17 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use ucloud_api::{
-    build_mtls_client, CertRenewRequest, NodeHeartbeatRequest,
-    NodeHeartbeatResponse,
+    build_mtls_client, build_mtls_client_with_timeout, CertRenewRequest,
+    HeartbeatPromotionDirective, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    ReportPromotionResultRequest, SubmitPromotionCsrsRequest,
 };
 use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{cert_needs_renewal, generate_p384_csr, IssuedCertBundle};
 
+use crate::ceremony::{
+    generate_promotion_csrs, run_apply_promoted_controller,
+};
 use crate::os::{
     firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
     UbuntuLtsDriver,
@@ -183,8 +187,9 @@ async fn heartbeat_once(
         if !resp.status().is_success() {
             continue;
         }
-        let body: NodeHeartbeatResponse = resp.json().await?;
+        let mut body: NodeHeartbeatResponse = resp.json().await?;
         current_manifest.verify_update(&body.manifest)?;
+        let promotion = body.promotion.take();
         apply_heartbeat_response(
             driver,
             &manifest_path,
@@ -194,6 +199,13 @@ async fn heartbeat_once(
             body,
             force_reconcile,
         )?;
+        if let Some(directive) = promotion {
+            Box::pin(handle_promotion_directive(
+                driver, &client, ep, state_dir, state, directive,
+            ))
+            .await;
+            return Ok(true);
+        }
         if cert_needs_renewal(&cert_pem, Utc::now()) {
             if let Err(err) =
                 renew_node_cert(&client, ep, state_dir, state).await
@@ -204,6 +216,205 @@ async fn heartbeat_once(
         return Ok(true);
     }
     Ok(false)
+}
+
+async fn handle_promotion_directive(
+    driver: &dyn OsDriver,
+    client: &reqwest::Client,
+    endpoint: &str,
+    state_dir: &Path,
+    state: &mut NodeStateFile,
+    directive: HeartbeatPromotionDirective,
+) {
+    let ep = endpoint.trim_end_matches('/');
+    match directive {
+        HeartbeatPromotionDirective::GenerateCsrs { org_id, hostname } => {
+            match generate_promotion_csrs(
+                &org_id,
+                &hostname,
+                &state.wireguard_private_key,
+            ) {
+                Ok(csr_report) => {
+                    let url = format!(
+                        "{ep}/v1/nodes/{}/promote/csrs",
+                        state.node_id
+                    );
+                    match client
+                        .post(&url)
+                        .json(&SubmitPromotionCsrsRequest { csr_report })
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            info!(
+                                node = %state.hostname,
+                                "uploaded promotion CA CSRs to Cluster 0"
+                            );
+                        }
+                        Ok(r) => {
+                            let status = r.status();
+                            let txt = r.text().await.unwrap_or_default();
+                            warn!(
+                                status = %status,
+                                body = %txt,
+                                "failed submitting promotion CSRs"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed posting promotion CSRs");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "promotion CSR generation failed");
+                    report_promotion_outcome(
+                        client,
+                        ep,
+                        &state.node_id,
+                        false,
+                        Some(format!("CSR generation failed: {err}")),
+                    )
+                    .await;
+                }
+            }
+        }
+        HeartbeatPromotionDirective::ApplyController {
+            payload,
+            ctl_binary_sha256,
+        } => {
+            let apply_res = download_and_apply_controller(
+                driver,
+                ep,
+                state_dir,
+                state,
+                &payload,
+                &ctl_binary_sha256,
+            )
+            .await;
+            match apply_res {
+                Ok(()) => {
+                    // Rebuild mTLS client using the newly issued controller
+                    // node.crt/node.key + updated manifest.json.
+                    let report_client = build_client_from_state_dir(state_dir)
+                        .unwrap_or_else(|_| client.clone());
+                    report_promotion_outcome(
+                        &report_client,
+                        ep,
+                        &state.node_id,
+                        true,
+                        None,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    warn!(
+                        node = %state.hostname,
+                        error = %err,
+                        "zero-SSH worker -> controller promotion failed"
+                    );
+                    report_promotion_outcome(
+                        client,
+                        ep,
+                        &state.node_id,
+                        false,
+                        Some(err.to_string()),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn download_and_apply_controller(
+    driver: &dyn OsDriver,
+    ep: &str,
+    state_dir: &Path,
+    state: &mut NodeStateFile,
+    payload: &ucloud_bundle::ControllerApplyPayload,
+    ctl_binary_sha256: &str,
+) -> Result<()> {
+    let manifest_raw =
+        std::fs::read_to_string(state_dir.join("manifest.json"))?;
+    let manifest = GlobalManifest::from_json(&manifest_raw)?;
+    let cert_pem = std::fs::read_to_string(state_dir.join("node.crt"))?;
+    let key_pem = std::fs::read_to_string(state_dir.join("node.key"))?;
+    let dl_client = build_mtls_client_with_timeout(
+        &manifest.ca_bundle_pem(),
+        &cert_pem,
+        &key_pem,
+        Duration::from_secs(180),
+    )?;
+
+    let url =
+        format!("{ep}/v1/nodes/{}/promote/binary/ucloud-ctl", state.node_id);
+    info!(
+        node = %state.hostname,
+        url = %url,
+        "downloading ucloud-ctl binary over mTLS for HA promotion"
+    );
+    let resp = dl_client
+        .get(&url)
+        .send()
+        .await
+        .context("downloading ucloud-ctl binary over mTLS")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "ucloud-ctl binary download failed with {status}: {body}"
+        );
+    }
+    let ctl_bytes = resp
+        .bytes()
+        .await
+        .context("reading ucloud-ctl binary stream")?;
+
+    run_apply_promoted_controller(
+        driver,
+        payload,
+        &ctl_bytes,
+        ctl_binary_sha256,
+        state,
+        state_dir,
+    )
+    .await
+}
+
+fn build_client_from_state_dir(state_dir: &Path) -> Result<reqwest::Client> {
+    let manifest = GlobalManifest::from_json(&std::fs::read_to_string(
+        state_dir.join("manifest.json"),
+    )?)?;
+    let cert_pem = std::fs::read_to_string(state_dir.join("node.crt"))?;
+    let key_pem = std::fs::read_to_string(state_dir.join("node.key"))?;
+    Ok(build_mtls_client(
+        &manifest.ca_bundle_pem(),
+        &cert_pem,
+        &key_pem,
+    )?)
+}
+
+async fn report_promotion_outcome(
+    client: &reqwest::Client,
+    ep: &str,
+    node_id: &NodeId,
+    succeeded: bool,
+    error: Option<String>,
+) {
+    let url = format!("{ep}/v1/nodes/{node_id}/promote/result");
+    let req = ReportPromotionResultRequest { succeeded, error };
+    match client.post(&url).json(&req).send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => {
+            warn!(
+                status = %r.status(),
+                "Cluster 0 rejected promotion result report"
+            );
+        }
+        Err(err) => {
+            warn!(error = %err, "failed posting promotion result report");
+        }
+    }
 }
 
 async fn renew_node_cert(

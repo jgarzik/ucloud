@@ -513,6 +513,12 @@ fn append_peers(
 /// Atomically writes `content` to `path` with exact Unix `mode` from creation
 /// (no world-readable race window, crash-safe via fsync + rename).
 pub fn write_file_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
+    write_bytes_mode(path, content.as_bytes(), mode)
+}
+
+/// Atomically writes raw `bytes` to `path` with exact Unix `mode` from
+/// creation (crash-safe via fsync + rename).
+pub fn write_bytes_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let name = path
@@ -532,10 +538,7 @@ pub fn write_file_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
         .with_context(|| {
             format!("creating temp file {}", tmp_path.display())
         })?;
-    if let Err(err) = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err)
             .with_context(|| format!("writing {}", path.display()));

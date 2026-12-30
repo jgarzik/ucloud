@@ -82,6 +82,23 @@ pub fn build_mtls_client(
     client_chain_pem: &str,
     client_key_pem: &str,
 ) -> Result<reqwest::Client, ApiError> {
+    build_mtls_client_with_timeout(
+        ca_bundle_pem,
+        client_chain_pem,
+        client_key_pem,
+        Duration::from_secs(30),
+    )
+}
+
+/// Builds an mTLS `reqwest::Client` with an explicit overall request timeout
+/// (used for streaming large artifacts such as `ucloud-ctl` during zero-SSH
+/// controller promotion).
+pub fn build_mtls_client_with_timeout(
+    ca_bundle_pem: &str,
+    client_chain_pem: &str,
+    client_key_pem: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, ApiError> {
     let prov = provider();
     let roots = build_root_store(ca_bundle_pem)?;
     let certs = parse_certs(client_chain_pem)?;
@@ -95,7 +112,7 @@ pub fn build_mtls_client(
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_cfg)
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .build()
         .map_err(|e| ApiError::Http(e.to_string()))
 }

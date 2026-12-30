@@ -4,8 +4,8 @@ pub mod types;
 
 pub use error::ApiError;
 pub use tls::{
-    build_mtls_client, build_pinned_client, build_server_tls_config,
-    install_crypto_provider,
+    build_mtls_client, build_mtls_client_with_timeout, build_pinned_client,
+    build_server_tls_config, install_crypto_provider,
 };
 pub use types::{
     AcmeDirectory, AcmeDirectoryMeta, AdminRecoveryPayload,
