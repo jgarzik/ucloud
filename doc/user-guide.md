@@ -83,9 +83,11 @@ clu wg revoke <device-id>           # Revoke a lost laptop immediately
 ## Access your Kubernetes namespace (`kubectl`)
 
 Every principal receives a personal Kubernetes namespace (`u-<username>`)
-with Pod Security `baseline`, `ResourceQuota`, `LimitRange`, and scoped RBAC.
-Cluster nodes are sealed, cluster-owned appliances with no host shell access
-or host-filesystem persistence; store durable workload data in Kubernetes
+with Pod Security `baseline`, fair-share `LimitRange` default requests (no
+hard CPU/RAM wall by default, matching a single Linux server; admins may apply
+opt-in per-user `ResourceQuota` caps), and scoped RBAC. Cluster nodes are
+sealed, cluster-owned appliances with no host shell access or host-filesystem
+persistence; store durable workload data in Kubernetes
 `PersistentVolumeClaim`s or cluster-managed storage:
 
 - `viewer`: read-only (`view`) in `u-<username>`.

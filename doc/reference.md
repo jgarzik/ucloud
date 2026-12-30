@@ -55,7 +55,7 @@ object_storage_engine = "garage"
 auto_enable_distributed_min_nodes = 2
 
 [user_quotas]
-mode = "auto" # "auto" (avg node CPU/RAM / 2, floor 8c/16Gi) or "fixed"
+mode = "unlimited" # "unlimited" (fair-share default), "auto", or "fixed"
 cpu_requests = "8"
 cpu_limits = "8"
 memory_requests = "16Gi"

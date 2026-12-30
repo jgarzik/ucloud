@@ -16,9 +16,11 @@ Open milestones and planned phases.
 
 ## Phase 3: Linux-inspired workload UX and autonomous host lifecycle
 
-- Cluster-wide user workload commands in `clu` abstracting Kubernetes
-  complexity (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
-  `clu df`, `clu ulimit`, `clu service`).
+- Cluster-wide user workload commands in `clu` replicating single-server
+  Linux ergonomics (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
+  `clu df`, `clu ulimit`, `clu service`), plus cluster-wide fair-share
+  queueing (Kueue `FairSharing`) and `PriorityClass` tiers for multi-user
+  batch and GPU contention.
 - Kubernetes `exec` credential plugin (`clu kube-credential`) so bare
   `kubectl` dynamically honors active per-terminal `clu sudo` leases without
   modifying `~/.kube/config`.

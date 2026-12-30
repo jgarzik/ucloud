@@ -283,12 +283,17 @@ clu node revoke <hostname-or-id>
 clu sudo -k
 ```
 
-By default (`[user_quotas].mode = "auto"`), Cluster 0 scales user namespace
-quotas to half the average non-revoked node CPU and RAM (floored at `8` CPU
-and `16Gi` RAM, with `requests == limits`), automatically reconciling users
-without an explicit override. `clud` also discovers host disks (OS vs. free
-NVMe/SSD/HDD) and compute GPUs (AMD/NVIDIA/Intel, excluding BMCs), syncing
-`ucloud.io/*` capability labels onto Kubernetes nodes.
+By default (`[user_quotas].mode = "unlimited"`), Ulti-cloud follows the
+single-server Linux model: user namespaces carry no hard `ResourceQuota` wall
+and no default hard CPU/RAM ceiling so a sole user can consume ~100% of
+available cluster resources, while `k3s` node reservations protect host/system
+daemons and CFS fair sharing arbitrates contention. Apply opt-in per-user caps
+(`clu sudo clu user quota set`) for noisy neighbors or AI agents, or opt into
+cluster-wide caps via `[user_quotas].mode = "auto"` (half average non-revoked
+node CPU/RAM, floored at `8` CPU / `16Gi`) or `"fixed"`. `clud` also discovers
+host disks (OS vs. free NVMe/SSD/HDD) and compute GPUs (AMD/NVIDIA/Intel,
+excluding BMCs), syncing `ucloud.io/*` capability labels onto Kubernetes
+nodes.
 
 Revoking a user cascades immediately across mTLS API auth (including
 `principal_id` binding), workstation WireGuard peers, elevation leases, and
