@@ -7,7 +7,9 @@ use base64::Engine;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{info, warn};
-use ucloud_core::{PrincipalRecord, Role, UserQuotaDefaults};
+use ucloud_core::{
+    DiskMediaType, NodeCapabilities, PrincipalRecord, Role, UserQuotaDefaults,
+};
 
 /// Reconciles a per-user Kubernetes namespace, Pod Security baseline labels,
 /// ResourceQuota, and X.509-bound RoleBinding inside k3s.
@@ -848,6 +850,81 @@ pub fn render_user_k8s_yaml(
     yaml
 }
 
+/// Renders `kubectl label node` arguments expressing discovered hardware
+/// capabilities under the `ucloud.io/*` label namespace.
+#[must_use]
+pub fn render_node_capability_labels(caps: &NodeCapabilities) -> Vec<String> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mem_gib = caps.memory_bytes / GIB;
+    let has_nvme = caps
+        .disks
+        .iter()
+        .any(|d| d.effective_media_type() == DiskMediaType::Nvme);
+    let has_ssd = caps
+        .disks
+        .iter()
+        .any(|d| d.effective_media_type() == DiskMediaType::Ssd);
+    let has_hdd = caps
+        .disks
+        .iter()
+        .any(|d| d.effective_media_type() == DiskMediaType::Hdd);
+    let unclaimed = caps.disks.iter().filter(|d| d.is_unclaimed()).count();
+    let gpu_count = caps.effective_gpu_count();
+
+    let mut labels = vec![
+        format!("ucloud.io/cpu-cores={}", caps.cpu_cores),
+        format!("ucloud.io/memory-gib={mem_gib}"),
+        format!("ucloud.io/storage-nvme={has_nvme}"),
+        format!("ucloud.io/storage-ssd={has_ssd}"),
+        format!("ucloud.io/storage-hdd={has_hdd}"),
+        format!("ucloud.io/storage-unclaimed-disks={unclaimed}"),
+        format!("ucloud.io/gpu-count={gpu_count}"),
+    ];
+    if let Some(first_gpu) = caps.gpus.first() {
+        labels.push(format!("ucloud.io/gpu-vendor={}", first_gpu.vendor));
+    } else if gpu_count == 0 {
+        labels.push("ucloud.io/gpu-vendor-".to_string());
+    }
+    labels
+}
+
+/// Applies `ucloud.io/*` hardware capability labels to a Kubernetes node.
+/// Returns `true` when `kubectl label` succeeded.
+pub async fn reconcile_node_labels(
+    kubeconfig: Option<&Path>,
+    hostname: &str,
+    caps: &NodeCapabilities,
+) -> bool {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return false;
+    };
+    let label_args = render_node_capability_labels(caps);
+    let mut cmd = Command::new(kubectl_bin());
+    cmd.env("KUBECONFIG", kc_path)
+        .args(["label", "node", hostname, "--overwrite"])
+        .args(&label_args);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            warn!(
+                node = hostname,
+                stderr = %stderr.trim(),
+                "kubectl label node for hardware capabilities failed"
+            );
+            false
+        }
+        Err(err) => {
+            warn!(
+                node = hostname,
+                error = %err,
+                "failed to spawn kubectl label node"
+            );
+            false
+        }
+    }
+}
+
 /// Removes any pre-ZSP standing `ClusterRoleBinding/ucloud-admin-{user}` so
 /// existing clusters upgraded to Zero Standing Privileges immediately revoke
 /// standing `cluster-admin` bindings while keeping `ucloud-cluster-viewer`.
@@ -980,6 +1057,66 @@ mod tests {
         assert!(!admin_yaml.contains("  name: cluster-admin\n"));
         assert!(admin_yaml.contains("kind: LimitRange\n"));
         assert!(admin_yaml.contains("  name: ucloud-default-limits\n"));
+    }
+
+    #[test]
+    fn renders_hardware_capability_labels_for_storage_and_gpu_nodes() {
+        use ucloud_core::{DiskDevice, GpuDevice, GpuVendor};
+
+        let cpu_node = NodeCapabilities {
+            cpu_cores: 32,
+            memory_bytes: 125 * 1024 * 1024 * 1024,
+            gpu_count: 0,
+            disks: vec![
+                DiskDevice {
+                    path: "/dev/nvme0n1".to_string(),
+                    size_bytes: 1_000_000_000_000,
+                    rotational: false,
+                    mounted: true,
+                    media_type: Some(DiskMediaType::Nvme),
+                    model: None,
+                    mountpoints: vec!["/".to_string()],
+                    os_disk: true,
+                },
+                DiskDevice {
+                    path: "/dev/sda".to_string(),
+                    size_bytes: 8_000_000_000_000,
+                    rotational: true,
+                    mounted: false,
+                    media_type: Some(DiskMediaType::Hdd),
+                    model: None,
+                    mountpoints: Vec::new(),
+                    os_disk: false,
+                },
+            ],
+            ..NodeCapabilities::default()
+        };
+        let labels = render_node_capability_labels(&cpu_node);
+        assert!(labels.contains(&"ucloud.io/cpu-cores=32".to_string()));
+        assert!(labels.contains(&"ucloud.io/memory-gib=125".to_string()));
+        assert!(labels.contains(&"ucloud.io/storage-nvme=true".to_string()));
+        assert!(labels.contains(&"ucloud.io/storage-ssd=false".to_string()));
+        assert!(labels.contains(&"ucloud.io/storage-hdd=true".to_string()));
+        assert!(labels
+            .contains(&"ucloud.io/storage-unclaimed-disks=1".to_string()));
+        assert!(labels.contains(&"ucloud.io/gpu-count=0".to_string()));
+        assert!(labels.contains(&"ucloud.io/gpu-vendor-".to_string()));
+
+        let mut gpu_node = cpu_node;
+        gpu_node.gpu_count = 1;
+        gpu_node.gpus = vec![GpuDevice {
+            vendor: GpuVendor::Amd,
+            model: "Radeon".to_string(),
+            pci_address: "0000:02:00.0".to_string(),
+            vendor_id: "0x1002".to_string(),
+            device_id: "0x744c".to_string(),
+            vram_bytes: Some(24 * 1024 * 1024 * 1024),
+            driver: Some("amdgpu".to_string()),
+            compute_ready: true,
+        }];
+        let gpu_labels = render_node_capability_labels(&gpu_node);
+        assert!(gpu_labels.contains(&"ucloud.io/gpu-count=1".to_string()));
+        assert!(gpu_labels.contains(&"ucloud.io/gpu-vendor=amd".to_string()));
     }
 
     #[test]

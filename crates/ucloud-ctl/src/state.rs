@@ -12,9 +12,10 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::BootstrapBundle;
 use ucloud_core::{
-    ClusterConfig, ClusterId, ClusterSshPolicy, NodeCapabilities, NodeId,
-    NodeRecord, NodeRole, NodeState, NodeStatusRecord, OrgId,
-    PolicyConstraints, PrincipalKind, PrincipalRecord, Role, WgDeviceRecord,
+    compute_auto_user_quotas, ClusterConfig, ClusterId, ClusterSshPolicy,
+    NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
+    NodeStatusRecord, OrgId, PolicyConstraints, PrincipalKind,
+    PrincipalRecord, Role, UserQuotaDefaults, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -68,6 +69,8 @@ struct AppStateInner {
     active_drains: tokio::sync::Mutex<HashSet<NodeId>>,
     elevation_locks:
         tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    synced_node_labels: tokio::sync::Mutex<BTreeMap<NodeId, Vec<String>>>,
+    synced_default_quota: tokio::sync::Mutex<Option<UserQuotaDefaults>>,
 }
 
 impl AppState {
@@ -108,6 +111,8 @@ impl AppState {
                 maintenance_guard: tokio::sync::Mutex::new(()),
                 active_drains: tokio::sync::Mutex::new(HashSet::new()),
                 elevation_locks: tokio::sync::Mutex::new(BTreeMap::new()),
+                synced_node_labels: tokio::sync::Mutex::new(BTreeMap::new()),
+                synced_default_quota: tokio::sync::Mutex::new(None),
             }),
         })
     }
@@ -166,6 +171,8 @@ impl AppState {
                 maintenance_guard: tokio::sync::Mutex::new(()),
                 active_drains: tokio::sync::Mutex::new(HashSet::new()),
                 elevation_locks: tokio::sync::Mutex::new(BTreeMap::new()),
+                synced_node_labels: tokio::sync::Mutex::new(BTreeMap::new()),
+                synced_default_quota: tokio::sync::Mutex::new(None),
             }),
         })
     }
@@ -210,6 +217,96 @@ impl AppState {
                 .entry(username.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Computes the active cluster default user quota (auto-scaled from
+    /// non-revoked nodes when `user_quotas.mode == Auto`, or static when
+    /// `Fixed`).
+    pub async fn effective_default_user_quota(
+        &self,
+    ) -> Result<UserQuotaDefaults, CtlError> {
+        let nodes = self.load_merged_nodes().await?;
+        Ok(compute_auto_user_quotas(&nodes, &self.config().user_quotas))
+    }
+
+    /// Returns `(effective_quota, is_override, cluster_default)` for a
+    /// principal.
+    pub async fn effective_quota_for_principal(
+        &self,
+        principal: &PrincipalRecord,
+    ) -> Result<(UserQuotaDefaults, bool, UserQuotaDefaults), CtlError> {
+        let cluster_default = self.effective_default_user_quota().await?;
+        if let Some(override_q) = &principal.quota_override {
+            Ok((override_q.clone(), true, cluster_default))
+        } else {
+            Ok((cluster_default.clone(), false, cluster_default))
+        }
+    }
+
+    /// Reconciles `ucloud.io/*` hardware capability labels on a Kubernetes
+    /// node only when the rendered label set has changed since the last
+    /// successful sync.
+    pub async fn maybe_reconcile_node_labels(
+        &self,
+        node_id: &NodeId,
+        hostname: &str,
+        caps: &NodeCapabilities,
+    ) {
+        if self.kubeconfig().is_none() || caps.cpu_cores == 0 {
+            return;
+        }
+        let desired = crate::k8s::render_node_capability_labels(caps);
+        {
+            let guard = self.inner.synced_node_labels.lock().await;
+            if guard.get(node_id) == Some(&desired) {
+                return;
+            }
+        }
+        if crate::k8s::reconcile_node_labels(self.kubeconfig(), hostname, caps)
+            .await
+        {
+            self.inner
+                .synced_node_labels
+                .lock()
+                .await
+                .insert(node_id.clone(), desired);
+        }
+    }
+
+    /// Reconciles `ResourceQuota` for all active users without a per-user
+    /// override whenever the cluster's auto-scaled default quota changes.
+    pub async fn maybe_reconcile_default_user_quotas(&self) {
+        if self.kubeconfig().is_none() {
+            return;
+        }
+        let Ok(next_default) = self.effective_default_user_quota().await
+        else {
+            return;
+        };
+        {
+            let guard = self.inner.synced_default_quota.lock().await;
+            if guard.as_ref() == Some(&next_default) {
+                return;
+            }
+        }
+        let Ok(principals) =
+            list_json::<PrincipalRecord>(self.store(), "/ucloud/principals/")
+                .await
+        else {
+            return;
+        };
+        for p in principals {
+            if p.revoked || p.quota_override.is_some() {
+                continue;
+            }
+            crate::k8s::reconcile_user_namespace(
+                self.kubeconfig(),
+                &p,
+                &next_default,
+            )
+            .await;
+        }
+        *self.inner.synced_default_quota.lock().await = Some(next_default);
     }
 
     pub fn set_keys_path(&self, path: PathBuf) {
