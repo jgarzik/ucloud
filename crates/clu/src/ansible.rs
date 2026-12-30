@@ -315,7 +315,7 @@ pub fn run_stage2_worker(
     let clud_sha = sha256_file_hex(&clud_path)?;
 
     let local_tmp = temp_stage_dir("worker")?;
-    let _cleanup = StageCleanup {
+    let mut cleanup = StageCleanup {
         local_dir: local_tmp.clone(),
         remote_ssh: Some(ssh.clone()),
     };
@@ -347,13 +347,19 @@ pub fn run_stage2_worker(
         &format!("{REMOTE_STAGE_DIR}/stage2-worker.yml"),
     )?;
 
-    let cmd = format!(
+    let cmd = stage2_worker_remote_cmd(&clud_sha);
+    ssh_run(ssh, &cmd)?;
+    cleanup.remote_ssh = None;
+    Ok(())
+}
+
+fn stage2_worker_remote_cmd(clud_sha: &str) -> String {
+    format!(
         "sudo ansible-playbook -c local -i localhost, \
          {REMOTE_STAGE_DIR}/stage2-worker.yml \
-         -e clud_sha256={clud_sha}"
-    );
-    ssh_run(ssh, &cmd)?;
-    Ok(())
+         -e clud_sha256={clud_sha} && \
+         sudo rm -rf {REMOTE_STAGE_DIR}"
+    )
 }
 
 fn temp_stage_dir(tag: &str) -> Result<PathBuf> {
@@ -482,5 +488,15 @@ mod tests {
 
         let missing = find_stage_bins_in_dirs(&candidates, &["nonexistent"]);
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn stage2_worker_cleans_up_remote_stage_dir_within_same_ssh_session() {
+        let cmd = stage2_worker_remote_cmd("deadbeef");
+        assert!(
+            cmd.contains(&format!("sudo rm -rf {REMOTE_STAGE_DIR}")),
+            "worker Stage 2 must remove {REMOTE_STAGE_DIR} inside the same \
+             SSH connection before TCP 22 is sealed: {cmd}"
+        );
     }
 }
