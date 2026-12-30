@@ -736,6 +736,12 @@ fn apply_heartbeat_response(
                 "failed to reconcile k3s reservations drop-in on startup"
             );
         }
+        if let Err(err) = driver.ensure_storage_host_prereqs() {
+            warn!(
+                error = %err,
+                "failed to reconcile Longhorn host storage prerequisites"
+            );
+        }
     }
 
     if force_reconcile || manifest_advanced || psks_changed {
@@ -804,6 +810,7 @@ mod tests {
         fail_wg_calls: AtomicUsize,
         fw_calls: AtomicUsize,
         k3s_res_calls: AtomicUsize,
+        storage_prereq_calls: AtomicUsize,
         last_ssh_allowed: std::sync::Mutex<Option<bool>>,
     }
 
@@ -814,6 +821,7 @@ mod tests {
                 fail_wg_calls: AtomicUsize::new(fail_wg_calls),
                 fw_calls: AtomicUsize::new(0),
                 k3s_res_calls: AtomicUsize::new(0),
+                storage_prereq_calls: AtomicUsize::new(0),
                 last_ssh_allowed: std::sync::Mutex::new(None),
             }
         }
@@ -857,6 +865,10 @@ mod tests {
         fn reconcile_k3s_reservations(&self, _: NodeRole) -> Result<bool> {
             self.k3s_res_calls.fetch_add(1, Ordering::SeqCst);
             Ok(true)
+        }
+        fn ensure_storage_host_prereqs(&self) -> Result<()> {
+            self.storage_prereq_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
         fn collect_capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::default()
@@ -1298,6 +1310,11 @@ mod tests {
             1,
             "startup reconcile must apply k3s reservations drop-in on upgraded nodes"
         );
+        assert_eq!(
+            driver.storage_prereq_calls.load(Ordering::SeqCst),
+            1,
+            "startup reconcile must ensure Longhorn host storage prerequisites"
+        );
 
         // Steady-state heartbeats (force_reconcile=false) must not re-run it.
         apply_heartbeat_response(
@@ -1311,6 +1328,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(driver.k3s_res_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.storage_prereq_calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

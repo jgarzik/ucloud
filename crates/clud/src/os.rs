@@ -10,9 +10,13 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use tracing::{info, warn};
 use ucloud_core::{
-    validate_wg_endpoint, DiskDevice, DiskMediaType, GpuDevice, GpuVendor,
-    MaintenancePolicy, NodeCapabilities, NodeId, NodeRole, WireGuardPeer,
+    compute_storage_reserve_bytes, validate_wg_endpoint, DiskDevice,
+    DiskMediaType, GpuDevice, GpuVendor, MaintenancePolicy, NodeCapabilities,
+    NodeId, NodeRole, RootFilesystemStats, WireGuardPeer,
 };
+
+/// Default data directory on the node root filesystem used by Longhorn V1.
+pub const UCLOUD_STORAGE_DATA_PATH: &str = "/var/lib/ucloud/storage";
 
 /// Ephemeral path passed to `wg syncconf wg0 <path>`.
 ///
@@ -76,6 +80,7 @@ pub trait OsDriver: Send + Sync {
     ) -> Result<()>;
     fn install_systemd_unit(&self, name: &str, content: &str) -> Result<()>;
     fn reconcile_k3s_reservations(&self, role: NodeRole) -> Result<bool>;
+    fn ensure_storage_host_prereqs(&self) -> Result<()>;
     fn collect_capabilities(&self) -> NodeCapabilities;
     fn is_k3s_active(&self, role: NodeRole) -> bool;
     fn read_boot_id(&self) -> Option<String>;
@@ -225,6 +230,49 @@ impl OsDriver for UbuntuLtsDriver {
         Ok(changed)
     }
 
+    fn ensure_storage_host_prereqs(&self) -> Result<()> {
+        std::fs::create_dir_all(UCLOUD_STORAGE_DATA_PATH)
+            .with_context(|| format!("creating {UCLOUD_STORAGE_DATA_PATH}"))?;
+        let has_iscsid = Path::new("/sbin/iscsid").exists()
+            || Path::new("/usr/sbin/iscsid").exists();
+        let has_nfs = Path::new("/sbin/mount.nfs").exists()
+            || Path::new("/usr/sbin/mount.nfs").exists();
+        if !has_iscsid || !has_nfs {
+            info!(
+                has_iscsid,
+                has_nfs,
+                "installing Longhorn host prerequisites (open-iscsi, nfs-common)"
+            );
+            let _ = run_cmd_with_timeout(
+                "apt-get",
+                &["-o", "DPkg::Lock::Timeout=180", "update", "-qq"],
+                std::time::Duration::from_secs(120),
+            );
+            let out = Command::new("apt-get")
+                .env("DEBIAN_FRONTEND", "noninteractive")
+                .args([
+                    "-o",
+                    "DPkg::Lock::Timeout=180",
+                    "install",
+                    "-y",
+                    "-qq",
+                    "open-iscsi",
+                    "nfs-common",
+                ])
+                .output()
+                .context("installing open-iscsi and nfs-common")?;
+            if !out.status.success() {
+                bail!(
+                    "apt-get install open-iscsi nfs-common failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+        let _ = run_cmd("modprobe", &["iscsi_tcp"]);
+        let _ = run_cmd("systemctl", &["enable", "--now", "iscsid"]);
+        Ok(())
+    }
+
     fn collect_capabilities(&self) -> NodeCapabilities {
         let cpu_cores = std::thread::available_parallelism()
             .map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
@@ -238,6 +286,12 @@ impl OsDriver for UbuntuLtsDriver {
         let ucloud_version = Some(read_ucloud_version());
         let arch = Some(deb_arch().to_string());
         let disks = discover_disks();
+        let root_media = disks
+            .iter()
+            .find(|d| d.os_disk)
+            .or_else(|| disks.first())
+            .map(DiskDevice::effective_media_type);
+        let root_fs = discover_root_fs(root_media);
         let gpus = discover_gpus();
         let gpu_count = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
 
@@ -253,7 +307,7 @@ impl OsDriver for UbuntuLtsDriver {
             arch,
             ucloud_version,
             etcd_version,
-            root_fs: None,
+            root_fs,
         }
     }
 
@@ -421,7 +475,8 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
     let node_rules = match format_ipv4_set(&spec.cluster_node_wg_ips) {
         Some(set) => format!(
             "        iifname \"wg0\" ip saddr {set} udp dport 8472 accept\n\
-             \x20       iifname \"wg0\" ip saddr {set} tcp dport 10250 accept\n"
+             \x20       iifname \"wg0\" ip saddr {set} tcp dport 10250 accept\n\
+             \x20       iifname \"wg0\" ip saddr {set} tcp dport {{ 9500-9502, 10000-32767 }} accept\n"
         ),
         None => String::new(),
     };
@@ -715,6 +770,48 @@ struct LsblkEntry {
     mountpoints: Option<Vec<Option<String>>>,
     #[serde(default)]
     children: Vec<LsblkEntry>,
+}
+
+/// Probes `/` filesystem statistics via `stat -f -c '%S %b %f %a' /`
+/// (locale-independent, zero unsafe code, unaffected by long MDRAID/LVM
+/// device names).
+fn discover_root_fs(
+    media_type: Option<DiskMediaType>,
+) -> Option<RootFilesystemStats> {
+    let raw = run_cmd_with_timeout(
+        "stat",
+        &["-f", "-c", "%S %b %f %a", "/"],
+        std::time::Duration::from_secs(5),
+    )?;
+    parse_stat_fs_output(&raw, media_type)
+}
+
+/// Parses `stat -f -c '%S %b %f %a' /` output into [`RootFilesystemStats`].
+pub fn parse_stat_fs_output(
+    raw: &str,
+    media_type: Option<DiskMediaType>,
+) -> Option<RootFilesystemStats> {
+    let mut parts = raw.split_whitespace();
+    let block_size: u64 = parts.next()?.parse().ok()?;
+    let total_blocks: u64 = parts.next()?.parse().ok()?;
+    let free_blocks: u64 = parts.next()?.parse().ok()?;
+    let avail_blocks: u64 = parts.next()?.parse().ok()?;
+    if block_size == 0 || total_blocks == 0 {
+        return None;
+    }
+    let total_bytes = block_size.saturating_mul(total_blocks);
+    let used_bytes =
+        block_size.saturating_mul(total_blocks.saturating_sub(free_blocks));
+    let available_bytes = block_size.saturating_mul(avail_blocks);
+    let reserved_bytes = compute_storage_reserve_bytes(total_bytes);
+    Some(RootFilesystemStats {
+        mountpoint: "/".to_string(),
+        total_bytes,
+        used_bytes,
+        available_bytes,
+        reserved_bytes,
+        media_type,
+    })
 }
 
 fn json_val_to_u64(v: Option<&serde_json::Value>) -> Option<u64> {
@@ -1598,5 +1695,45 @@ mod tests {
         assert_eq!(gpus[2].vendor, GpuVendor::Amd);
         assert_eq!(gpus[2].pci_address, "0000:04:00.0");
         assert!(gpus[2].compute_ready);
+    }
+
+    #[test]
+    fn parse_stat_fs_output_computes_honest_usage_and_clamped_reserve() {
+        let fs = parse_stat_fs_output(
+            "4096 122000000 118000000 112000000\n",
+            Some(DiskMediaType::Nvme),
+        )
+        .unwrap();
+        assert_eq!(fs.mountpoint, "/");
+        assert_eq!(fs.total_bytes, 4096 * 122_000_000);
+        assert_eq!(fs.used_bytes, 4096 * 4_000_000);
+        assert_eq!(fs.available_bytes, 4096 * 112_000_000);
+        assert_eq!(fs.media_type, Some(DiskMediaType::Nvme));
+        assert_eq!(
+            fs.reserved_bytes,
+            compute_storage_reserve_bytes(fs.total_bytes)
+        );
+        assert!(fs.pool_available_bytes() < fs.available_bytes);
+        assert!(parse_stat_fs_output("", None).is_none());
+        assert!(parse_stat_fs_output("0 100 50 50", None).is_none());
+    }
+
+    #[test]
+    fn nftables_rules_scope_longhorn_ports_strictly_to_cluster_nodes_on_wg0() {
+        let rules = render_nftables_rules(&FirewallSpec {
+            wireguard_port: 51820,
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: false,
+            controller_wg_ips: vec![Ipv4Addr::new(10, 81, 0, 1)],
+            cluster_node_wg_ips: vec![
+                Ipv4Addr::new(10, 81, 0, 1),
+                Ipv4Addr::new(10, 81, 0, 2),
+            ],
+        });
+        assert!(rules.contains(
+            "iifname \"wg0\" ip saddr { 10.81.0.1, 10.81.0.2 } tcp dport { 9500-9502, 10000-32767 } accept"
+        ));
     }
 }

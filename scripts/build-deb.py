@@ -115,6 +115,7 @@ def build_ucloud_node(
             "Maintainer: Ulti-cloud Contributors <maintainers@ucloud.invalid>\n"
             "Homepage: https://github.com/jgarzik/ucloud\n"
             "Depends: ca-certificates, curl, jq, nftables, wireguard-tools\n"
+            "Recommends: open-iscsi, nfs-common\n"
             "Description: Ulti-cloud host node agent (clud) and Cluster 0 controller (ucloud-ctl)\n"
             " Provides the hardened Ulti-cloud host daemon (clud) and unprivileged\n"
             " Cluster 0 controller, CA, and WireGuard coordinator (ucloud-ctl).\n"

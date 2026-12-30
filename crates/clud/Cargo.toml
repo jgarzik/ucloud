@@ -16,6 +16,7 @@ maintainer = "Ulti-cloud Contributors <maintainers@ucloud.invalid>"
 section = "admin"
 priority = "optional"
 depends = "ca-certificates, curl, jq, nftables, wireguard-tools"
+recommends = "open-iscsi, nfs-common"
 maintainer-scripts = "../../packaging/debian/ucloud-node"
 assets = [
     ["target/release/clud", "usr/bin/clud", "755"],

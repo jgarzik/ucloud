@@ -38,6 +38,8 @@ pub fn emit_stage1_cloud_init(
         "  - nftables\n",
         "  - unattended-upgrades\n",
         "  - jq\n",
+        "  - open-iscsi\n",
+        "  - nfs-common\n",
     ));
     if let Some(key) = ssh_pubkey {
         let _ = write!(
@@ -78,7 +80,9 @@ pub fn emit_stage1_post_install_script() -> String {
         "  wireguard-tools \\\n",
         "  nftables \\\n",
         "  unattended-upgrades \\\n",
-        "  jq\n",
+        "  jq \\\n",
+        "  open-iscsi \\\n",
+        "  nfs-common\n",
     )
     .to_string()
 }
