@@ -1785,12 +1785,12 @@ fn print_node_gpus(gpus: &[ucloud_core::GpuDevice]) {
 }
 
 fn format_node_storage_summary(disks: &[ucloud_core::DiskDevice]) -> String {
-    if disks.is_empty() {
-        return "-".to_string();
-    }
     let mut by_media: std::collections::BTreeMap<&'static str, (usize, u64)> =
         std::collections::BTreeMap::new();
     for d in disks {
+        if d.size_bytes == 0 {
+            continue;
+        }
         let label = match d.effective_media_type() {
             ucloud_core::DiskMediaType::Nvme => "NVMe",
             ucloud_core::DiskMediaType::Ssd => "SSD",
@@ -1799,6 +1799,9 @@ fn format_node_storage_summary(disks: &[ucloud_core::DiskDevice]) -> String {
         let entry = by_media.entry(label).or_insert((0, 0));
         entry.0 += 1;
         entry.1 = entry.1.saturating_add(d.size_bytes);
+    }
+    if by_media.is_empty() {
+        return "-".to_string();
     }
     let parts: Vec<String> = by_media
         .into_iter()
