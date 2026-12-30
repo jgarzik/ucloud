@@ -428,17 +428,45 @@ fn resolve_github_release_deb_target(
     );
     let raw = curl_fetch_text(&manifest_url)
         .with_context(|| format!("fetching {manifest_url}"))?;
-    let manifest: ReleaseManifest =
-        serde_json::from_str(&raw).context("parsing release-manifest.json")?;
 
     if !skip_provenance {
         verify_release_manifest_provenance(&repo, &raw)?;
     }
 
+    parse_release_manifest_deb_target(&repo, &tag, &raw)
+}
+
+/// Parses and validates a GitHub Release `release-manifest.json` into a
+/// multi-arch `ucloud-node` `.deb` `UpgradeTarget`.
+pub fn parse_release_manifest_deb_target(
+    repo: &str,
+    tag: &str,
+    raw: &str,
+) -> Result<UpgradeTarget> {
+    let manifest: ReleaseManifest =
+        serde_json::from_str(raw).context("parsing release-manifest.json")?;
     let mut artifacts = BTreeMap::new();
     for entry in &manifest.artifacts {
         if entry.package != "ucloud-node" {
             continue;
+        }
+        let sha = entry.sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!(
+                "invalid SHA-256 digest `{}` for `{}` in release `{tag}`",
+                entry.sha256,
+                entry.filename
+            );
+        }
+        if entry.filename.is_empty()
+            || entry.filename.contains('/')
+            || entry.filename.contains('\\')
+            || entry.filename.contains("..")
+        {
+            bail!(
+                "unsafe artifact filename `{}` in release `{tag}`",
+                entry.filename
+            );
         }
         let url = format!(
             "https://github.com/{repo}/releases/download/{tag}/{}",
@@ -447,7 +475,7 @@ fn resolve_github_release_deb_target(
         artifacts.insert(
             entry.arch.clone(),
             UpgradeArchArtifact {
-                sha256: entry.sha256.to_ascii_lowercase(),
+                sha256: sha,
                 source: UpgradeArtifactSource::Url { url },
             },
         );
@@ -653,5 +681,59 @@ mod tests {
         assert_eq!(ver, "0.2.0");
         assert_eq!(arch, "arm64");
         assert!(parse_deb_filename(Path::new("bad.deb")).is_err());
+    }
+
+    #[test]
+    fn parses_release_manifest_and_rejects_bad_sha_or_path_traversal() {
+        let sha_amd = "a".repeat(64);
+        let sha_arm = "b".repeat(64);
+        let valid = format!(
+            r#"{{
+                "version": "0.2.0",
+                "artifacts": [
+                    {{"package":"ucloud-node","arch":"amd64","filename":"ucloud-node_0.2.0_amd64.deb","sha256":"{sha_amd}"}},
+                    {{"package":"ucloud-node","arch":"arm64","filename":"ucloud-node_0.2.0_arm64.deb","sha256":"{sha_arm}"}},
+                    {{"package":"ucloud-cli","arch":"amd64","filename":"ucloud-cli_0.2.0_amd64.deb","sha256":"{sha_amd}"}}
+                ]
+            }}"#
+        );
+        let target = parse_release_manifest_deb_target(
+            "example/ucloud",
+            "v0.2.0",
+            &valid,
+        )
+        .unwrap();
+        assert_eq!(target.version, "0.2.0");
+        assert_eq!(target.artifacts.len(), 2);
+        assert_eq!(target.artifacts["amd64"].sha256, sha_amd);
+        assert_eq!(target.artifacts["arm64"].sha256, sha_arm);
+
+        let bad_sha = r#"{
+            "version": "0.2.0",
+            "artifacts": [
+                {"package":"ucloud-node","arch":"amd64","filename":"ucloud-node_0.2.0_amd64.deb","sha256":"not-hex"}
+            ]
+        }"#;
+        assert!(parse_release_manifest_deb_target(
+            "example/ucloud",
+            "v0.2.0",
+            bad_sha
+        )
+        .is_err());
+
+        let traversal = format!(
+            r#"{{
+                "version": "0.2.0",
+                "artifacts": [
+                    {{"package":"ucloud-node","arch":"amd64","filename":"../evil.deb","sha256":"{sha_amd}"}}
+                ]
+            }}"#
+        );
+        assert!(parse_release_manifest_deb_target(
+            "example/ucloud",
+            "v0.2.0",
+            &traversal
+        )
+        .is_err());
     }
 }

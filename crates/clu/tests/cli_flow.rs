@@ -1355,3 +1355,113 @@ async fn clu_user_quota_and_node_ux_flows_work_end_to_end() {
 
     server.abort();
 }
+
+const PTY_TOTP_TEST_SCRIPT: &str = r#"
+import base64, hashlib, hmac, os, pty, re, select, struct, subprocess, sys, time
+
+clu_bin, cfg_dir, endpoint = sys.argv[1:4]
+env = os.environ.copy()
+env["UCLOUD_CONFIG_DIR"] = cfg_dir
+env.pop("UCLOUD_ELEVATION_PASSPHRASE", None)
+
+def totp_code(secret_b32: str, step: int) -> str:
+    pad = "=" * ((8 - len(secret_b32) % 8) % 8)
+    key = base64.b32decode(secret_b32 + pad, casefold=True)
+    msg = struct.pack(">Q", step)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[off:off+4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+def run_pty(args, feed_fn):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [clu_bin, "--endpoint", endpoint, *args],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+    )
+    os.close(slave)
+    buf = ""
+    fed = False
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(master, 4096).decode("utf-8", "replace")
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if not fed:
+                to_send = feed_fn(buf)
+                if to_send is not None:
+                    os.write(master, (to_send + "\n").encode())
+                    fed = True
+        elif proc.poll() is not None:
+            break
+    os.close(master)
+    rc = proc.wait(timeout=10)
+    return rc, buf
+
+now_step = int(time.time()) // 30
+secret_holder = []
+
+def feed_enroll(buf: str):
+    m = re.search(r"Secret \(Base32\):\s*([A-Z2-7]+)", buf)
+    if m and "6-digit code" in buf:
+        secret_holder.append(m.group(1))
+        # Enroll using previous 30s window (valid under +/-1 skew) so current
+        # window is immediately usable for elevation without a 30s sleep!
+        return totp_code(m.group(1), now_step - 1)
+    return None
+
+rc, out = run_pty(["sudo", "enroll", "--factor", "totp"], feed_enroll)
+assert rc == 0 and "Enrolled RFC 6238 TOTP" in out, f"enroll failed ({rc}):\n{out}"
+secret = secret_holder[0]
+cur_code = totp_code(secret, now_step)
+
+# Elevate with current-window TOTP code -> must succeed!
+rc2, out2 = run_pty(
+    ["sudo", "--factor", "totp", "--no-cache", "--", clu_bin, "--endpoint", endpoint, "cluster", "seal", "--force"],
+    lambda b: cur_code if "6-digit TOTP code" in b else None,
+)
+assert rc2 == 0 and "Break-glass SSH sealed cluster-wide" in out2, f"totp sudo failed ({rc2}):\n{out2}"
+
+# Replaying the exact same TOTP code must be rejected!
+rc3, out3 = run_pty(
+    ["sudo", "--factor", "totp", "--no-cache", "--", clu_bin, "--endpoint", endpoint, "cluster", "seal", "--force"],
+    lambda b: cur_code if "6-digit TOTP code" in b else None,
+)
+assert rc3 != 0, f"replayed TOTP code unexpectedly succeeded:\n{out3}"
+print("PTY_TOTP_OK")
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clu_sudo_totp_enroll_elevate_and_replay_rejection_work_in_pty() {
+    let work = TempDir::new().unwrap();
+    let admin_cfg = work.path().join("admin-cfg");
+    let init_out = seed_test_org_for_cli(work.path(), &admin_cfg);
+    let (endpoint, server) =
+        spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+
+    let clu_bin = env!("CARGO_BIN_EXE_clu");
+    let pty_out = Command::new("python3")
+        .args([
+            "-c",
+            PTY_TOTP_TEST_SCRIPT,
+            clu_bin,
+            admin_cfg.to_str().unwrap(),
+            &endpoint,
+        ])
+        .output()
+        .expect("running PTY TOTP test via python3");
+    assert_ok(&pty_out, "clu sudo --factor totp PTY E2E");
+    assert!(
+        String::from_utf8_lossy(&pty_out.stdout).contains("PTY_TOTP_OK"),
+        "missing PTY_TOTP_OK:\n{}",
+        String::from_utf8_lossy(&pty_out.stdout)
+    );
+
+    server.abort();
+}
