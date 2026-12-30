@@ -434,11 +434,12 @@ administrators across both `ucloud-ctl` and Kubernetes (`k3s`):
   elevation lease backed by Argon2id passphrase (RFC 9106) or TOTP (RFC 6238):
   ```bash
   clu sudo enroll                              # set passphrase or TOTP once
-  clu sudo status                              # view enrollment & active leases
+  clu sudo                                     # elevated admin shell (15m, auto-drops on exit)
+  clu sudo --ttl 30m --reason "upgrade"        # elevated admin shell (max 60m)
   clu sudo -- clu cluster seal                 # 5m per-terminal tmpfs lease
   clu sudo -- kubectl -n kube-system get pods  # reuses active terminal lease
   clu sudo --no-cache -- clu cluster seal      # strict one-shot (instant drop)
-  clu sudo shell --ttl 15m --reason "upgrade"  # elevated subshell (max 60m)
+  clu sudo status                              # view enrollment & active leases
   clu sudo -k                                  # revoke active lease immediately
   ```
   Elevated mTLS certificates and per-lease Kubernetes `ServiceAccount` tokens

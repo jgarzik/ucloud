@@ -791,7 +791,7 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
     );
     eprintln!(
         "[ucloud:ADMIN] Expires at {exp_hhmmss} (non-renewable). \
-         Type `exit` or run `clu sudo drop` to revoke immediately."
+         Type `exit` or run `clu sudo -k` to revoke immediately."
     );
     if session.has_kubeconfig {
         eprintln!(
@@ -802,11 +802,24 @@ pub async fn cmd_sudo_shell(opts: SudoOpts) -> Result<i32> {
 
     let mut cmd = TokioCommand::new(&shell);
     apply_elevation_env(&mut cmd, &session, opts.endpoint.as_deref());
-    let prompt = format!(
-        "[ucloud:ADMIN:{} until {exp_hhmmss}] \\u@\\h:\\w\\$ ",
-        session.org_name
-    );
-    cmd.env("PS1", prompt);
+    let prompt_prefix =
+        format!("[ucloud:ADMIN:{} until {exp_hhmmss}] ", session.org_name);
+    let is_interactive_bash = std::io::stdin().is_terminal()
+        && Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "bash");
+    if is_interactive_bash {
+        let rcfile = session.dir.join("bashrc");
+        let rc_body = format!(
+            "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n\
+             PS1='{prompt_prefix}'\"${{PS1:-\\u@\\h:\\w\\$ }}\"\n"
+        );
+        if write_mode(&rcfile, &rc_body, 0o600).is_ok() {
+            cmd.arg("--rcfile").arg(&rcfile);
+        }
+    }
+    cmd.env("PS1", format!("{prompt_prefix}\\u@\\h:\\w\\$ "));
 
     let lease_id = session.lease.lease_id.clone();
     let exit_code = run_child_with_signal_cleanup(cmd, &shell)
@@ -1374,7 +1387,7 @@ fn wipe_ephemeral_dir(dir: &Path) {
     if !valid_name {
         return;
     }
-    for name in ["elevated.key", "kubeconfig", "elevated.crt"] {
+    for name in ["elevated.key", "kubeconfig", "elevated.crt", "bashrc"] {
         let p = dir.join(name);
         if p.exists() && !p.is_symlink() {
             let _ = secure_delete_file(&p);

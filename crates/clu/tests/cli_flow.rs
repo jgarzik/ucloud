@@ -1070,3 +1070,74 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
     );
     assert!(!enrolled_cfg.join("roots").join("acme.root.json").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_clu_sudo_elevates_shell_and_revokes_on_exit() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let work = TempDir::new().unwrap();
+    let admin_cfg = work.path().join("admin-cfg");
+    let init_out = seed_test_org_for_cli(work.path(), &admin_cfg);
+    let (endpoint, server) =
+        spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+
+    enroll_test_sudo(&admin_cfg, &endpoint);
+
+    // Standing admin without `clu sudo` must be denied mutating admin ops.
+    let denied = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "cluster", "seal", "--force"],
+    );
+    assert!(!denied.status.success());
+
+    // Bare `clu sudo` (no subcommand, no `-- <cmd>`) MUST elevate privileges
+    // into an elevated subshell where mutating admin commands succeed directly.
+    let clu_bin = env!("CARGO_BIN_EXE_clu");
+    let mut child = Command::new(clu_bin)
+        .env("UCLOUD_CONFIG_DIR", &admin_cfg)
+        .env("UCLOUD_ELEVATION_PASSPHRASE", TEST_SUDO_PASSPHRASE)
+        .env("SHELL", "/bin/sh")
+        .args(["--endpoint", &endpoint, "sudo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning bare `clu sudo`");
+
+    let script = format!(
+        "test -n \"$UCLOUD_ELEVATION_LEASE\" && \
+         test -n \"$KUBECONFIG\" && \
+         \"{clu_bin}\" --endpoint \"{endpoint}\" cluster seal --force\n"
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_ok(&out, "bare `clu sudo` elevated shell");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Break-glass SSH sealed cluster-wide"),
+        "bare `clu sudo` must execute elevated admin commands, got:\n\
+         stdout={stdout}\nstderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Immediately after exiting the elevated shell, privileges must be dropped.
+    let status =
+        run_clu(&admin_cfg, &["--endpoint", &endpoint, "sudo", "status"]);
+    assert_ok(&status, "clu sudo status after shell exit");
+    assert!(String::from_utf8_lossy(&status.stdout)
+        .contains("Active leases:  none"));
+
+    let denied_again = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "cluster", "unseal", "--ttl", "5m"],
+    );
+    assert!(!denied_again.status.success());
+
+    server.abort();
+}

@@ -809,24 +809,21 @@ async fn dispatch_sudo(
             Ok(0)
         }
         None => {
+            let opts = sudo::SudoOpts {
+                org,
+                endpoint,
+                role: base_role,
+                ttl: args.ttl,
+                reason: args.reason,
+                factor: base_factor,
+                passphrase_fd: args.elevation_passphrase_fd,
+                no_cache: args.no_cache,
+            };
             if args.command.is_empty() {
-                sudo::cmd_sudo_status(org.as_deref(), endpoint).await?;
-                return Ok(0);
+                sudo::cmd_sudo_shell(opts).await
+            } else {
+                sudo::cmd_sudo_exec(opts, &args.command).await
             }
-            sudo::cmd_sudo_exec(
-                sudo::SudoOpts {
-                    org,
-                    endpoint,
-                    role: base_role,
-                    ttl: args.ttl,
-                    reason: args.reason,
-                    factor: base_factor,
-                    passphrase_fd: args.elevation_passphrase_fd,
-                    no_cache: args.no_cache,
-                },
-                &args.command,
-            )
-            .await
         }
     }
 }
