@@ -7,9 +7,10 @@ Open milestones and planned phases.
 - Automatic activation of Longhorn (distributed block and RWX shared
   filesystem) and Garage or SeaweedFS (S3-compatible object storage) once
   two or more storage-eligible nodes join.
-- Automated discovery, wiping/formatting, and claiming of non-OS-root block
-  devices under the total node ownership contract, paired with `clud` GPU
-  and NVMe labels and taints for capability-aware scheduling.
+- Automated wiping, formatting, and claiming of unclaimed non-OS-root block
+  devices under the total node ownership contract, plus automatic AMD/NVIDIA
+  Kubernetes GPU device plugin deployment and optional GPU node taints
+  building on `clud` storage/GPU discovery and `ucloud.io/*` node labels.
 - Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
   in Global Manifest recovery metadata.
 

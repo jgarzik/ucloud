@@ -263,21 +263,32 @@ Built-in roles: `viewer`, `developer`, `maintenance-agent`, `operator`,
 `cluster-admin`, `org-admin`. Non-human principals cannot hold `org-admin` or
 `cluster-admin`.
 
-Inspect inventory standing (no `clu sudo` needed) or revoke when elevated:
+Inspect inventory standing (no `clu sudo` needed), override per-user
+Kubernetes quotas for large-RAM/CPU jobs, or revoke when elevated:
 
 ```bash
 clu user list
 clu user show bob
+clu user quota show bob
 clu wg list
-clu node list
-clu node show node1
+clu node list             # add --all to include revoked nodes
+clu node show node1       # or: clu node show --all
 
 clu sudo
+clu user quota set bob --cpu 24 --memory 96Gi --max-pods 64
+clu user quota reset bob
 clu user revoke bob
 clu wg revoke <device-id>
 clu node revoke <hostname-or-id>
 clu sudo -k
 ```
+
+By default (`[user_quotas].mode = "auto"`), Cluster 0 scales user namespace
+quotas to half the average non-revoked node CPU and RAM (floored at `8` CPU
+and `16Gi` RAM, with `requests == limits`), automatically reconciling users
+without an explicit override. `clud` also discovers host disks (OS vs. free
+NVMe/SSD/HDD) and compute GPUs (AMD/NVIDIA/Intel, excluding BMCs), syncing
+`ucloud.io/*` capability labels onto Kubernetes nodes.
 
 Revoking a user cascades immediately across mTLS API auth (including
 `principal_id` binding), workstation WireGuard peers, elevation leases, and

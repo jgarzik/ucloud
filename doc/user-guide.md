@@ -40,10 +40,11 @@ clu whoami
 Inspect cluster health, nodes, bare-metal hardware, and principals:
 
 ```bash
-clu status          # or: clu cluster status
-clu node list       # alias: clu node ls
-clu node show       # alias: clu node inspect [node]
-clu user show       # alias: clu user inspect [user]
+clu status             # or: clu cluster status (includes fleet capacity)
+clu node list          # alias: clu node ls (add --all for revoked nodes)
+clu node show --all    # alias: clu node inspect [node]
+clu user show          # alias: clu user inspect [user] (includes quota)
+clu user quota show    # inspect your effective Kubernetes ResourceQuota
 ```
 
 Verify or refresh your local signed Global Manifest when needed:

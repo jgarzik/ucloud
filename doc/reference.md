@@ -55,9 +55,10 @@ object_storage_engine = "garage"
 auto_enable_distributed_min_nodes = 2
 
 [user_quotas]
-cpu_requests = "4"
+mode = "auto" # "auto" (avg node CPU/RAM / 2, floor 8c/16Gi) or "fixed"
+cpu_requests = "8"
 cpu_limits = "8"
-memory_requests = "8Gi"
+memory_requests = "16Gi"
 memory_limits = "16Gi"
 max_pods = 32
 ```
@@ -86,7 +87,7 @@ Common aliases: `ls` works for every `list` command; `inspect` works for
 | Setup & contexts | `clu init`, `clu bootstrap`, `clu enroll`, `clu context list\|show\|use\|delete` |
 | Cluster & status | `clu status` (`clu cluster status`), `clu whoami`, `clu cluster enable-ha\|upgrade\|seal\|unseal` |
 | Elevation (`ZSP`) | `clu sudo [cmd]`, `clu sudo -v\|-k\|-s`, `clu sudo enroll\|status\|drop` |
-| Inventory | `clu node list\|show\|add\|promote\|reboot\|revoke`, `clu user list\|show\|add\|invite\|revoke` |
+| Inventory | `clu node list\|show\|add\|promote\|reboot\|revoke`, `clu user list\|show\|quota\|add\|invite\|revoke` |
 | Networking & k8s | `clu wg up\|down\|status\|config\|list\|revoke`, `clu kubeconfig` |
 | Certificates | `clu cert issue\|renew\|list\|revoke` |
 | Maintenance | `clu maintenance status\|pause\|resume` |
