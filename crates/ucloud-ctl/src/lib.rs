@@ -6,6 +6,7 @@ pub mod maintenance;
 pub mod promote;
 pub mod server;
 pub mod state;
+pub mod storage;
 pub mod store;
 pub mod upgrade;
 

@@ -74,6 +74,7 @@ struct AppStateInner {
     label_sync_backoff_until:
         tokio::sync::Mutex<BTreeMap<NodeId, std::time::Instant>>,
     quota_reconcile_lock: tokio::sync::Mutex<()>,
+    storage_reconcile_lock: tokio::sync::Mutex<()>,
     dirty_quota_users: tokio::sync::Mutex<HashSet<String>>,
     synced_default_quota: tokio::sync::Mutex<Option<UserQuotaDefaults>>,
 }
@@ -122,6 +123,7 @@ impl AppState {
                     BTreeMap::new(),
                 ),
                 quota_reconcile_lock: tokio::sync::Mutex::new(()),
+                storage_reconcile_lock: tokio::sync::Mutex::new(()),
                 dirty_quota_users: tokio::sync::Mutex::new(HashSet::new()),
                 synced_default_quota: tokio::sync::Mutex::new(None),
             }),
@@ -188,6 +190,7 @@ impl AppState {
                     BTreeMap::new(),
                 ),
                 quota_reconcile_lock: tokio::sync::Mutex::new(()),
+                storage_reconcile_lock: tokio::sync::Mutex::new(()),
                 dirty_quota_users: tokio::sync::Mutex::new(HashSet::new()),
                 synced_default_quota: tokio::sync::Mutex::new(None),
             }),
@@ -268,6 +271,13 @@ impl AppState {
         self.inner.quota_reconcile_lock.lock().await
     }
 
+    /// Serializes storage pool / Longhorn Kubernetes reconciliation.
+    pub async fn lock_storage_reconcile(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.storage_reconcile_lock.lock().await
+    }
+
     /// Marks a user whose Kubernetes quota reconcile failed so the background
     /// reconciler retries them on subsequent heartbeats.
     pub async fn mark_quota_user_dirty(&self, username: &str) {
@@ -291,6 +301,7 @@ impl AppState {
         &self,
         node_id: &NodeId,
         hostname: &str,
+        site: &str,
         caps: &NodeCapabilities,
     ) {
         const LABEL_RETRY_BACKOFF: std::time::Duration =
@@ -298,7 +309,7 @@ impl AppState {
         if self.kubeconfig().is_none() || caps.cpu_cores == 0 {
             return;
         }
-        let desired = crate::k8s::render_node_capability_labels(caps);
+        let desired = crate::k8s::render_node_capability_labels(site, caps);
         {
             let guard = self.inner.synced_node_labels.lock().await;
             if guard.get(node_id) == Some(&desired) {
@@ -321,6 +332,7 @@ impl AppState {
         let ok = crate::k8s::reconcile_node_labels(
             self.kubeconfig(),
             hostname,
+            site,
             caps,
         )
         .await;
