@@ -509,7 +509,10 @@ pub fn render_k3s_server_unit(
            --tls-san={wg_ip} \\\n\
            --tls-san=c0.{org_domain} \\\n\
            --write-kubeconfig-mode=0640 \\\n\
-           --write-kubeconfig-group=ucloud\n\n\
+           --write-kubeconfig-group=ucloud \\\n\
+           --kubelet-arg=kube-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi \\\n\
+           --kubelet-arg=system-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi \\\n\
+           --kubelet-arg=eviction-hard=memory.available<150Mi,nodefs.available<5%\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
@@ -540,7 +543,10 @@ pub fn render_k3s_agent_unit(wg_ip: Ipv4Addr) -> String {
          ExecStartPre=-/sbin/modprobe overlay\n\
          ExecStart=/usr/local/bin/k3s agent \\\n\
            --node-ip={wg_ip} \\\n\
-           --flannel-iface=wg0\n\n\
+           --flannel-iface=wg0 \\\n\
+           --kubelet-arg=kube-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi \\\n\
+           --kubelet-arg=system-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi \\\n\
+           --kubelet-arg=eviction-hard=memory.available<150Mi,nodefs.available<5%\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
     )
@@ -1082,9 +1088,15 @@ mod tests {
         assert!(srv.contains("EnvironmentFile=-/etc/rancher/k3s/k3s.env"));
         assert!(srv.contains("--cluster-init"));
         assert!(srv.contains("wg-quick@wg0.service"));
+        assert!(srv.contains("kube-reserved="));
+        assert!(srv.contains("system-reserved="));
+        assert!(srv.contains("eviction-hard="));
         assert!(!srv.contains("K3S_TOKEN"));
 
         let agent = render_k3s_agent_unit(Ipv4Addr::new(10, 90, 0, 2));
+        assert!(agent.contains("kube-reserved="));
+        assert!(agent.contains("system-reserved="));
+        assert!(agent.contains("eviction-hard="));
         assert!(
             agent.contains("EnvironmentFile=-/etc/rancher/k3s/k3s-agent.env")
         );

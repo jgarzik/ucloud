@@ -552,7 +552,7 @@ def main() -> int:
         ).stdout
         assert "Capacity:" in st_out and "2.0 GiB free" in st_out, st_out
         assert "0 GPUs" in st_out, st_out
-        assert "User Quota:   default 8 CPU / 16Gi RAM / 32 pods (auto)" in st_out, st_out
+        assert "User Quota:   unlimited" in st_out, st_out
 
         nl_out = run_clu(
             bin_dir, cfg_dir, ["--endpoint", endpoint, "node", "list"]
@@ -594,8 +594,23 @@ def main() -> int:
         assert "ucloud.io/gpu-vendor" not in labels, labels
         log(f"VERIFIED: live k3s node worker-1 labels synced: { {k: v for k, v in labels.items() if k.startswith('ucloud.io/')} }")
 
-        # 4. Verify REAL Kubernetes ResourceQuota admission enforcement + override!
-        log("testing real k3s ResourceQuota enforcement via `clu sudo clu user quota set|reset`")
+        # 4. Verify REAL Kubernetes ResourceQuota: unlimited by default ->
+        #    opt-in cap rejects -> raised cap admits -> kubeconfig preserves ->
+        #    reset deletes ResourceQuota and restores unlimited!
+        log("verifying u-alice starts unlimited (no ResourceQuota) in live k3s")
+        rq_init = ssh_exec(
+            node1.ssh_port,
+            key_path,
+            "sudo k3s kubectl -n u-alice get resourcequota ucloud-default-quota",
+            check=False,
+        )
+        assert rq_init.returncode != 0 and "not found" in rq_init.stderr.lower(), (
+            f"unlimited default should not create a ResourceQuota wall:\n"
+            f"STDOUT: {rq_init.stdout}\nSTDERR: {rq_init.stderr}"
+        )
+        log("VERIFIED: u-alice has no hard ResourceQuota wall by default (Linux fair-share)")
+
+        log("testing real k3s ResourceQuota opt-in cap via `clu sudo clu user quota set|reset`")
         run_clu_sudo(
             bin_dir,
             cfg_dir,
@@ -671,24 +686,24 @@ def main() -> int:
         assert rq_after_kc["spec"]["hard"]["pods"] == "48", rq_after_kc
         log("VERIFIED: `clu kubeconfig` preserved per-user 1Gi / 48-pod override")
 
-        # Reset quota -> restores auto-scaled default (16Gi / 8 CPU / 32 pods) in k3s.
+        # Reset quota -> deletes ResourceQuota and restores unlimited default in k3s.
         run_clu_sudo(
             bin_dir,
             cfg_dir,
             endpoint,
             ["user", "quota", "reset", "alice"],
         )
-        rq_reset = json.loads(
-            ssh_exec(
-                node1.ssh_port,
-                key_path,
-                "sudo k3s kubectl -n u-alice get resourcequota ucloud-default-quota -o json",
-            ).stdout
+        rq_reset = ssh_exec(
+            node1.ssh_port,
+            key_path,
+            "sudo k3s kubectl -n u-alice get resourcequota ucloud-default-quota",
+            check=False,
         )
-        assert rq_reset["spec"]["hard"]["limits.memory"] == "16Gi", rq_reset
-        assert rq_reset["spec"]["hard"]["limits.cpu"] == "8", rq_reset
-        assert rq_reset["spec"]["hard"]["pods"] == "32", rq_reset
-        log("VERIFIED: `clu sudo clu user quota reset` restored 16Gi / 8 CPU default in live k3s")
+        assert rq_reset.returncode != 0 and "not found" in rq_reset.stderr.lower(), (
+            f"reset should delete ResourceQuota and restore unlimited:\n"
+            f"STDOUT: {rq_reset.stdout}\nSTDERR: {rq_reset.stderr}"
+        )
+        log("VERIFIED: `clu sudo clu user quota reset` removed ResourceQuota and restored unlimited fair-share in live k3s")
 
         log("ALL HARDWARE DISCOVERY, K8S LABEL, AND QUOTA E2E CHECKS PASSED!")
         return 0

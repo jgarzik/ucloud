@@ -600,9 +600,17 @@ mod tests {
 
     #[test]
     fn auto_user_quotas_scale_with_heterogeneous_fleet_and_ignore_revoked() {
-        let floor = UserQuotaDefaults::default();
-        // Small fleet hits floor (16Gi / 8 CPU) with requests == limits.
+        // Default mode is Unlimited (Linux single-server fair-share model).
+        let default_q = UserQuotaDefaults::default();
+        assert!(default_q.is_unlimited());
         let small = vec![fake_node("n1", NodeState::Ready, 4, 16)];
+        assert!(compute_auto_user_quotas(&small, &default_q).is_unlimited());
+
+        // Auto mode hits floor (16Gi / 8 CPU) on small fleets with requests == limits.
+        let floor = UserQuotaDefaults {
+            mode: UserQuotaMode::Auto,
+            ..UserQuotaDefaults::default()
+        };
         let q_small = compute_auto_user_quotas(&small, &floor);
         assert_eq!(q_small.cpu_requests, "8");
         assert_eq!(q_small.cpu_limits, "8");

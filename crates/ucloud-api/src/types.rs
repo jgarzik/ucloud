@@ -740,6 +740,6 @@ mod tests {
             "max_pods": 32
         }"#;
         let q: UserQuotaDefaults = serde_json::from_str(legacy_quota).unwrap();
-        assert_eq!(q.mode, UserQuotaMode::Auto);
+        assert_eq!(q.mode, UserQuotaMode::Unlimited);
     }
 }

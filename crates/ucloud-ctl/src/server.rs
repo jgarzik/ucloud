@@ -1426,10 +1426,22 @@ async fn set_user_quota(
                 "specify at least one quota field or `reset: true`".into(),
             ));
         }
-        let mut next = principal
-            .quota_override
-            .clone()
-            .unwrap_or_else(|| cluster_default.clone());
+        let mut next = principal.quota_override.clone().unwrap_or_else(|| {
+            if cluster_default.is_unlimited() {
+                // Starting an opt-in cap on an unlimited cluster only constrains
+                // the specific resources the admin explicitly passes.
+                ucloud_core::UserQuotaDefaults {
+                    mode: UserQuotaMode::Fixed,
+                    cpu_requests: String::new(),
+                    cpu_limits: String::new(),
+                    memory_requests: String::new(),
+                    memory_limits: String::new(),
+                    max_pods: 0,
+                }
+            } else {
+                cluster_default.clone()
+            }
+        });
         next.mode = UserQuotaMode::Fixed;
         if let Some(v) = req.cpu_requests {
             validate_k8s_quantity(&v)?;
@@ -6874,8 +6886,7 @@ mod tests {
         .await;
         assert_eq!(joined.node.hostname, "worker-big");
 
-        // Status aggregates fleet capacity & auto-scaled default quota
-        // (1 node reporting 32c / 128GiB -> avg/2 = 16 CPU / 64GiB).
+        // Status aggregates fleet capacity & Linux unlimited fair-share default.
         let st: ClusterStatus = srv
             .standing_admin
             .get(format!("{}/v1/status", srv.base))
@@ -6889,11 +6900,8 @@ mod tests {
         assert_eq!(st.total_gpus, 1);
         assert_eq!(st.total_storage_bytes, 9_000_000_000_000);
         assert_eq!(st.unclaimed_storage_bytes, 8_000_000_000_000);
-        let auto_q = st.default_user_quota.expect("default_user_quota");
-        assert_eq!(auto_q.cpu_requests, "16");
-        assert_eq!(auto_q.cpu_limits, "16");
-        assert_eq!(auto_q.memory_requests, "64Gi");
-        assert_eq!(auto_q.memory_limits, "64Gi");
+        let default_q = st.default_user_quota.expect("default_user_quota");
+        assert!(default_q.is_unlimited());
 
         // Standing non-elevated admin can READ quota, but CANNOT mutate (ZSP 403).
         let q0: UserQuotaResponse = srv
@@ -6906,7 +6914,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!q0.is_override);
-        assert_eq!(q0.effective.memory_limits, "64Gi");
+        assert!(q0.effective.is_unlimited());
 
         let denied = srv
             .standing_admin
@@ -6957,7 +6965,7 @@ mod tests {
         assert_eq!(q1.effective.memory_limits, "96Gi");
         assert_eq!(q1.effective.max_pods, 64);
 
-        // Reset restores cluster auto-scaled default.
+        // Reset restores unlimited fair-share cluster default.
         let q2: UserQuotaResponse = srv
             .admin
             .put(format!("{}/v1/users/alice/quota", srv.base))
@@ -6972,6 +6980,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!q2.is_override);
-        assert_eq!(q2.effective.memory_limits, "64Gi");
+        assert!(q2.effective.is_unlimited());
     }
 }

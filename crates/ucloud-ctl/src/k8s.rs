@@ -29,6 +29,10 @@ pub async fn reconcile_user_namespace(
     let result = apply_yaml(kc_path, &manifest).await;
     match result {
         Ok(()) => {
+            if quotas.is_unlimited() {
+                delete_user_resource_quota(kc_path, &principal.k8s_namespace)
+                    .await;
+            }
             cleanup_legacy_standing_admin_binding(
                 kc_path,
                 &principal.username,
@@ -122,6 +126,9 @@ pub async fn issue_user_kubeconfig_token(
 
     let manifest = render_user_k8s_yaml(principal, quotas);
     apply_yaml(kc_path, &manifest).await?;
+    if quotas.is_unlimited() {
+        delete_user_resource_quota(kc_path, &principal.k8s_namespace).await;
+    }
     cleanup_legacy_standing_admin_binding(kc_path, &principal.username).await;
 
     let output = Command::new(kubectl_bin())
@@ -239,6 +246,9 @@ pub async fn issue_elevated_kubeconfig_token(
 
     let base_manifest = render_user_k8s_yaml(principal, quotas);
     apply_yaml(kc_path, &base_manifest).await?;
+    if quotas.is_unlimited() {
+        delete_user_resource_quota(kc_path, &principal.k8s_namespace).await;
+    }
 
     let sa_name = elevated_lease_k8s_name(lease_id);
     let lease_yaml = render_elevated_lease_k8s_yaml(
@@ -765,6 +775,56 @@ pub fn render_cluster_viewer_role_yaml() -> &'static str {
     )
 }
 
+fn append_user_quota_yaml(
+    yaml: &mut String,
+    ns: &str,
+    quotas: &UserQuotaDefaults,
+) {
+    if quotas.is_unlimited() {
+        return;
+    }
+    let mut hard = String::new();
+    if !quotas.cpu_requests.is_empty() {
+        let _ =
+            writeln!(hard, "    requests.cpu: \"{}\"", quotas.cpu_requests);
+    }
+    if !quotas.cpu_limits.is_empty() {
+        let _ = writeln!(hard, "    limits.cpu: \"{}\"", quotas.cpu_limits);
+    }
+    if !quotas.memory_requests.is_empty() {
+        let _ = writeln!(
+            hard,
+            "    requests.memory: \"{}\"",
+            quotas.memory_requests
+        );
+    }
+    if !quotas.memory_limits.is_empty() {
+        let _ =
+            writeln!(hard, "    limits.memory: \"{}\"", quotas.memory_limits);
+    }
+    if quotas.max_pods > 0 {
+        let _ = writeln!(hard, "    pods: \"{}\"", quotas.max_pods);
+    }
+    if !hard.is_empty() {
+        let _ = write!(
+            yaml,
+            concat!(
+                "---\n",
+                "apiVersion: v1\n",
+                "kind: ResourceQuota\n",
+                "metadata:\n",
+                "  name: ucloud-default-quota\n",
+                "  namespace: {ns}\n",
+                "spec:\n",
+                "  hard:\n",
+                "{hard}",
+            ),
+            ns = ns,
+            hard = hard,
+        );
+    }
+}
+
 pub fn render_user_k8s_yaml(
     principal: &PrincipalRecord,
     quotas: &UserQuotaDefaults,
@@ -793,19 +853,34 @@ pub fn render_user_k8s_yaml(
             "metadata:\n",
             "  name: ucloud-user\n",
             "  namespace: {ns}\n",
-            "---\n",
-            "apiVersion: v1\n",
-            "kind: ResourceQuota\n",
-            "metadata:\n",
-            "  name: ucloud-default-quota\n",
-            "  namespace: {ns}\n",
-            "spec:\n",
-            "  hard:\n",
-            "    requests.cpu: \"{cpu_req}\"\n",
-            "    limits.cpu: \"{cpu_lim}\"\n",
-            "    requests.memory: \"{mem_req}\"\n",
-            "    limits.memory: \"{mem_lim}\"\n",
-            "    pods: \"{pods}\"\n",
+        ),
+        ns = ns,
+        user = user,
+    );
+
+    append_user_quota_yaml(&mut yaml, ns, quotas);
+
+    // Light defaultRequest enables Linux CFS fair sharing (`cpu.weight`) under
+    // contention without imposing artificial hard CPU/RAM caps on unlimited
+    // users. When an opt-in hard ResourceQuota constrains `limits.*`, supply
+    // matching `default` limits so pods omitting explicit `resources:` still
+    // pass admission cleanly.
+    let mut limit_defaults = String::new();
+    if !quotas.is_unlimited()
+        && (!quotas.cpu_limits.is_empty() || !quotas.memory_limits.is_empty())
+    {
+        limit_defaults.push_str("      default:\n");
+        if !quotas.cpu_limits.is_empty() {
+            limit_defaults.push_str("        cpu: \"500m\"\n");
+        }
+        if !quotas.memory_limits.is_empty() {
+            limit_defaults.push_str("        memory: \"512Mi\"\n");
+        }
+    }
+
+    let _ = write!(
+        yaml,
+        concat!(
             "---\n",
             "apiVersion: v1\n",
             "kind: LimitRange\n",
@@ -818,9 +893,7 @@ pub fn render_user_k8s_yaml(
             "      defaultRequest:\n",
             "        cpu: \"100m\"\n",
             "        memory: \"128Mi\"\n",
-            "      default:\n",
-            "        cpu: \"500m\"\n",
-            "        memory: \"512Mi\"\n",
+            "{limit_defaults}",
             "---\n",
             "apiVersion: rbac.authorization.k8s.io/v1\n",
             "kind: RoleBinding\n",
@@ -837,17 +910,32 @@ pub fn render_user_k8s_yaml(
             "  apiGroup: rbac.authorization.k8s.io\n",
         ),
         ns = ns,
-        user = user,
+        limit_defaults = limit_defaults,
         cluster_role = cluster_role,
-        cpu_req = quotas.cpu_requests,
-        cpu_lim = quotas.cpu_limits,
-        mem_req = quotas.memory_requests,
-        mem_lim = quotas.memory_limits,
-        pods = quotas.max_pods,
     );
 
     append_user_cluster_bindings(&mut yaml, principal);
     yaml
+}
+
+/// Removes `ResourceQuota/ucloud-default-quota` from a user's namespace when
+/// running in `UserQuotaMode::Unlimited` (or after `clu user quota reset`).
+async fn delete_user_resource_quota(kc_path: &Path, namespace: &str) {
+    let _ = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            namespace,
+            "delete",
+            "resourcequota",
+            "ucloud-default-quota",
+            "--ignore-not-found=true",
+            "--request-timeout=5s",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 /// Renders `kubectl label node` arguments expressing discovered hardware
@@ -1035,12 +1123,29 @@ mod tests {
         assert!(yaml.contains(
             "kind: ServiceAccount\nmetadata:\n  name: ucloud-user\n"
         ));
-        assert!(yaml.contains("spec:\n  hard:\n    requests.cpu:"));
+        // Unlimited default omits ResourceQuota and hard LimitRange defaults.
+        assert!(!yaml.contains("kind: ResourceQuota"));
+        assert!(!yaml.contains("      default:\n"));
         assert!(yaml.contains(
             "subjects:\n  - kind: ServiceAccount\n    name: ucloud-user\n"
         ));
         assert!(!yaml.contains("kind: User"));
         assert!(!yaml.contains("kind: ClusterRoleBinding"));
+
+        // Opt-in fixed cap emits ResourceQuota with requested hard limits.
+        let capped = UserQuotaDefaults {
+            mode: ucloud_core::UserQuotaMode::Fixed,
+            cpu_requests: String::new(),
+            cpu_limits: String::new(),
+            memory_requests: "16Gi".to_string(),
+            memory_limits: "16Gi".to_string(),
+            max_pods: 0,
+        };
+        let capped_yaml = render_user_k8s_yaml(&principal, &capped);
+        assert!(capped_yaml.contains("kind: ResourceQuota\n"));
+        assert!(capped_yaml.contains("limits.memory: \"16Gi\""));
+        assert!(!capped_yaml.contains("limits.cpu:"));
+        assert!(!capped_yaml.contains("pods:"));
 
         let mut admin = principal;
         admin.username = "alice".to_string();

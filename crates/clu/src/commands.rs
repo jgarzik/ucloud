@@ -536,38 +536,7 @@ pub async fn cmd_status(
         st.manifest_authoritative_rev, st.manifest_cache_rev
     );
     println!("Nodes:        {}/{} ready", st.ready_nodes, st.total_nodes);
-    if st.total_cpu_cores > 0 || st.total_memory_bytes > 0 {
-        let ram = crate::format::format_bytes_binary(st.total_memory_bytes);
-        let storage = if st.total_storage_bytes > 0 {
-            let total =
-                crate::format::format_bytes_binary(st.total_storage_bytes);
-            if st.unclaimed_storage_bytes > 0 {
-                let free = crate::format::format_bytes_binary(
-                    st.unclaimed_storage_bytes,
-                );
-                format!(", {total} disk ({free} free)")
-            } else {
-                format!(", {total} disk")
-            }
-        } else {
-            String::new()
-        };
-        let gpu_label = if st.total_gpus == 1 { "GPU" } else { "GPUs" };
-        println!(
-            "Capacity:     {} vCPU, {ram} RAM{storage}, {} {gpu_label}",
-            st.total_cpu_cores, st.total_gpus
-        );
-    }
-    if let Some(q) = &st.default_user_quota {
-        let mode = match q.mode {
-            ucloud_core::UserQuotaMode::Auto => "auto",
-            ucloud_core::UserQuotaMode::Fixed => "fixed",
-        };
-        println!(
-            "User Quota:   default {} CPU / {} RAM / {} pods ({mode})",
-            q.cpu_limits, q.memory_limits, q.max_pods
-        );
-    }
+    print_status_capacity_and_quota(&st);
     println!("Principals:   {} active", st.total_principals);
     println!("Certificates: {} active", st.active_certs);
     println!(
@@ -594,6 +563,52 @@ pub async fn cmd_status(
     println!("SSH Policy:   {ssh_note}");
     warn_if_plaintext_backups_linger(&st.org_name);
     Ok(())
+}
+
+fn print_status_capacity_and_quota(st: &ClusterStatus) {
+    if st.total_cpu_cores > 0 || st.total_memory_bytes > 0 {
+        let ram = crate::format::format_bytes_binary(st.total_memory_bytes);
+        let storage = if st.total_storage_bytes > 0 {
+            let total =
+                crate::format::format_bytes_binary(st.total_storage_bytes);
+            if st.unclaimed_storage_bytes > 0 {
+                let free = crate::format::format_bytes_binary(
+                    st.unclaimed_storage_bytes,
+                );
+                format!(", {total} disk ({free} free)")
+            } else {
+                format!(", {total} disk")
+            }
+        } else {
+            String::new()
+        };
+        let gpu_label = if st.total_gpus == 1 { "GPU" } else { "GPUs" };
+        println!(
+            "Capacity:     {} vCPU, {ram} RAM{storage}, {} {gpu_label}",
+            st.total_cpu_cores, st.total_gpus
+        );
+    }
+    if let Some(q) = &st.default_user_quota {
+        match q.mode {
+            ucloud_core::UserQuotaMode::Unlimited => {
+                println!(
+                    "User Quota:   unlimited (fair-share; opt-in caps via `clu user quota set`)"
+                );
+            }
+            ucloud_core::UserQuotaMode::Auto => {
+                println!(
+                    "User Quota:   default {} CPU / {} RAM / {} pods (auto)",
+                    q.cpu_limits, q.memory_limits, q.max_pods
+                );
+            }
+            ucloud_core::UserQuotaMode::Fixed => {
+                println!(
+                    "User Quota:   default {} CPU / {} RAM / {} pods (fixed)",
+                    q.cpu_limits, q.memory_limits, q.max_pods
+                );
+            }
+        }
+    }
 }
 
 pub async fn cmd_cluster_seal(
@@ -1062,22 +1077,43 @@ pub async fn cmd_user_show(
     Ok(())
 }
 
+fn format_quota_val(v: &str) -> &str {
+    if v.is_empty() {
+        "unlimited"
+    } else {
+        v
+    }
+}
+
+fn format_quota_pods(pods: u32) -> String {
+    if pods == 0 {
+        "unlimited".to_string()
+    } else {
+        pods.to_string()
+    }
+}
+
 fn print_user_quota_summary(q: &ucloud_api::UserQuotaResponse) {
+    if q.effective.is_unlimited() {
+        println!("Quota:        unlimited [cluster default, fair-share]");
+        return;
+    }
     let source = if q.is_override {
         "per-user override"
     } else {
         match q.effective.mode {
+            ucloud_core::UserQuotaMode::Unlimited => "cluster default",
             ucloud_core::UserQuotaMode::Auto => "cluster default (auto)",
             ucloud_core::UserQuotaMode::Fixed => "cluster default (fixed)",
         }
     };
     println!(
         "Quota:        CPU req={} / lim={}, RAM req={} / lim={}, pods={} [{source}]",
-        q.effective.cpu_requests,
-        q.effective.cpu_limits,
-        q.effective.memory_requests,
-        q.effective.memory_limits,
-        q.effective.max_pods
+        format_quota_val(&q.effective.cpu_requests),
+        format_quota_val(&q.effective.cpu_limits),
+        format_quota_val(&q.effective.memory_requests),
+        format_quota_val(&q.effective.memory_limits),
+        format_quota_pods(q.effective.max_pods)
     );
 }
 
@@ -1102,22 +1138,35 @@ pub async fn cmd_user_quota_show(
             "cluster default"
         }
     );
+    if q.effective.is_unlimited() {
+        println!("Limits:          unlimited (Linux fair-share default)");
+        return Ok(());
+    }
     println!(
         "CPU:             requests={}, limits={}",
-        q.effective.cpu_requests, q.effective.cpu_limits
+        format_quota_val(&q.effective.cpu_requests),
+        format_quota_val(&q.effective.cpu_limits)
     );
     println!(
         "Memory:          requests={}, limits={}",
-        q.effective.memory_requests, q.effective.memory_limits
+        format_quota_val(&q.effective.memory_requests),
+        format_quota_val(&q.effective.memory_limits)
     );
-    println!("Max Pods:        {}", q.effective.max_pods);
+    println!(
+        "Max Pods:        {}",
+        format_quota_pods(q.effective.max_pods)
+    );
     if q.is_override {
-        println!(
-            "Cluster Default: {} CPU / {} RAM / {} pods",
-            q.cluster_default.cpu_limits,
-            q.cluster_default.memory_limits,
-            q.cluster_default.max_pods
-        );
+        if q.cluster_default.is_unlimited() {
+            println!("Cluster Default: unlimited (fair-share)");
+        } else {
+            println!(
+                "Cluster Default: {} CPU / {} RAM / {} pods",
+                q.cluster_default.cpu_limits,
+                q.cluster_default.memory_limits,
+                q.cluster_default.max_pods
+            );
+        }
     }
     Ok(())
 }
@@ -1152,11 +1201,16 @@ pub async fn cmd_user_quota_set(
              RAM req={} / lim={}, max_pods={}",
             resp.username,
             resp.k8s_namespace,
-            resp.effective.cpu_requests,
-            resp.effective.cpu_limits,
-            resp.effective.memory_requests,
-            resp.effective.memory_limits,
-            resp.effective.max_pods
+            format_quota_val(&resp.effective.cpu_requests),
+            format_quota_val(&resp.effective.cpu_limits),
+            format_quota_val(&resp.effective.memory_requests),
+            format_quota_val(&resp.effective.memory_limits),
+            format_quota_pods(resp.effective.max_pods)
+        );
+    } else if resp.effective.is_unlimited() {
+        println!(
+            "Reset quota for `{}` ({}) to cluster default: unlimited (fair-share)",
+            resp.username, resp.k8s_namespace
         );
     } else {
         println!(

@@ -277,12 +277,18 @@ fn parse_hhmm(raw: &str) -> Option<u32> {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum UserQuotaMode {
-    /// Dynamically compute defaults from average non-revoked node capacity
-    /// (`avg_ram / 2`, `avg_cpu / 2`, floored at the configured minimums) with
-    /// `requests == limits` so Guaranteed-QoS / large-RAM pods work cleanly.
+    /// Linux single-server fair-share default: no hard `ResourceQuota` wall
+    /// for users. A sole user can consume ~100% of available cluster CPU and
+    /// RAM (protected by node system reservations and fair-share scheduling
+    /// under contention). Admins may still apply opt-in per-user caps via
+    /// `clu sudo clu user quota set`.
     #[default]
+    Unlimited,
+    /// Dynamically compute default caps from average non-revoked node
+    /// capacity (`avg_ram / 2`, `avg_cpu / 2`, floored at configured
+    /// minimums) with `requests == limits`.
     Auto,
-    /// Use the exact static values configured in `UserQuotaDefaults`.
+    /// Enforce the exact static values configured in `UserQuotaDefaults`.
     Fixed,
 }
 
@@ -301,13 +307,21 @@ pub struct UserQuotaDefaults {
 impl Default for UserQuotaDefaults {
     fn default() -> Self {
         Self {
-            mode: UserQuotaMode::Auto,
+            mode: UserQuotaMode::Unlimited,
             cpu_requests: "8".to_string(),
             cpu_limits: "8".to_string(),
             memory_requests: "16Gi".to_string(),
             memory_limits: "16Gi".to_string(),
             max_pods: 32,
         }
+    }
+}
+
+impl UserQuotaDefaults {
+    /// Returns `true` when no hard `ResourceQuota` ceiling applies.
+    #[must_use]
+    pub fn is_unlimited(&self) -> bool {
+        self.mode == UserQuotaMode::Unlimited
     }
 }
 
@@ -405,10 +419,10 @@ pub fn parse_k8s_memory_gib(raw: &str) -> Option<u64> {
 /// Computes the effective cluster default user quota from non-revoked cluster
 /// nodes.
 ///
-/// In `UserQuotaMode::Fixed`, returns `floor` unchanged. In
-/// `UserQuotaMode::Auto`, averages CPU and RAM across all non-revoked nodes
-/// with reported capabilities (stable across transient reboots), halves the
-/// average, floors at `max(8 CPU, floor.cpu_limits)` and
+/// In `UserQuotaMode::Unlimited` (default) or `UserQuotaMode::Fixed`, returns
+/// `floor` unchanged. In `UserQuotaMode::Auto`, averages CPU and RAM across
+/// all non-revoked nodes with reported capabilities (stable across transient
+/// reboots), halves the average, floors at `max(8 CPU, floor.cpu_limits)` and
 /// `max(16Gi, floor.memory_limits)`, and sets `requests == limits`.
 #[must_use]
 pub fn compute_auto_user_quotas(
@@ -416,7 +430,7 @@ pub fn compute_auto_user_quotas(
     floor: &UserQuotaDefaults,
 ) -> UserQuotaDefaults {
     const GIB: u128 = 1024 * 1024 * 1024;
-    if floor.mode == UserQuotaMode::Fixed {
+    if floor.mode != UserQuotaMode::Auto {
         return floor.clone();
     }
 
