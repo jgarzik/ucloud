@@ -18,6 +18,8 @@ const PLAYBOOK_CTRL_FINISH: &str =
     include_str!("../../../ansible/playbooks/stage2-controller-finish.yml");
 const PLAYBOOK_WORKER: &str =
     include_str!("../../../ansible/playbooks/stage2-worker.yml");
+const PLAYBOOK_DEB_INSTALL: &str =
+    include_str!("../../../ansible/playbooks/stage2-deb-install.yml");
 
 const REMOTE_STAGE_DIR: &str = "/tmp/ucloud-stage";
 
@@ -173,6 +175,129 @@ impl Drop for StageCleanup {
             let _ = ssh_run(ssh, &format!("sudo rm -rf {REMOTE_STAGE_DIR}"));
         }
     }
+}
+
+/// Uploads and installs a SHA-256-verified `ucloud-node.deb` on a remote host
+/// via local Ansible (`stage2-deb-install.yml`), then generates controller CSRs.
+pub fn run_stage2_controller_prep_deb(
+    ssh: &SshTarget,
+    deb_path: &Path,
+    org_id: &OrgId,
+    hostname: &str,
+) -> Result<ControllerCsrReport> {
+    ucloud_core::validate_dns_label(hostname, "hostname")?;
+    let deb_sha = sha256_file_hex(deb_path)?;
+
+    let local_tmp = temp_stage_dir("prep-deb")?;
+    let _cleanup = StageCleanup {
+        local_dir: local_tmp.clone(),
+        remote_ssh: None,
+    };
+    let pb_local = local_tmp.join("stage2-deb-install.yml");
+    write_mode(&pb_local, PLAYBOOK_DEB_INSTALL, 0o600)?;
+
+    ensure_stage1_prereqs(ssh)?;
+    ssh_run(
+        ssh,
+        &format!(
+            "mkdir -p {REMOTE_STAGE_DIR} && chmod 0700 {REMOTE_STAGE_DIR}"
+        ),
+    )?;
+    scp_upload(
+        ssh,
+        deb_path,
+        &format!("{REMOTE_STAGE_DIR}/ucloud-node.deb"),
+    )?;
+    scp_upload(
+        ssh,
+        &pb_local,
+        &format!("{REMOTE_STAGE_DIR}/stage2-deb-install.yml"),
+    )?;
+    let cmd = format!(
+        "sudo ansible-playbook -c local -i localhost, \
+         {REMOTE_STAGE_DIR}/stage2-deb-install.yml \
+         -e deb_sha256='{deb_sha}' && \
+         sudo /usr/local/bin/clud keygen-controller \
+         --org-id '{org_id}' --hostname '{hostname}' \
+         --output {REMOTE_STAGE_DIR}/controller-csrs.json"
+    );
+    ssh_run(ssh, &cmd)?;
+
+    let csr_local = local_tmp.join("controller-csrs.json");
+    scp_download(
+        ssh,
+        &format!("{REMOTE_STAGE_DIR}/controller-csrs.json"),
+        &csr_local,
+    )?;
+    let report: ControllerCsrReport = serde_json::from_str(
+        &std::fs::read_to_string(&csr_local)
+            .context("reading downloaded controller-csrs.json")?,
+    )?;
+    if report.org_id != *org_id {
+        bail!(
+            "controller CSR report org_id `{}` does not match `{org_id}`",
+            report.org_id
+        );
+    }
+    Ok(report)
+}
+
+/// Installs a SHA-256-verified `ucloud-node.deb` on a worker host and joins
+/// Cluster 0, shredding `/tmp/ucloud-stage` inside the same SSH session.
+pub fn run_stage2_worker_deb(
+    ssh: &SshTarget,
+    deb_path: &Path,
+    join_bundle: &NodeJoinBundle,
+) -> Result<()> {
+    let deb_sha = sha256_file_hex(deb_path)?;
+
+    let local_tmp = temp_stage_dir("worker-deb")?;
+    let mut cleanup = StageCleanup {
+        local_dir: local_tmp.clone(),
+        remote_ssh: Some(ssh.clone()),
+    };
+    let bundle_local = local_tmp.join("join-bundle.json");
+    let pb_local = local_tmp.join("stage2-deb-install.yml");
+    write_mode(
+        &bundle_local,
+        &serde_json::to_string_pretty(join_bundle)?,
+        0o600,
+    )?;
+    write_mode(&pb_local, PLAYBOOK_DEB_INSTALL, 0o600)?;
+
+    ensure_stage1_prereqs(ssh)?;
+    ssh_run(
+        ssh,
+        &format!(
+            "mkdir -p {REMOTE_STAGE_DIR} && chmod 0700 {REMOTE_STAGE_DIR}"
+        ),
+    )?;
+    scp_upload(
+        ssh,
+        deb_path,
+        &format!("{REMOTE_STAGE_DIR}/ucloud-node.deb"),
+    )?;
+    scp_upload(
+        ssh,
+        &bundle_local,
+        &format!("{REMOTE_STAGE_DIR}/join-bundle.json"),
+    )?;
+    scp_upload(
+        ssh,
+        &pb_local,
+        &format!("{REMOTE_STAGE_DIR}/stage2-deb-install.yml"),
+    )?;
+    let cmd = format!(
+        "sudo ansible-playbook -c local -i localhost, \
+         {REMOTE_STAGE_DIR}/stage2-deb-install.yml \
+         -e deb_sha256='{deb_sha}' && \
+         sudo /usr/local/bin/clud join \
+         --bundle {REMOTE_STAGE_DIR}/join-bundle.json && \
+         sudo rm -rf {REMOTE_STAGE_DIR}"
+    );
+    ssh_run(ssh, &cmd)?;
+    cleanup.remote_ssh = None;
+    Ok(())
 }
 
 /// Runs Stage 2a on a remote controller host using local Ansible

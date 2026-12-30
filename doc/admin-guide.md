@@ -310,6 +310,39 @@ clu sudo clu node reboot worker-1
 clu sudo clu node reboot node2 --force
 ```
 
+## Step 8: Zero-SSH rolling cluster upgrades
+
+Ulti-cloud ships standard Debian `.deb` packages (`ucloud-node` and
+`ucloud-cli`) built for `amd64` and `arm64` on GitHub Releases with Keyless
+Sigstore OIDC build provenance attestations. Day-1 commands accept `--deb
+<ucloud-node.deb>` in place of `--stage-bins`, and Day-2 upgrades run strictly
+over `wg0` mTLS while `TCP 22` remains sealed:
+
+```bash
+# Upgrade ucloud-node from a GitHub Release (verifies Keyless Sigstore + SHA-256)
+clu sudo --ttl 30m clu cluster upgrade --version v0.2.0 --repo <owner>/ucloud
+
+# Upgrade ucloud-node from a locally built .deb (zero SSH, staged over mTLS)
+python3 scripts/build-deb.py --bin-dir target/release --out-dir target/debian
+clu sudo --ttl 30m clu cluster upgrade \
+  --deb target/debian/ucloud-node_0.1.0_amd64.deb
+
+# Upgrade k3s and/or ucloud-etcd using pinned SHA-256 digests
+clu sudo --ttl 30m clu cluster upgrade \
+  --k3s-version v1.31.6+k3s1 \
+  --etcd-version v3.5.17
+
+# Inspect status, resume after fixing a rollback, or abort
+clu cluster upgrade status
+clu sudo clu cluster upgrade retry
+clu sudo clu cluster upgrade abort
+```
+
+Controllers upgrade strictly one at a time (checking HA Raft quorum and local
+`/v1/health`) before workers begin. If any node fails smoke checks,
+`/v1/health`, or post-restart heartbeat verification, `clud` automatically
+rolls back to the prior binary and trips the cluster upgrade circuit breaker.
+
 ## Zero Standing Privileges (`clu sudo`) and break-glass SSH seal
 
 Ulti-cloud enforces **Zero Standing Privileges (ZSP)** across `ucloud-ctl`

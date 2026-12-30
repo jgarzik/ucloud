@@ -33,7 +33,7 @@ use ucloud_pki::{
 use crate::ansible::{
     remote_controller_already_initialized, resolve_stage_bins_dir,
     run_stage2_controller_finish, run_stage2_controller_prep,
-    ssh_check_reachable, SshTarget,
+    run_stage2_controller_prep_deb, ssh_check_reachable, SshTarget,
 };
 use crate::client::CluClient;
 use crate::context::{load_active_context, save_context, write_mode};
@@ -51,6 +51,7 @@ pub struct BootstrapCeremonyOpts {
     pub connect: bool,
     pub seal: bool,
     pub stage_bins: Option<PathBuf>,
+    pub deb: Option<PathBuf>,
     pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
     pub shares: Vec<String>,
@@ -86,9 +87,9 @@ pub async fn cmd_bootstrap_ceremony(
         has_enrolled_ctx,
         false,
     )?;
-    let bins_dir = resolve_stage_bins_dir(
+    let stage_source = resolve_controller_stage_source(
+        opts.deb.as_deref(),
         opts.stage_bins.as_deref(),
-        &["clud", "ucloud-ctl"],
     )?;
 
     // Pre-flight SSH reachability to primary and every HA peer before
@@ -119,7 +120,7 @@ pub async fn cmd_bootstrap_ceremony(
             &org_root,
             &cfg,
             &root_kp,
-            &bins_dir,
+            &stage_source,
             &opts.ssh,
             opts.endpoint_override.clone(),
         )
@@ -146,7 +147,7 @@ pub async fn cmd_bootstrap_ceremony(
         &org_root,
         &cfg,
         &root_kp,
-        &bins_dir,
+        &stage_source,
         &opts.ssh,
         opts.endpoint_override,
         &parsed_peers,
@@ -238,12 +239,47 @@ fn guard_implicit_bootstrap_target(
     )
 }
 
+enum ControllerStageSource {
+    DebFile(PathBuf),
+    BinsDir(PathBuf),
+}
+
+fn resolve_controller_stage_source(
+    deb: Option<&Path>,
+    stage_bins: Option<&Path>,
+) -> Result<ControllerStageSource> {
+    if let Some(p) = deb {
+        if !p.is_file() {
+            bail!("ucloud-node package `{}` not found", p.display());
+        }
+        return Ok(ControllerStageSource::DebFile(p.to_path_buf()));
+    }
+    let dir = resolve_stage_bins_dir(stage_bins, &["clud", "ucloud-ctl"])?;
+    Ok(ControllerStageSource::BinsDir(dir))
+}
+
+fn stage2_prep_controller(
+    ssh: &SshTarget,
+    source: &ControllerStageSource,
+    org_id: &OrgId,
+    hostname: &str,
+) -> Result<ucloud_bundle::ControllerCsrReport> {
+    match source {
+        ControllerStageSource::DebFile(deb) => {
+            run_stage2_controller_prep_deb(ssh, deb, org_id, hostname)
+        }
+        ControllerStageSource::BinsDir(dir) => {
+            run_stage2_controller_prep(ssh, dir, org_id, hostname)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_post_bootstrap_actions(
     org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
     root_kp: &DualRootKeypair,
-    bins_dir: &Path,
+    stage_source: &ControllerStageSource,
     ssh: &SshTarget,
     endpoint_override: Option<String>,
     parsed_peers: &[(String, String)],
@@ -263,7 +299,7 @@ async fn run_post_bootstrap_actions(
             org_root,
             cfg,
             root_kp,
-            bins_dir,
+            stage_source,
             ssh,
             parsed_peers,
         )
@@ -320,7 +356,7 @@ async fn bootstrap_primary_and_enroll(
     org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
     root_kp: &DualRootKeypair,
-    bins_dir: &Path,
+    stage_source: &ControllerStageSource,
     ssh: &SshTarget,
     endpoint_override: Option<String>,
 ) -> Result<(Ipv4Addr, PathBuf, Option<crate::sudo::EnrolledFactorInfo>)> {
@@ -328,7 +364,7 @@ async fn bootstrap_primary_and_enroll(
         org_root,
         cfg,
         root_kp,
-        bins_dir,
+        stage_source,
         ssh,
         endpoint_override.clone(),
     )?;
@@ -342,7 +378,7 @@ fn bootstrap_primary_node(
     org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
     root_kp: &DualRootKeypair,
-    bins_dir: &Path,
+    stage_source: &ControllerStageSource,
     ssh: &SshTarget,
     endpoint_override: Option<String>,
 ) -> Result<(Ipv4Addr, PathBuf)> {
@@ -350,9 +386,9 @@ fn bootstrap_primary_node(
         "Stage 2a: generating local CA & WireGuard keys on `{}` ({})...",
         cfg.node0.hostname, ssh.target
     );
-    let csrs = run_stage2_controller_prep(
+    let csrs = stage2_prep_controller(
         ssh,
-        bins_dir,
+        stage_source,
         &org_root.org_id,
         &cfg.node0.hostname,
     )?;
@@ -561,7 +597,7 @@ async fn bootstrap_ha_peers(
     org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
     root_kp: &DualRootKeypair,
-    bins_dir: &Path,
+    stage_source: &ControllerStageSource,
     base_ssh: &SshTarget,
     peers: &[(String, String)],
 ) -> Result<()> {
@@ -576,7 +612,7 @@ async fn bootstrap_ha_peers(
         org_root,
         cfg,
         root_kp,
-        bins_dir,
+        stage_source,
         base_ssh,
         peers,
     )
@@ -590,7 +626,7 @@ async fn bootstrap_ha_peers_elevated(
     org_root: &LocalOrgRoot,
     cfg: &ClusterConfig,
     root_kp: &DualRootKeypair,
-    bins_dir: &Path,
+    stage_source: &ControllerStageSource,
     base_ssh: &SshTarget,
     peers: &[(String, String)],
 ) -> Result<()> {
@@ -652,9 +688,9 @@ async fn bootstrap_ha_peers_elevated(
              `{hostname}` ({})...",
             peer_ssh.target
         );
-        let csrs = run_stage2_controller_prep(
+        let csrs = stage2_prep_controller(
             &peer_ssh,
-            bins_dir,
+            stage_source,
             &org_root.org_id,
             hostname,
         )?;
@@ -1399,6 +1435,7 @@ pub struct ControllerAddOpts {
     pub node_endpoint: Option<String>,
     pub ssh: SshTarget,
     pub stage_bins: Option<PathBuf>,
+    pub deb: Option<PathBuf>,
     pub kit: Option<PathBuf>,
     pub passphrase: Option<String>,
     pub shares: Vec<String>,
@@ -1427,9 +1464,9 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         opts.passphrase,
         &opts.shares,
     )?;
-    let bins_dir = resolve_stage_bins_dir(
+    let stage_source = resolve_controller_stage_source(
+        opts.deb.as_deref(),
         opts.stage_bins.as_deref(),
-        &["clud", "ucloud-ctl"],
     )?;
     let alloc: AllocateControllerIpResponse = client
         .post_json(
@@ -1451,9 +1488,9 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
          `{}` ({})...",
         opts.hostname, opts.ssh.target
     );
-    let csrs = run_stage2_controller_prep(
+    let csrs = stage2_prep_controller(
         &opts.ssh,
-        &bins_dir,
+        &stage_source,
         &org_root.org_id,
         &opts.hostname,
     )?;
@@ -2006,6 +2043,7 @@ mod tests {
             connect: false,
             seal: false,
             stage_bins: None,
+            deb: None,
             kit: None,
             passphrase: None,
             shares: Vec::new(),
