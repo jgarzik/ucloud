@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Stage 1 secret-free host prep and Stage 2 CSR ceremony bundles for Ulti-cloud"
 
 [lints]
 workspace = true

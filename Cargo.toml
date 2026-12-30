@@ -16,6 +16,11 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.88"
+repository = "https://github.com/jgarzik/ucloud"
+homepage = "https://github.com/jgarzik/ucloud"
+readme = "README.md"
+keywords = ["kubernetes", "wireguard", "pki", "self-hosted", "cluster"]
+categories = ["command-line-utilities", "network-programming"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
