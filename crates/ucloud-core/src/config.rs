@@ -293,8 +293,14 @@ pub enum UserQuotaMode {
 }
 
 /// Default per-user Kubernetes resource quota applied to user namespaces.
+///
+/// When `[user_quotas]` is omitted on a fresh cluster, `Default::default()`
+/// sets `mode = Unlimited` (Linux single-server fair-share). When an existing
+/// v0.1.0 persisted config or explicit `[user_quotas]` table omits `mode`,
+/// deserialization defaults `mode` to `Fixed` so existing caps are never
+/// silently dropped on upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default = "UserQuotaDefaults::legacy_fixed_default")]
 pub struct UserQuotaDefaults {
     pub mode: UserQuotaMode,
     pub cpu_requests: String,
@@ -318,6 +324,13 @@ impl Default for UserQuotaDefaults {
 }
 
 impl UserQuotaDefaults {
+    fn legacy_fixed_default() -> Self {
+        Self {
+            mode: UserQuotaMode::Fixed,
+            ..Self::default()
+        }
+    }
+
     /// Returns `true` when no hard `ResourceQuota` ceiling applies.
     #[must_use]
     pub fn is_unlimited(&self) -> bool {
@@ -325,68 +338,103 @@ impl UserQuotaDefaults {
     }
 }
 
-/// Validates a positive Kubernetes resource quantity string (e.g. `8`, `500m`,
-/// `16Gi`, `64G`, `512Mi`) and rejects quotes, whitespace, or injection chars.
-pub fn validate_k8s_quantity(raw: &str) -> Result<(), CoreError> {
-    let s = raw.trim();
-    if s.is_empty() || s != raw {
-        return Err(CoreError::InvalidConfig(format!(
-            "invalid Kubernetes quantity `{raw}`"
-        )));
-    }
-    let digit_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    if digit_end == 0 {
-        return Err(CoreError::InvalidConfig(format!(
-            "invalid Kubernetes quantity `{raw}` (must start with a positive integer)"
-        )));
-    }
-    let num: u64 = s[..digit_end].parse().map_err(|_| {
+/// Validates a positive Kubernetes CPU quantity (e.g. `8`, `500m`) and rejects
+/// memory suffixes, zero, quotes, or whitespace.
+pub fn validate_k8s_cpu_quantity(raw: &str) -> Result<(), CoreError> {
+    parse_k8s_cpu_millis(raw).map(|_| ()).ok_or_else(|| {
         CoreError::InvalidConfig(format!(
-            "Kubernetes quantity `{raw}` overflows"
+            "invalid Kubernetes CPU quantity `{raw}` \
+             (use positive cores or millicores, e.g. `4`, `500m`, `24`)"
         ))
-    })?;
-    if num == 0 {
+    })
+}
+
+/// Validates a positive Kubernetes memory quantity (e.g. `256Mi`, `64Gi`,
+/// `1Ti`, `1000k`) using Kubernetes' exact SI/IEC suffixes (lowercase `k`,
+/// never `K`) and enforcing a minimum of `16Mi` so bare numbers like `96`
+/// (96 bytes) are rejected.
+pub fn validate_k8s_memory_quantity(raw: &str) -> Result<(), CoreError> {
+    const MIN_MEM_BYTES: u128 = 16 * 1024 * 1024;
+    let Some(bytes) = parse_k8s_memory_bytes(raw) else {
         return Err(CoreError::InvalidConfig(format!(
-            "Kubernetes quantity `{raw}` must be greater than zero"
+            "invalid Kubernetes memory quantity `{raw}` \
+             (use e.g. `256Mi`, `16Gi`, `96Gi`, `1Ti`; note lowercase `k`)"
         )));
-    }
-    let suffix = &s[digit_end..];
-    let valid_suffix = matches!(
-        suffix,
-        "" | "m"
-            | "Ki"
-            | "Mi"
-            | "Gi"
-            | "Ti"
-            | "Pi"
-            | "K"
-            | "M"
-            | "G"
-            | "T"
-            | "P"
-    );
-    if !valid_suffix {
+    };
+    if bytes < MIN_MEM_BYTES {
         return Err(CoreError::InvalidConfig(format!(
-            "invalid Kubernetes quantity suffix `{suffix}` in `{raw}` \
-             (use e.g. `8`, `500m`, `512Mi`, `64Gi`, `1Ti`)"
+            "Kubernetes memory quantity `{raw}` is below the 16Mi minimum \
+             (did you omit a unit like `Mi` or `Gi`?)"
         )));
     }
     Ok(())
+}
+
+/// Parses a positive Kubernetes CPU quantity into millicores (`1` -> `1000`,
+/// `500m` -> `500`).
+#[must_use]
+pub fn parse_k8s_cpu_millis(raw: &str) -> Option<u64> {
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
+    if let Some(millis_str) = raw.strip_suffix('m') {
+        if millis_str.is_empty()
+            || !millis_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let m: u64 = millis_str.parse().ok()?;
+        (m > 0).then_some(m)
+    } else if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let cores: u64 = raw.parse().ok()?;
+        if cores == 0 {
+            return None;
+        }
+        cores.checked_mul(1000)
+    } else {
+        None
+    }
 }
 
 /// Parses a Kubernetes CPU quantity (e.g. `8`, `2500m`) into whole vCPUs
 /// (rounded up when non-zero).
 #[must_use]
 pub fn parse_k8s_cpu_cores(raw: &str) -> Option<u64> {
-    validate_k8s_quantity(raw).ok()?;
-    if let Some(millis) = raw.strip_suffix('m') {
-        let m: u64 = millis.parse().ok()?;
-        Some(m.div_ceil(1000).max(1))
-    } else if raw.chars().all(|c| c.is_ascii_digit()) {
-        raw.parse().ok()
-    } else {
-        None
+    let millis = parse_k8s_cpu_millis(raw)?;
+    Some(millis.div_ceil(1000).max(1))
+}
+
+/// Parses a positive Kubernetes memory quantity into bytes. Rejects `m`
+/// (millicores) and uppercase `K` (invalid in Kubernetes; SI kilo is `k`).
+#[must_use]
+pub fn parse_k8s_memory_bytes(raw: &str) -> Option<u128> {
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
     }
+    let digit_end =
+        raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let val: u64 = raw[..digit_end].parse().ok()?;
+    if val == 0 {
+        return None;
+    }
+    let mult: u128 = match &raw[digit_end..] {
+        "" => 1,
+        "Ki" => 1024,
+        "Mi" => 1024 * 1024,
+        "Gi" => 1024 * 1024 * 1024,
+        "Ti" => 1024 * 1024 * 1024 * 1024,
+        "Pi" => 1024 * 1024 * 1024 * 1024 * 1024,
+        "k" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        "P" => 1_000_000_000_000_000,
+        _ => return None,
+    };
+    u128::from(val).checked_mul(mult)
 }
 
 /// Parses a Kubernetes memory quantity (e.g. `16Gi`, `4096Mi`) into GiB
@@ -394,26 +442,28 @@ pub fn parse_k8s_cpu_cores(raw: &str) -> Option<u64> {
 #[must_use]
 pub fn parse_k8s_memory_gib(raw: &str) -> Option<u64> {
     const GIB: u128 = 1024 * 1024 * 1024;
-    validate_k8s_quantity(raw).ok()?;
-    let digit_end =
-        raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
-    let val: u64 = raw[..digit_end].parse().ok()?;
-    let bytes: u128 = match &raw[digit_end..] {
-        "" => u128::from(val),
-        "Ki" => u128::from(val) * 1024,
-        "Mi" => u128::from(val) * 1024 * 1024,
-        "Gi" => u128::from(val) * 1024 * 1024 * 1024,
-        "Ti" => u128::from(val) * 1024 * 1024 * 1024 * 1024,
-        "Pi" => u128::from(val) * 1024 * 1024 * 1024 * 1024 * 1024,
-        "K" => u128::from(val) * 1_000,
-        "M" => u128::from(val) * 1_000_000,
-        "G" => u128::from(val) * 1_000_000_000,
-        "T" => u128::from(val) * 1_000_000_000_000,
-        "P" => u128::from(val) * 1_000_000_000_000_000,
-        _ => return None,
-    };
+    let bytes = parse_k8s_memory_bytes(raw)?;
     let gib = bytes.div_ceil(GIB).max(1);
     u64::try_from(gib).ok()
+}
+
+fn validate_user_quotas(q: &UserQuotaDefaults) -> Result<(), CoreError> {
+    if q.is_unlimited() {
+        return Ok(());
+    }
+    if !q.cpu_requests.is_empty() {
+        validate_k8s_cpu_quantity(&q.cpu_requests)?;
+    }
+    if !q.cpu_limits.is_empty() {
+        validate_k8s_cpu_quantity(&q.cpu_limits)?;
+    }
+    if !q.memory_requests.is_empty() {
+        validate_k8s_memory_quantity(&q.memory_requests)?;
+    }
+    if !q.memory_limits.is_empty() {
+        validate_k8s_memory_quantity(&q.memory_limits)?;
+    }
+    Ok(())
 }
 
 /// Computes the effective cluster default user quota from non-revoked cluster
@@ -614,6 +664,7 @@ impl ClusterConfig {
         validate_cidrs(&self.network)?;
         validate_pki_policy(&self.pki)?;
         validate_maintenance_policy(&self.maintenance)?;
+        validate_user_quotas(&self.user_quotas)?;
         Ok(())
     }
 

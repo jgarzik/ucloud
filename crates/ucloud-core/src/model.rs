@@ -73,6 +73,11 @@ pub struct DiskDevice {
     pub mountpoints: Vec<String>,
     #[serde(default)]
     pub os_disk: bool,
+    /// `true` when the disk or any child carries a filesystem signature,
+    /// partition table, child partitions, RAID/LVM/DM holders, or ZFS pool
+    /// membership — even when nothing is directly mounted.
+    #[serde(default)]
+    pub has_data: bool,
 }
 
 impl DiskDevice {
@@ -92,11 +97,18 @@ impl DiskDevice {
         }
     }
 
-    /// Returns `true` when neither this disk nor any child partition/holder is
-    /// mounted and it is not backing the host OS.
+    /// Returns `true` ONLY when this disk came from a v0.2+ tree-aware probe
+    /// (`media_type.is_some()`), is not an OS disk, has no mountpoints, and
+    /// carries no filesystem signature, partition table, children, or holders.
+    /// Legacy v0.1.0 records (`media_type.is_none()`) are treated as unknown
+    /// and never reported as free/unclaimed.
     #[must_use]
     pub fn is_unclaimed(&self) -> bool {
-        !self.mounted && !self.os_disk && self.mountpoints.is_empty()
+        self.media_type.is_some()
+            && !self.mounted
+            && !self.os_disk
+            && !self.has_data
+            && self.mountpoints.is_empty()
     }
 }
 
@@ -550,8 +562,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        compute_auto_user_quotas, validate_k8s_quantity, ClusterId, NodeId,
-        UserQuotaDefaults, UserQuotaMode,
+        compute_auto_user_quotas, validate_k8s_cpu_quantity,
+        validate_k8s_memory_quantity, ClusterId, NodeId, UserQuotaDefaults,
+        UserQuotaMode,
     };
 
     fn fake_node(
@@ -646,11 +659,42 @@ mod tests {
 
     #[test]
     fn validates_k8s_resource_quantities() {
-        for ok in ["1", "24", "500m", "512Mi", "64Gi", "1Ti", "10G"] {
-            assert!(validate_k8s_quantity(ok).is_ok(), "{ok} should pass");
+        for ok in ["1", "24", "500m", "2500m"] {
+            assert!(
+                validate_k8s_cpu_quantity(ok).is_ok(),
+                "cpu `{ok}` should pass"
+            );
         }
-        for bad in ["", "0", "0Gi", "-4Gi", "16gb", "16Gi\nfoo", " 8", "8 "] {
-            assert!(validate_k8s_quantity(bad).is_err(), "{bad} should fail");
+        for bad in ["", "0", "0m", "-1", "16Gi", "512Mi", " 8", "8 ", "8\nfoo"]
+        {
+            assert!(
+                validate_k8s_cpu_quantity(bad).is_err(),
+                "cpu `{bad}` should fail"
+            );
+        }
+        for ok in ["16Mi", "512Mi", "64Gi", "1Ti", "10G", "100000k"] {
+            assert!(
+                validate_k8s_memory_quantity(ok).is_ok(),
+                "mem `{ok}` should pass"
+            );
+        }
+        for bad in [
+            "",
+            "0",
+            "0Gi",
+            "-4Gi",
+            "96",
+            "1Mi",
+            "500m",
+            "100000K",
+            "16gb",
+            "16Gi\nfoo",
+            " 16Gi",
+        ] {
+            assert!(
+                validate_k8s_memory_quantity(bad).is_err(),
+                "mem `{bad}` should fail"
+            );
         }
     }
 }

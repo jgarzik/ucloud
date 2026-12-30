@@ -70,6 +70,11 @@ struct AppStateInner {
     elevation_locks:
         tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     synced_node_labels: tokio::sync::Mutex<BTreeMap<NodeId, Vec<String>>>,
+    label_sync_in_flight: tokio::sync::Mutex<HashSet<NodeId>>,
+    label_sync_backoff_until:
+        tokio::sync::Mutex<BTreeMap<NodeId, std::time::Instant>>,
+    quota_reconcile_lock: tokio::sync::Mutex<()>,
+    dirty_quota_users: tokio::sync::Mutex<HashSet<String>>,
     synced_default_quota: tokio::sync::Mutex<Option<UserQuotaDefaults>>,
 }
 
@@ -112,6 +117,12 @@ impl AppState {
                 active_drains: tokio::sync::Mutex::new(HashSet::new()),
                 elevation_locks: tokio::sync::Mutex::new(BTreeMap::new()),
                 synced_node_labels: tokio::sync::Mutex::new(BTreeMap::new()),
+                label_sync_in_flight: tokio::sync::Mutex::new(HashSet::new()),
+                label_sync_backoff_until: tokio::sync::Mutex::new(
+                    BTreeMap::new(),
+                ),
+                quota_reconcile_lock: tokio::sync::Mutex::new(()),
+                dirty_quota_users: tokio::sync::Mutex::new(HashSet::new()),
                 synced_default_quota: tokio::sync::Mutex::new(None),
             }),
         })
@@ -172,6 +183,12 @@ impl AppState {
                 active_drains: tokio::sync::Mutex::new(HashSet::new()),
                 elevation_locks: tokio::sync::Mutex::new(BTreeMap::new()),
                 synced_node_labels: tokio::sync::Mutex::new(BTreeMap::new()),
+                label_sync_in_flight: tokio::sync::Mutex::new(HashSet::new()),
+                label_sync_backoff_until: tokio::sync::Mutex::new(
+                    BTreeMap::new(),
+                ),
+                quota_reconcile_lock: tokio::sync::Mutex::new(()),
+                dirty_quota_users: tokio::sync::Mutex::new(HashSet::new()),
                 synced_default_quota: tokio::sync::Mutex::new(None),
             }),
         })
@@ -243,15 +260,41 @@ impl AppState {
         }
     }
 
+    /// Serializes user quota writes, user revocations, and background quota
+    /// reconciliation so stale snapshots can never clobber a newly set cap.
+    pub async fn lock_quota_reconcile(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.quota_reconcile_lock.lock().await
+    }
+
+    /// Marks a user whose Kubernetes quota reconcile failed so the background
+    /// reconciler retries them on subsequent heartbeats.
+    pub async fn mark_quota_user_dirty(&self, username: &str) {
+        self.inner
+            .dirty_quota_users
+            .lock()
+            .await
+            .insert(username.to_string());
+    }
+
+    /// Clears a user from the dirty-quota retry set after successful apply.
+    pub async fn clear_quota_user_dirty(&self, username: &str) {
+        self.inner.dirty_quota_users.lock().await.remove(username);
+    }
+
     /// Reconciles `ucloud.io/*` hardware capability labels on a Kubernetes
     /// node only when the rendered label set has changed since the last
-    /// successful sync.
+    /// successful sync, bounded to at most one in-flight `kubectl label` call
+    /// per node with retry backoff on failure.
     pub async fn maybe_reconcile_node_labels(
         &self,
         node_id: &NodeId,
         hostname: &str,
         caps: &NodeCapabilities,
     ) {
+        const LABEL_RETRY_BACKOFF: std::time::Duration =
+            std::time::Duration::from_secs(30);
         if self.kubeconfig().is_none() || caps.cpu_cores == 0 {
             return;
         }
@@ -262,51 +305,138 @@ impl AppState {
                 return;
             }
         }
-        if crate::k8s::reconcile_node_labels(self.kubeconfig(), hostname, caps)
-            .await
         {
+            let now = std::time::Instant::now();
+            let backoff = self.inner.label_sync_backoff_until.lock().await;
+            if backoff.get(node_id).is_some_and(|until| *until > now) {
+                return;
+            }
+        }
+        {
+            let mut in_flight = self.inner.label_sync_in_flight.lock().await;
+            if !in_flight.insert(node_id.clone()) {
+                return;
+            }
+        }
+        let ok = crate::k8s::reconcile_node_labels(
+            self.kubeconfig(),
+            hostname,
+            caps,
+        )
+        .await;
+        self.inner.label_sync_in_flight.lock().await.remove(node_id);
+        if ok {
             self.inner
                 .synced_node_labels
                 .lock()
                 .await
                 .insert(node_id.clone(), desired);
+            self.inner
+                .label_sync_backoff_until
+                .lock()
+                .await
+                .remove(node_id);
+        } else {
+            self.inner.label_sync_backoff_until.lock().await.insert(
+                node_id.clone(),
+                std::time::Instant::now() + LABEL_RETRY_BACKOFF,
+            );
         }
     }
 
-    /// Reconciles `ResourceQuota` for all active users without a per-user
-    /// override whenever the cluster's auto-scaled default quota changes.
+    /// Single-flight background quota reconciler: retries any overridden users
+    /// whose prior `kubectl apply` failed and updates non-override users when
+    /// the cluster default changes. Re-reads each principal fresh from etcd
+    /// inside `quota_reconcile_lock` so concurrent `set_user_quota` calls are
+    /// never clobbered, and marks the default synced ONLY when every user
+    /// succeeded.
     pub async fn maybe_reconcile_default_user_quotas(&self) {
         if self.kubeconfig().is_none() {
             return;
         }
+        let Ok(_guard) = self.inner.quota_reconcile_lock.try_lock() else {
+            return;
+        };
         let Ok(next_default) = self.effective_default_user_quota().await
         else {
             return;
         };
-        {
-            let guard = self.inner.synced_default_quota.lock().await;
-            if guard.as_ref() == Some(&next_default) {
-                return;
-            }
-        }
-        let Ok(principals) =
-            list_json::<PrincipalRecord>(self.store(), "/ucloud/principals/")
-                .await
-        else {
+        let default_changed =
+            self.inner.synced_default_quota.lock().await.as_ref()
+                != Some(&next_default);
+        let dirty_snapshot: Vec<String> = self
+            .inner
+            .dirty_quota_users
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        if !default_changed && dirty_snapshot.is_empty() {
             return;
+        }
+
+        let target_usernames: Vec<String> = if default_changed {
+            let Ok(principals) = list_json::<PrincipalRecord>(
+                self.store(),
+                "/ucloud/principals/",
+            )
+            .await
+            else {
+                return;
+            };
+            principals.into_iter().map(|p| p.username).collect()
+        } else {
+            dirty_snapshot
         };
-        for p in principals {
-            if p.revoked || p.quota_override.is_some() {
+
+        let mut all_default_ok = true;
+        for username in target_usernames {
+            let key = format!("/ucloud/principals/{username}");
+            let Ok(Some(fresh)) =
+                get_json::<PrincipalRecord>(self.store(), &key).await
+            else {
+                self.clear_quota_user_dirty(&username).await;
+                continue;
+            };
+            if fresh.revoked {
+                self.clear_quota_user_dirty(&username).await;
                 continue;
             }
-            crate::k8s::reconcile_user_namespace(
+            let is_dirty = self
+                .inner
+                .dirty_quota_users
+                .lock()
+                .await
+                .contains(&username);
+            if !default_changed && !is_dirty {
+                continue;
+            }
+            if fresh.quota_override.is_some() && !is_dirty {
+                continue;
+            }
+            let effective =
+                fresh.quota_override.as_ref().unwrap_or(&next_default);
+            match crate::k8s::reconcile_user_namespace(
                 self.kubeconfig(),
-                &p,
-                &next_default,
+                &fresh,
+                effective,
             )
-            .await;
+            .await
+            {
+                Ok(()) => self.clear_quota_user_dirty(&username).await,
+                Err(_) => {
+                    if fresh.quota_override.is_some() {
+                        self.mark_quota_user_dirty(&username).await;
+                    } else {
+                        all_default_ok = false;
+                    }
+                }
+            }
         }
-        *self.inner.synced_default_quota.lock().await = Some(next_default);
+        if default_changed && all_default_ok {
+            *self.inner.synced_default_quota.lock().await = Some(next_default);
+        }
     }
 
     pub fn set_keys_path(&self, path: PathBuf) {

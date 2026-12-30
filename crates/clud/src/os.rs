@@ -678,6 +678,10 @@ struct LsblkEntry {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    fstype: Option<String>,
+    #[serde(default)]
+    pttype: Option<String>,
+    #[serde(default)]
     mountpoint: Option<String>,
     #[serde(default)]
     mountpoints: Option<Vec<Option<String>>>,
@@ -740,10 +744,41 @@ fn is_os_mountpoint(mp: &str) -> bool {
     )
 }
 
-/// Parses `lsblk -J -b` JSON output into `DiskDevice` records, walking child
-/// partitions, MDRAID arrays, and LVM volumes so parent disks backing mounted
-/// filesystems are accurately marked `mounted = true` and `os_disk = true`.
-pub fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
+fn has_signatures_or_children(entry: &LsblkEntry) -> bool {
+    if !entry.children.is_empty() {
+        return true;
+    }
+    if entry
+        .fstype
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if entry
+        .pttype
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+fn sysfs_block_has_holders(name: &str) -> bool {
+    let holders = Path::new("/sys/block").join(name).join("holders");
+    std::fs::read_dir(holders).is_ok_and(|mut it| it.next().is_some())
+}
+
+#[cfg(test)]
+fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
+    parse_lsblk_json_with_holders(raw, false)
+}
+
+fn parse_lsblk_json_with_holders(
+    raw: &str,
+    check_sysfs_holders: bool,
+) -> Result<Vec<DiskDevice>> {
     let parsed: LsblkOutput =
         serde_json::from_str(raw).context("parsing lsblk JSON output")?;
     let mut disks = Vec::new();
@@ -795,6 +830,9 @@ pub fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
         let mountpoints: Vec<String> = mp_set.into_iter().collect();
         let mounted = !mountpoints.is_empty();
         let os_disk = mountpoints.iter().any(|m| is_os_mountpoint(m));
+        let has_data = mounted
+            || has_signatures_or_children(entry)
+            || (check_sysfs_holders && sysfs_block_has_holders(&entry.name));
         disks.push(DiskDevice {
             path: format!("/dev/{}", entry.name),
             size_bytes,
@@ -804,6 +842,7 @@ pub fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
             model,
             mountpoints,
             os_disk,
+            has_data,
         });
     }
     disks.sort_by(|a, b| a.path.cmp(&b.path));
@@ -811,25 +850,28 @@ pub fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
 }
 
 fn discover_disks() -> Vec<DiskDevice> {
-    let cols_modern = "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,MOUNTPOINTS";
-    let cols_legacy = "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,MOUNTPOINT";
-    let output = Command::new("lsblk")
-        .args(["-J", "-b", "-o", cols_modern])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .or_else(|| {
-            Command::new("lsblk")
-                .args(["-J", "-b", "-o", cols_legacy])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-        });
-    let Some(output) = output else {
-        warn!("lsblk -J failed while discovering disks");
+    let cols_modern =
+        "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,FSTYPE,PTTYPE,MOUNTPOINTS";
+    let cols_legacy =
+        "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,FSTYPE,PTTYPE,MOUNTPOINT";
+    let timeout = std::time::Duration::from_secs(5);
+    let output = run_cmd_with_timeout(
+        "lsblk",
+        &["-J", "-b", "-o", cols_modern],
+        timeout,
+    )
+    .or_else(|| {
+        run_cmd_with_timeout(
+            "lsblk",
+            &["-J", "-b", "-o", cols_legacy],
+            timeout,
+        )
+    });
+    let Some(stdout) = output else {
+        warn!("lsblk -J failed or timed out while discovering disks");
         return Vec::new();
     };
-    match parse_lsblk_json(&String::from_utf8_lossy(&output.stdout)) {
+    match parse_lsblk_json_with_holders(&stdout, true) {
         Ok(disks) => disks,
         Err(err) => {
             warn!(error = %err, "failed to parse lsblk JSON");
@@ -870,19 +912,23 @@ pub fn discover_gpus_from_sysfs(
         else {
             continue;
         };
-        // 0x0300xx = VGA, 0x0302xx = 3D controller (headless NVIDIA),
-        // 0x0380xx = Display controller (headless AMD Instinct).
-        if !(class_hex.starts_with("0x0300")
-            || class_hex.starts_with("0x0302")
-            || class_hex.starts_with("0x0380"))
-        {
-            continue;
-        }
         let Some(vendor_id) = read_trimmed_lower(&dev_dir.join("vendor"))
         else {
             continue;
         };
         if is_bmc_or_virtual_gpu_vendor(&vendor_id) {
+            continue;
+        }
+        let is_display_class = class_hex.starts_with("0x0300")
+            || class_hex.starts_with("0x0302")
+            || class_hex.starts_with("0x0380");
+        // AMD Instinct MI300-series accelerators report PCI class 0x1200
+        // (processing accelerator); accept 0x1200 for known GPU vendors (#14).
+        let is_known_gpu_vendor =
+            matches!(vendor_id.as_str(), "0x1002" | "0x10de" | "0x8086");
+        let is_gpu_accel =
+            class_hex.starts_with("0x1200") && is_known_gpu_vendor;
+        if !is_display_class && !is_gpu_accel {
             continue;
         }
         let device_id = read_trimmed_lower(&dev_dir.join("device"))
@@ -948,11 +994,88 @@ pub fn discover_gpus_from_sysfs(
 }
 
 fn discover_gpus() -> Vec<GpuDevice> {
-    discover_gpus_from_sysfs(
+    const GPU_CACHE_TTL: std::time::Duration =
+        std::time::Duration::from_secs(300);
+    static GPU_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(std::time::Instant, Vec<GpuDevice>)>,
+    > = std::sync::OnceLock::new();
+
+    if let Some(cache) = GPU_CACHE.get() {
+        if let Ok(guard) = cache.lock() {
+            if guard.0.elapsed() < GPU_CACHE_TTL {
+                return guard.1.clone();
+            }
+        }
+    }
+    let fresh = discover_gpus_from_sysfs(
         Path::new("/sys/bus/pci/devices"),
         Path::new("/dev"),
         true,
-    )
+    );
+    let now = std::time::Instant::now();
+    if let Some(cache) = GPU_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (now, fresh.clone());
+        }
+    } else {
+        let _ = GPU_CACHE.set(std::sync::Mutex::new((now, fresh.clone())));
+    }
+    fresh
+}
+
+/// Runs a host probe command with a hard wall-clock timeout, killing and
+/// reaping the child process if it stalls (e.g. a hung `nvidia-smi` when a
+/// GPU falls off the PCIe bus) so `clud` heartbeats never wedge (#6).
+fn run_cmd_with_timeout(
+    bin: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = reader.join().unwrap_or_default();
+                return status.success().then_some(text);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    warn!(
+                        bin,
+                        timeout_ms = timeout.as_millis(),
+                        "host probe timed out; killing child process"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
 }
 
 fn is_bmc_or_virtual_gpu_vendor(vendor_id: &str) -> bool {
@@ -989,15 +1112,12 @@ fn read_u64_file(path: &Path) -> Option<u64> {
 }
 
 fn query_lspci_model(pci_address: &str) -> Option<String> {
-    let out = Command::new("lspci")
-        .args(["-s", pci_address, "-mm"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let line = run_cmd_with_timeout(
+        "lspci",
+        &["-s", pci_address, "-mm"],
+        std::time::Duration::from_secs(3),
+    )?;
     // Format: 01:00.0 "VGA compatible controller" "AMD/ATI" "Navi 31 [Radeon RX 7900 XTX]" ...
-    let line = String::from_utf8_lossy(&out.stdout);
     let quoted: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
     quoted
         .get(2)
@@ -1007,19 +1127,17 @@ fn query_lspci_model(pci_address: &str) -> Option<String> {
 
 fn query_nvidia_smi_metadata() -> BTreeMap<String, (String, Option<u64>)> {
     let mut map = BTreeMap::new();
-    let Ok(out) = Command::new("nvidia-smi")
-        .args([
+    let Some(stdout) = run_cmd_with_timeout(
+        "nvidia-smi",
+        &[
             "--query-gpu=pci.bus_id,name,memory.total",
             "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+        ],
+        std::time::Duration::from_secs(3),
+    ) else {
         return map;
     };
-    if !out.status.success() {
-        return map;
-    }
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         let mut parts = line.split(',').map(str::trim);
         let Some(raw_bus) = parts.next() else {
             continue;
@@ -1334,6 +1452,7 @@ mod tests {
         assert_eq!(free_nvme.path, "/dev/nvme1n1");
         assert!(!free_nvme.mounted);
         assert!(!free_nvme.os_disk);
+        assert!(!free_nvme.has_data);
         assert!(free_nvme.is_unclaimed());
 
         let free_hdd = &disks[2];
@@ -1341,6 +1460,39 @@ mod tests {
         assert_eq!(free_hdd.media_type, Some(DiskMediaType::Hdd));
         assert!(free_hdd.rotational);
         assert!(free_hdd.is_unclaimed());
+    }
+
+    #[test]
+    fn parse_lsblk_json_marks_zfs_and_unmounted_partitioned_disks_in_use() {
+        let sample = r#"{
+            "blockdevices": [
+                {
+                    "name": "sdb",
+                    "size": 4000787030016,
+                    "rota": true,
+                    "type": "disk",
+                    "tran": "sata",
+                    "fstype": "zfs_member",
+                    "mountpoints": [null]
+                },
+                {
+                    "name": "sdc",
+                    "size": 2000398934016,
+                    "rota": false,
+                    "type": "disk",
+                    "tran": "sata",
+                    "pttype": "gpt",
+                    "mountpoints": [null],
+                    "children": [
+                        {"name": "sdc1", "size": 2000000000000, "type": "part", "fstype": "ext4", "mountpoints": [null]}
+                    ]
+                }
+            ]
+        }"#;
+        let disks = parse_lsblk_json(sample).unwrap();
+        assert_eq!(disks.len(), 2);
+        assert!(disks[0].has_data && !disks[0].is_unclaimed());
+        assert!(disks[1].has_data && !disks[1].is_unclaimed());
     }
 
     #[test]
@@ -1354,6 +1506,7 @@ mod tests {
         std::fs::create_dir_all(pci.join("0000:01:00.0")).unwrap();
         std::fs::create_dir_all(pci.join("0000:02:00.0")).unwrap();
         std::fs::create_dir_all(pci.join("0000:03:00.0")).unwrap();
+        std::fs::create_dir_all(pci.join("0000:04:00.0")).unwrap();
         std::fs::create_dir_all(&dev).unwrap();
         std::fs::create_dir_all(drivers.join("amdgpu")).unwrap();
         std::fs::create_dir_all(drivers.join("nvidia")).unwrap();
@@ -1389,10 +1542,20 @@ mod tests {
         )
         .unwrap();
 
+        // 04:00.0 = AMD Instinct MI300X (PCI class 0x120000 processing accelerator)
+        std::fs::write(pci.join("0000:04:00.0/class"), "0x120000\n").unwrap();
+        std::fs::write(pci.join("0000:04:00.0/vendor"), "0x1002\n").unwrap();
+        std::fs::write(pci.join("0000:04:00.0/device"), "0x74a1\n").unwrap();
+        std::os::unix::fs::symlink(
+            drivers.join("amdgpu"),
+            pci.join("0000:04:00.0/driver"),
+        )
+        .unwrap();
+
         let gpus = discover_gpus_from_sysfs(&pci, &dev, false);
         let _ = std::fs::remove_dir_all(&tmp);
 
-        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus.len(), 3);
         assert_eq!(gpus[0].vendor, GpuVendor::Amd);
         assert_eq!(gpus[0].pci_address, "0000:02:00.0");
         assert_eq!(gpus[0].vram_bytes, Some(25_769_803_776));
@@ -1403,5 +1566,9 @@ mod tests {
         assert_eq!(gpus[1].pci_address, "0000:03:00.0");
         assert_eq!(gpus[1].driver.as_deref(), Some("nvidia"));
         assert!(gpus[1].compute_ready);
+
+        assert_eq!(gpus[2].vendor, GpuVendor::Amd);
+        assert_eq!(gpus[2].pci_address, "0000:04:00.0");
+        assert!(gpus[2].compute_ready);
     }
 }

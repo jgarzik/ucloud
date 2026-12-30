@@ -8,48 +8,56 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{info, warn};
 use ucloud_core::{
-    DiskMediaType, NodeCapabilities, PrincipalRecord, Role, UserQuotaDefaults,
+    parse_k8s_cpu_millis, parse_k8s_memory_bytes, DiskMediaType,
+    NodeCapabilities, PrincipalRecord, Role, UserQuotaDefaults,
 };
 
 /// Reconciles a per-user Kubernetes namespace, Pod Security baseline labels,
 /// ResourceQuota, and X.509-bound RoleBinding inside k3s.
+///
+/// Returns `Ok(())` when k3s is not attached or reconciliation succeeded, and
+/// `Err(reason)` when applying or deleting the quota failed so callers can
+/// surface status and schedule background retry.
 pub async fn reconcile_user_namespace(
     kubeconfig: Option<&Path>,
     principal: &PrincipalRecord,
     quotas: &UserQuotaDefaults,
-) {
+) -> Result<(), String> {
     let Some(kc_path) = kubeconfig else {
-        return;
+        return Ok(());
     };
     if !kc_path.exists() {
-        return;
+        return Ok(());
     }
 
     let manifest = render_user_k8s_yaml(principal, quotas);
-    let result = apply_yaml(kc_path, &manifest).await;
-    match result {
-        Ok(()) => {
-            if quotas.is_unlimited() {
-                delete_user_resource_quota(kc_path, &principal.k8s_namespace)
-                    .await;
-            }
-            cleanup_legacy_standing_admin_binding(
-                kc_path,
-                &principal.username,
-            )
-            .await;
-            info!(
-                user = %principal.username,
-                namespace = %principal.k8s_namespace,
-                "reconciled Kubernetes namespace and quota"
-            );
-        }
-        Err(err) => warn!(
+    if let Err(err) = apply_yaml(kc_path, &manifest).await {
+        warn!(
             user = %principal.username,
             error = %err,
             "failed to reconcile Kubernetes namespace (k3s may still be starting)"
-        ),
+        );
+        return Err(err);
     }
+    if quotas.is_unlimited() {
+        if let Err(err) =
+            delete_user_resource_quota(kc_path, &principal.k8s_namespace).await
+        {
+            warn!(
+                user = %principal.username,
+                error = %err,
+                "failed to remove stale ResourceQuota for unlimited user"
+            );
+            return Err(err);
+        }
+    }
+    cleanup_legacy_standing_admin_binding(kc_path, &principal.username).await;
+    info!(
+        user = %principal.username,
+        namespace = %principal.k8s_namespace,
+        "reconciled Kubernetes namespace and quota"
+    );
+    Ok(())
 }
 
 fn kubectl_bin() -> &'static str {
@@ -127,7 +135,8 @@ pub async fn issue_user_kubeconfig_token(
     let manifest = render_user_k8s_yaml(principal, quotas);
     apply_yaml(kc_path, &manifest).await?;
     if quotas.is_unlimited() {
-        delete_user_resource_quota(kc_path, &principal.k8s_namespace).await;
+        let _ = delete_user_resource_quota(kc_path, &principal.k8s_namespace)
+            .await;
     }
     cleanup_legacy_standing_admin_binding(kc_path, &principal.username).await;
 
@@ -247,7 +256,8 @@ pub async fn issue_elevated_kubeconfig_token(
     let base_manifest = render_user_k8s_yaml(principal, quotas);
     apply_yaml(kc_path, &base_manifest).await?;
     if quotas.is_unlimited() {
-        delete_user_resource_quota(kc_path, &principal.k8s_namespace).await;
+        let _ = delete_user_resource_quota(kc_path, &principal.k8s_namespace)
+            .await;
     }
 
     let sa_name = elevated_lease_k8s_name(lease_id);
@@ -863,20 +873,10 @@ pub fn render_user_k8s_yaml(
     // Light defaultRequest enables Linux CFS fair sharing (`cpu.weight`) under
     // contention without imposing artificial hard CPU/RAM caps on unlimited
     // users. When an opt-in hard ResourceQuota constrains `limits.*`, supply
-    // matching `default` limits so pods omitting explicit `resources:` still
-    // pass admission cleanly.
-    let mut limit_defaults = String::new();
-    if !quotas.is_unlimited()
-        && (!quotas.cpu_limits.is_empty() || !quotas.memory_limits.is_empty())
-    {
-        limit_defaults.push_str("      default:\n");
-        if !quotas.cpu_limits.is_empty() {
-            limit_defaults.push_str("        cpu: \"500m\"\n");
-        }
-        if !quotas.memory_limits.is_empty() {
-            limit_defaults.push_str("        memory: \"512Mi\"\n");
-        }
-    }
+    // matching `default` limits clamped to the configured quota so pods
+    // omitting explicit `resources:` still pass admission even under small caps.
+    let (req_cpu, req_mem, limit_defaults) =
+        render_limit_range_entries(quotas);
 
     let _ = write!(
         yaml,
@@ -891,8 +891,8 @@ pub fn render_user_k8s_yaml(
             "  limits:\n",
             "    - type: Container\n",
             "      defaultRequest:\n",
-            "        cpu: \"100m\"\n",
-            "        memory: \"128Mi\"\n",
+            "        cpu: \"{req_cpu}\"\n",
+            "        memory: \"{req_mem}\"\n",
             "{limit_defaults}",
             "---\n",
             "apiVersion: rbac.authorization.k8s.io/v1\n",
@@ -910,6 +910,8 @@ pub fn render_user_k8s_yaml(
             "  apiGroup: rbac.authorization.k8s.io\n",
         ),
         ns = ns,
+        req_cpu = req_cpu,
+        req_mem = req_mem,
         limit_defaults = limit_defaults,
         cluster_role = cluster_role,
     );
@@ -918,10 +920,70 @@ pub fn render_user_k8s_yaml(
     yaml
 }
 
+fn clamp_cpu_millis(default_m: u64, cap: &str) -> u64 {
+    if cap.is_empty() {
+        return default_m;
+    }
+    parse_k8s_cpu_millis(cap).map_or(default_m, |c| default_m.min(c).max(1))
+}
+
+fn clamp_mem_mib(default_mib: u64, cap: &str) -> u64 {
+    const MIB: u128 = 1024 * 1024;
+    if cap.is_empty() {
+        return default_mib;
+    }
+    parse_k8s_memory_bytes(cap).map_or(default_mib, |b| {
+        let cap_mib = u64::try_from(b / MIB).unwrap_or(u64::MAX).max(1);
+        default_mib.min(cap_mib)
+    })
+}
+
+fn render_limit_range_entries(
+    quotas: &UserQuotaDefaults,
+) -> (String, String, String) {
+    if quotas.is_unlimited() {
+        return ("100m".to_string(), "128Mi".to_string(), String::new());
+    }
+    let lim_cpu_m = clamp_cpu_millis(500, &quotas.cpu_limits);
+    let req_cpu_m = clamp_cpu_millis(
+        clamp_cpu_millis(100, &quotas.cpu_requests),
+        &quotas.cpu_limits,
+    )
+    .min(lim_cpu_m);
+    let lim_mem_mib = clamp_mem_mib(512, &quotas.memory_limits);
+    let req_mem_mib = clamp_mem_mib(
+        clamp_mem_mib(128, &quotas.memory_requests),
+        &quotas.memory_limits,
+    )
+    .min(lim_mem_mib);
+
+    let mut limit_defaults = String::new();
+    if !quotas.cpu_limits.is_empty() || !quotas.memory_limits.is_empty() {
+        limit_defaults.push_str("      default:\n");
+        if !quotas.cpu_limits.is_empty() {
+            let _ = writeln!(limit_defaults, "        cpu: \"{lim_cpu_m}m\"");
+        }
+        if !quotas.memory_limits.is_empty() {
+            let _ = writeln!(
+                limit_defaults,
+                "        memory: \"{lim_mem_mib}Mi\""
+            );
+        }
+    }
+    (
+        format!("{req_cpu_m}m"),
+        format!("{req_mem_mib}Mi"),
+        limit_defaults,
+    )
+}
+
 /// Removes `ResourceQuota/ucloud-default-quota` from a user's namespace when
 /// running in `UserQuotaMode::Unlimited` (or after `clu user quota reset`).
-async fn delete_user_resource_quota(kc_path: &Path, namespace: &str) {
-    let _ = Command::new(kubectl_bin())
+async fn delete_user_resource_quota(
+    kc_path: &Path,
+    namespace: &str,
+) -> Result<(), String> {
+    let out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
             "-n",
@@ -932,10 +994,14 @@ async fn delete_user_resource_quota(kc_path: &Path, namespace: &str) {
             "--ignore-not-found=true",
             "--request-timeout=5s",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+        .output()
+        .await
+        .map_err(|e| format!("spawning kubectl delete resourcequota: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("kubectl delete resourcequota failed: {stderr}"));
+    }
+    Ok(())
 }
 
 /// Renders `kubectl label node` arguments expressing discovered hardware
@@ -989,7 +1055,13 @@ pub async fn reconcile_node_labels(
     let label_args = render_node_capability_labels(caps);
     let mut cmd = Command::new(kubectl_bin());
     cmd.env("KUBECONFIG", kc_path)
-        .args(["label", "node", hostname, "--overwrite"])
+        .args([
+            "label",
+            "node",
+            hostname,
+            "--overwrite",
+            "--request-timeout=5s",
+        ])
         .args(&label_args);
     match cmd.output().await {
         Ok(out) if out.status.success() => true,
@@ -1147,6 +1219,23 @@ mod tests {
         assert!(!capped_yaml.contains("limits.cpu:"));
         assert!(!capped_yaml.contains("pods:"));
 
+        // Small cap clamps LimitRange defaults so pods without `resources:`
+        // still pass admission (#11).
+        let small_cap = UserQuotaDefaults {
+            mode: ucloud_core::UserQuotaMode::Fixed,
+            cpu_requests: "50m".to_string(),
+            cpu_limits: "250m".to_string(),
+            memory_requests: "64Mi".to_string(),
+            memory_limits: "256Mi".to_string(),
+            max_pods: 4,
+        };
+        let small_yaml = render_user_k8s_yaml(&principal, &small_cap);
+        assert!(small_yaml.contains("        cpu: \"50m\"\n"));
+        assert!(small_yaml.contains("        memory: \"64Mi\"\n"));
+        assert!(small_yaml.contains("      default:\n"));
+        assert!(small_yaml.contains("        cpu: \"250m\"\n"));
+        assert!(small_yaml.contains("        memory: \"256Mi\"\n"));
+
         let mut admin = principal;
         admin.username = "alice".to_string();
         admin.k8s_namespace = "u-alice".to_string();
@@ -1182,6 +1271,7 @@ mod tests {
                     model: None,
                     mountpoints: vec!["/".to_string()],
                     os_disk: true,
+                    has_data: true,
                 },
                 DiskDevice {
                     path: "/dev/sda".to_string(),
@@ -1192,6 +1282,7 @@ mod tests {
                     model: None,
                     mountpoints: Vec::new(),
                     os_disk: false,
+                    has_data: false,
                 },
             ],
             ..NodeCapabilities::default()

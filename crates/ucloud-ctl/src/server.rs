@@ -43,13 +43,13 @@ use ucloud_bundle::{
 };
 use ucloud_core::{
     authorize, compute_auto_user_quotas, validate_dns_label,
-    validate_k8s_quantity, validate_wg_endpoint, Action, CallerIdentity,
-    ClusterSshPolicy, ClusterStatus, ElevationFactorKind,
-    ElevationLeaseRecord, EnrollmentTokenRecord, HaMode, IssuedCertRecord,
-    MaintenanceState, NodeCapabilities, NodeId, NodeRecord, NodeRole,
-    NodeState, NodeStatusRecord, PolicyConstraints, PrincipalId,
-    PrincipalKind, PrincipalRecord, Role, TokenPurpose, UserQuotaMode,
-    WgDeviceRecord,
+    validate_k8s_cpu_quantity, validate_k8s_memory_quantity,
+    validate_wg_endpoint, Action, CallerIdentity, ClusterSshPolicy,
+    ClusterStatus, ElevationFactorKind, ElevationLeaseRecord,
+    EnrollmentTokenRecord, HaMode, IssuedCertRecord, MaintenanceState,
+    NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
+    NodeStatusRecord, PolicyConstraints, PrincipalId, PrincipalKind,
+    PrincipalRecord, Role, TokenPurpose, UserQuotaMode, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -1348,8 +1348,16 @@ async fn create_user(
 
     let (effective_quota, _, _) =
         state.effective_quota_for_principal(&principal).await?;
-    reconcile_user_namespace(state.kubeconfig(), &principal, &effective_quota)
-        .await;
+    if reconcile_user_namespace(
+        state.kubeconfig(),
+        &principal,
+        &effective_quota,
+    )
+    .await
+    .is_err()
+    {
+        state.mark_quota_user_dirty(&principal.username).await;
+    }
 
     let manifest = state.current_manifest().await?;
     let invite = UserInviteBundle {
@@ -1389,7 +1397,71 @@ async fn get_user_quota(
         effective,
         is_override,
         cluster_default,
+        k8s_applied: true,
+        k8s_error: None,
     }))
+}
+
+fn build_updated_user_quota(
+    existing: Option<&ucloud_core::UserQuotaDefaults>,
+    cluster_default: &ucloud_core::UserQuotaDefaults,
+    req: SetUserQuotaRequest,
+) -> Result<Option<ucloud_core::UserQuotaDefaults>, CtlError> {
+    if req.reset {
+        return Ok(None);
+    }
+    let has_any = req.cpu_requests.is_some()
+        || req.cpu_limits.is_some()
+        || req.memory_requests.is_some()
+        || req.memory_limits.is_some()
+        || req.max_pods.is_some();
+    if !has_any {
+        return Err(CtlError::BadRequest(
+            "specify at least one quota field or `reset: true`".into(),
+        ));
+    }
+    let mut next = existing.cloned().unwrap_or_else(|| {
+        if cluster_default.is_unlimited() {
+            // Starting an opt-in cap on an unlimited cluster only constrains
+            // the specific resources the admin explicitly passes.
+            ucloud_core::UserQuotaDefaults {
+                mode: UserQuotaMode::Fixed,
+                cpu_requests: String::new(),
+                cpu_limits: String::new(),
+                memory_requests: String::new(),
+                memory_limits: String::new(),
+                max_pods: 0,
+            }
+        } else {
+            cluster_default.clone()
+        }
+    });
+    next.mode = UserQuotaMode::Fixed;
+    if let Some(v) = req.cpu_requests {
+        validate_k8s_cpu_quantity(&v)?;
+        next.cpu_requests = v;
+    }
+    if let Some(v) = req.cpu_limits {
+        validate_k8s_cpu_quantity(&v)?;
+        next.cpu_limits = v;
+    }
+    if let Some(v) = req.memory_requests {
+        validate_k8s_memory_quantity(&v)?;
+        next.memory_requests = v;
+    }
+    if let Some(v) = req.memory_limits {
+        validate_k8s_memory_quantity(&v)?;
+        next.memory_limits = v;
+    }
+    if let Some(pods) = req.max_pods {
+        if pods == 0 {
+            return Err(CtlError::BadRequest(
+                "max_pods must be greater than zero".into(),
+            ));
+        }
+        next.max_pods = pods;
+    }
+    Ok(Some(next))
 }
 
 async fn set_user_quota(
@@ -1400,6 +1472,8 @@ async fn set_user_quota(
 ) -> Result<Json<UserQuotaResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageUserQuotas)?;
+
+    let _quota_guard = state.lock_quota_reconcile().await;
 
     let key = format!("/ucloud/principals/{username}");
     let (mut principal, cas_rev): (PrincipalRecord, i64) =
@@ -1413,62 +1487,11 @@ async fn set_user_quota(
     }
 
     let cluster_default = state.effective_default_user_quota().await?;
-    if req.reset {
-        principal.quota_override = None;
-    } else {
-        let has_any = req.cpu_requests.is_some()
-            || req.cpu_limits.is_some()
-            || req.memory_requests.is_some()
-            || req.memory_limits.is_some()
-            || req.max_pods.is_some();
-        if !has_any {
-            return Err(CtlError::BadRequest(
-                "specify at least one quota field or `reset: true`".into(),
-            ));
-        }
-        let mut next = principal.quota_override.clone().unwrap_or_else(|| {
-            if cluster_default.is_unlimited() {
-                // Starting an opt-in cap on an unlimited cluster only constrains
-                // the specific resources the admin explicitly passes.
-                ucloud_core::UserQuotaDefaults {
-                    mode: UserQuotaMode::Fixed,
-                    cpu_requests: String::new(),
-                    cpu_limits: String::new(),
-                    memory_requests: String::new(),
-                    memory_limits: String::new(),
-                    max_pods: 0,
-                }
-            } else {
-                cluster_default.clone()
-            }
-        });
-        next.mode = UserQuotaMode::Fixed;
-        if let Some(v) = req.cpu_requests {
-            validate_k8s_quantity(&v)?;
-            next.cpu_requests = v;
-        }
-        if let Some(v) = req.cpu_limits {
-            validate_k8s_quantity(&v)?;
-            next.cpu_limits = v;
-        }
-        if let Some(v) = req.memory_requests {
-            validate_k8s_quantity(&v)?;
-            next.memory_requests = v;
-        }
-        if let Some(v) = req.memory_limits {
-            validate_k8s_quantity(&v)?;
-            next.memory_limits = v;
-        }
-        if let Some(pods) = req.max_pods {
-            if pods == 0 {
-                return Err(CtlError::BadRequest(
-                    "max_pods must be greater than zero".into(),
-                ));
-            }
-            next.max_pods = pods;
-        }
-        principal.quota_override = Some(next);
-    }
+    principal.quota_override = build_updated_user_quota(
+        principal.quota_override.as_ref(),
+        &cluster_default,
+        req,
+    )?;
 
     let swapped =
         compare_and_put_json(state.store(), &key, cas_rev, &principal).await?;
@@ -1482,12 +1505,28 @@ async fn set_user_quota(
         Some(ov) => (ov.clone(), true),
         None => (cluster_default.clone(), false),
     };
-    reconcile_user_namespace(state.kubeconfig(), &principal, &effective).await;
+    let (k8s_applied, k8s_error) = match reconcile_user_namespace(
+        state.kubeconfig(),
+        &principal,
+        &effective,
+    )
+    .await
+    {
+        Ok(()) => {
+            state.clear_quota_user_dirty(&principal.username).await;
+            (true, None)
+        }
+        Err(err) => {
+            state.mark_quota_user_dirty(&principal.username).await;
+            (false, Some(err))
+        }
+    };
 
     info!(
         actor = %caller.username,
         target = %principal.username,
         is_override,
+        k8s_applied,
         cpu = %effective.cpu_limits,
         memory = %effective.memory_limits,
         max_pods = effective.max_pods,
@@ -1500,6 +1539,8 @@ async fn set_user_quota(
         effective,
         is_override,
         cluster_default,
+        k8s_applied,
+        k8s_error,
     }))
 }
 
@@ -1800,6 +1841,9 @@ async fn revoke_user(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageUsers)?;
 
+    let _quota_guard = state.lock_quota_reconcile().await;
+    state.clear_quota_user_dirty(&username).await;
+
     let key = format!("/ucloud/principals/{username}");
     let principal: PrincipalRecord = get_json(state.store(), &key)
         .await?
@@ -1880,6 +1924,9 @@ async fn reinvite_user(
 ) -> Result<Json<CreateUserResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageUsers)?;
+
+    let _quota_guard = state.lock_quota_reconcile().await;
+    state.clear_quota_user_dirty(&username).await;
 
     let key = format!("/ucloud/principals/{username}");
     let principal: PrincipalRecord = get_json(state.store(), &key)
@@ -6808,6 +6855,7 @@ mod tests {
                     model: Some("NVME-OS".to_string()),
                     mountpoints: vec!["/".to_string()],
                     os_disk: true,
+                    has_data: true,
                 },
                 DiskDevice {
                     path: "/dev/sda".to_string(),
@@ -6818,6 +6866,7 @@ mod tests {
                     model: Some("HDD-DATA".to_string()),
                     mountpoints: Vec::new(),
                     os_disk: false,
+                    has_data: false,
                 },
             ],
             gpus: vec![GpuDevice {

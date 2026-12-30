@@ -62,6 +62,13 @@ pub struct UserQuotaResponse {
     pub effective: UserQuotaDefaults,
     pub is_override: bool,
     pub cluster_default: UserQuotaDefaults,
+    /// `true` when the quota was applied to Kubernetes (or no k3s apiserver
+    /// is attached). When `false`, the change is persisted in `ucloud-etcd`
+    /// and will be retried automatically in the background.
+    #[serde(default = "default_true")]
+    pub k8s_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -730,7 +737,9 @@ mod tests {
         assert_eq!(caps.gpus.len(), 0);
         assert_eq!(caps.effective_gpu_count(), 0);
         assert_eq!(caps.disks[0].effective_media_type(), DiskMediaType::Nvme);
-        assert!(caps.disks[0].is_unclaimed());
+        // Legacy v0.1.0 disks (without media_type from tree-aware lsblk) must
+        // NEVER be treated as unclaimed/free (#5).
+        assert!(!caps.disks[0].is_unclaimed());
 
         let legacy_quota = r#"{
             "cpu_requests": "4",
@@ -739,7 +748,18 @@ mod tests {
             "memory_limits": "16Gi",
             "max_pods": 32
         }"#;
+        // Legacy v0.1.0 persisted [user_quotas] without `mode` MUST preserve
+        // Fixed limits on upgrade (never silently dropping tenant caps).
         let q: UserQuotaDefaults = serde_json::from_str(legacy_quota).unwrap();
-        assert_eq!(q.mode, UserQuotaMode::Unlimited);
+        assert_eq!(q.mode, UserQuotaMode::Fixed);
+        assert_eq!(q.cpu_limits, "8");
+        assert_eq!(q.memory_limits, "16Gi");
+
+        // Fresh configs omitting [user_quotas] default to Unlimited fair-share.
+        let fresh = ucloud_core::ClusterConfig::from_toml(
+            "org_name = \"lab\"\nadmin_username = \"alice\"\n",
+        )
+        .unwrap();
+        assert_eq!(fresh.user_quotas.mode, UserQuotaMode::Unlimited);
     }
 }
