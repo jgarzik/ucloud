@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Post-quantum dual-root PKI, X.509 CAs, Shamir recovery, and WireGuard PSKs for Ulti-cloud"
 
 [lints]
 workspace = true

@@ -152,3 +152,7 @@ ML-KEM-1024 WireGuard PSK with Cluster 0, merges a namespace-scoped
 - [CONTRIBUTING.md](CONTRIBUTING.md) — developer setup, debugging, linting,
   and KVM E2E test suites
 - [doc/roadmap.md](doc/roadmap.md) — upcoming phases and open milestones
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
