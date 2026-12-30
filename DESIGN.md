@@ -1,8 +1,9 @@
 # Ulti-cloud architecture and design
 
-This document describes Ulti-cloud's founding principles, system topology,
-trust boundaries, cryptographic hierarchy, key lifecycle flows, and security
-invariants.
+This document presents Ulti-cloud's top-down architecture: founding
+principles, runtime topology, crate and daemon boundaries, storage model,
+cryptographic hierarchy, workstation networking, lifecycle flows, and
+security invariants.
 
 ## Founding principles
 
@@ -14,7 +15,7 @@ Ulti-cloud organizes infrastructure into four abstractions:
   organization has one logical **Cluster 0** as its operational brain.
 - **Node:** Physical or virtual host contributing compute, memory, or storage.
 
-Core design commitments:
+Core commitments:
 
 - **Federate globally, coordinate locally:** Cluster 0 governs identity,
   inventory, and policy; clusters retain local scheduling autonomy.
@@ -52,6 +53,21 @@ and governance authority (`ucloud-ctl`):
 +----------------------------------------+    +---------------------------+
 ```
 
+### Host systemd boot dependency DAG
+
+Every node boots with strict service ordering so firewall rules and the
+encrypted overlay come up before any control-plane or workload traffic:
+
+```text
+network-online.target
+  +--> ucloud-nftables.service  (replaces stock nftables.service; drops IMDS)
+  +--> wg-quick@wg0.service     (overlay mesh; ML-KEM-1024 PSKs)
+         |
+         +--> [controller] ucloud-etcd.service --> ucloud-ctl.service
+         +--> [controller] k3s.service         (or [worker] k3s-agent.service)
+         +--> clud.service                     (heartbeat, local SSH reseal)
+```
+
 ### Why `ucloud-etcd` is separate from `k3s` etcd
 
 Co-locating organizational state inside `k3s`'s embedded etcd (`2379`/`2380`)
@@ -67,9 +83,92 @@ creates three failure modes:
 `ucloud-etcd` runs as an unprivileged systemd unit on ports `2479` (client)
 and `2480` (peer), bound strictly to loopback and `wg0`. `ucloud-ctl` talks
 to it over mTLS via etcd's native v3 HTTP/JSON gRPC-Gateway (`/v3/kv/*`,
-`/v3/cluster/member/*`). Mutable host heartbeat telemetry is stored under a
-separate prefix (`/ucloud/node-status/{node_id}`) so 5-second heartbeats
-never race with authoritative `/ucloud/nodes/{node_id}` control updates.
+`/v3/cluster/member/*`).
+
+## Component architecture and runtime loops
+
+### Crate layering
+
+The workspace splits cleanly into five shared libraries and three binaries,
+with Stage 2 Ansible playbooks (`ansible/playbooks/*.yml`) embedded into
+`clu` at compile time:
+
+```text
+ucloud-core       (domain types, TOML config, HaMode, RBAC, IDs)
+    |
+ucloud-pki        (BIP-39 P-384+ML-DSA-87 root, CMS, Shamir, CAs, ML-KEM-1024)
+    |
+ucloud-manifest   (RFC 8785 JCS Global Manifest, dual-sig & HaMode checks)
+    |
+    +--> ucloud-bundle  (Stage 1 secret-free prep, Stage 2 CSR payloads)
+    +--> ucloud-api     (HTTP/JSON API contract, CA-pinned TLS 1.3 builders)
+           |
+           +--> ucloud-ctl  (unprivileged Cluster 0 API, CA, ACME, coordinator)
+           +--> clud        (privileged host OS daemon & OsDriver)
+           +--> clu         (workstation CLI + embedded Stage 2 playbooks)
+```
+
+### `ucloud-ctl` (unprivileged Cluster 0 control plane)
+
+Serves the mTLS HTTPS/JSON API and embedded ACME v2 issuer on `:8443`, plus
+three background loops:
+
+- **TLS hot-reloader and self-cert rotator:** Watches manifest CA bundle
+  changes and rotates the controller's own TLS server certificate at 50% TTL,
+  swapping `TlsAcceptor` in memory without dropping the process.
+- **Elevation lease reaper and k8s sweeper:** Removes legacy pre-ZSP
+  `ucloud-admin-*` bindings at startup, reaps expired `ElevationLease`
+  records and their k3s `ServiceAccount`/`ClusterRoleBinding` objects, and
+  sweeps orphaned `ucloud-lease-*` bindings.
+- **Coordinated maintenance loop:** Evaluates maintenance windows, HA
+  controller quorum gates, cordon/drain/reboot locks, post-boot `boot_id`
+  recovery, and the 15-minute circuit breaker.
+
+### `clud` (privileged host OS daemon)
+
+Isolates host OS mutations behind the `OsDriver` trait (`UbuntuLtsDriver`
+today; clean seam for Debian/Fedora/NixOS). Runs one-shot ceremony
+subcommands (`keygen-controller`, `apply-controller`, `join`) and a daemon
+mode with two independent ticks:
+
+- **Heartbeat reconciler (5s):** Reports hardware inventory, `k3s` health,
+  `boot_id`, and `/var/run/reboot-required` to Cluster 0. Applies firewall
+  and SSH seal policy *first and independently* of `unattended-upgrades` and
+  WireGuard (staging `wg syncconf` temp files under `/etc/wireguard/` for
+  Ubuntu AppArmor compatibility), advancing `manifest.json` only after all
+  reconciliation steps succeed. Rotates the node's mTLS cert at 50% TTL.
+- **Local SSH auto-reseal tick:** Evaluates `ssh_unsealed_until` from the
+  verified local `manifest.json` so temporary unseal windows re-close TCP 22
+  on time even when `ucloud-ctl` is unreachable.
+
+### `clu` (workstation CLI)
+
+Unprivileged operator and user client managing local Org Root custody,
+multi-org contexts, Stage 2 SSH/local-Ansible ceremonies, split-tunnel
+WireGuard setup, safe `kubeconfig` merging, transparent half-TTL cert
+renewal, and `clu sudo` `tmpfs` elevation caching.
+
+## Control-plane storage boundary
+
+`ucloud-ctl` accesses all state through the `StateStore` trait
+(`EtcdV3HttpStore` with atomic etcd `txn` compare-and-swap in production;
+`MemoryStore` in unit and integration tests). The keyspace separates
+authoritative governance records from high-frequency telemetry:
+
+- `/ucloud/manifest`, `/ucloud/config`, `/ucloud/ssh_policy`: authoritative
+  cluster configuration and Global Manifest.
+- `/ucloud/principals/{user}`, `/ucloud/certs/{serial}`,
+  `/ucloud/tokens/{hash}`, `/ucloud/recovery-nonces/{hash}`: identity,
+  revocation, and single-use replay guards.
+- `/ucloud/nodes/{id}` vs. `/ucloud/node-status/{id}`: authoritative node
+  records split from mutable 5-second heartbeat telemetry so heartbeats never
+  race with control-plane revocations or reboot flags.
+- `/ucloud/wg-devices/{id}`, `/ucloud/wg-ips/{ip}`, `/ucloud/psks/{a}:{b}`:
+  workstation peers, IP reservations, and ML-KEM-1024 preshared keys.
+- `/ucloud/elevation-auth/{user}`, `/ucloud/elevation-leases/{id}`: step-up
+  verifiers, lockout counters, and active elevation leases.
+- `/ucloud/maintenance/*`, `/ucloud/acme/*`: reboot locks, maintenance pause
+  state, ACME EAB credentials, accounts, orders, and single-use nonces.
 
 ## Cryptographic posture and PKI hierarchy
 
@@ -86,16 +185,16 @@ dual-algorithm Org Root.
 +-----------------------------------------------------------------------+
 | Offline Org Root (24-word BIP-39 seed -> HKDF-SHA384 -> P-384+MLDSA87)|
 | Sealed locally (Argon2id + ChaCha20Poly1305 or GF(256) Shamir M-of-N) |
-+------------------+------------------------------+---------------------+
-                   |                              |
-    signs Authoritative Root           signs per-controller CA CSRs
-    (RFC 5652 CMS + ML-DSA-87)         (private keys stay on each host)
-                   |            +-----------------+-----------------+
-                   v            v                                   v
-          [Global Manifest]  [User/Identity CA(s)]          [Infrastructure CA(s)]
-          (manifest.json)    EKU: clientAuth only           pathlen=1
-                             pathlen=0                      nodes, API, services
-                             humans, admins, AI agents      + k3s internal CAs
++------------------+-----------------------------+----------------------+
+                   |                             |
+    signs Authoritative Root          signs per-controller CA CSRs
+    (RFC 5652 CMS + ML-DSA-87)        (private keys stay on each host)
+                   |           +-----------------+----------------+
+                   v           v                                  v
+         [Global Manifest]  [User/Identity CA(s)]       [Infrastructure CA(s)]
+         (manifest.json)    EKU: clientAuth only        pathlen=1
+                            pathlen=0                   nodes, API, services
+                            humans, admins, AI agents   + k3s internal CAs
 ```
 
 Functional CA separation enforces a hard cryptographic boundary:
@@ -116,6 +215,22 @@ Functional CA separation enforces a hard cryptographic boundary:
 - TLS 1.3 uses `aws-lc-rs` with hybrid ML-KEM key exchange; node and
   workstation WireGuard enrollment derives FIPS 203 ML-KEM-1024 preshared
   keys reconciled into `wg0.conf` on both peers.
+
+### Embedded RFC 8555 ACME v2 issuer (`cert-manager`)
+
+To issue in-cluster workload certificates without requiring public DNS or
+HTTP-01/DNS-01 challenges, `ucloud-ctl` embeds an RFC 8555 ACME v2 server
+under `/acme/*`:
+
+- Exposed to `cert-manager` via an internal HA Kubernetes `Service` +
+  `Endpoints` (`ucloud-ctl-acme.cert-manager.svc.cluster.local:8443`) whose
+  controller `wg0` IP list updates automatically as HA controllers join or
+  are revoked.
+- Authenticates `cert-manager` with RFC 8555 External Account Binding
+  (`Secret/ucloud-acme-eab` stored only in the `cert-manager` namespace),
+  ES256 JWS request signatures, and single-use replay nonces.
+- Accepts requests strictly from cluster-internal addresses (loopback, `wg0`,
+  `pod_cidr`) and rejects wildcards and reserved control-plane/node names.
 
 ## The Global Manifest
 
@@ -182,26 +297,50 @@ unrelated error never blocks emergency `clu cluster unseal --ttl <dur>` (max
 2h). Every node checks `ssh_unsealed_until` on a local tick and auto-reseals
 TCP `22` when the window expires even if `ucloud-ctl` is unreachable.
 
+## Workstation networking, multi-org supernets, and `kubeconfig`
+
+A single workstation can administer and connect to multiple organizations
+(for example `home` and `work`) simultaneously without CIDR collisions:
+
+- **Disjoint supernet auto-allocation:** `clu init` scans existing local org
+  configs and active host routes (`/proc/net/route`) and allocates a fresh
+  non-overlapping `10.<64..254>.0.0/16` supernet carved into `/20` WireGuard,
+  `/20` Services, and `/17` Pods.
+- **Local state layout (`~/.config/ucloud/`):** Stores encrypted Org Roots
+  under `roots/<org>.root.json` (`0600`), enrolled contexts under
+  `contexts/<org>/` (`context.json`, `manifest.json`, `client.crt`,
+  `client.key`, optional `wg.json` and `kubeconfig`), and the default org in
+  `active-context` (auto-selecting a sole local org when unset).
+- **Split-tunnel WireGuard (`clu wg up`):** Generates local X25519 and
+  ephemeral ML-KEM-1024 keys, registers only public keys with Cluster 0,
+  derives a post-quantum PSK, checks `/proc/net/route` for overlaps (offering
+  `--replace` to swap conflicting `uc-*` tunnels), pins primary cluster
+  routes to the live answering controller for HA failover, and brings up a
+  per-org interface (`uc-<org>`).
+- **Multi-org `kubeconfig` merge (`clu kubeconfig`):** Fetches a 24h
+  namespace-scoped `ServiceAccount` token over `wg0`, writes the per-org
+  `kubeconfig`, and merges the `ucloud-<org>` cluster/user/context into
+  `$KUBECONFIG` (or `~/.kube/config`) while preserving symlinks, creating a
+  `0600` `.ucloud-bak` backup, and leaving unrelated clusters untouched.
+
 ## Key lifecycle flows
 
 ### Two-stage secret-free bootstrap
 
 1. **Wave 1 (`clu init`):** Runs offline on the admin workstation. Allocates
-   a non-overlapping `10.<64..254>.0.0/16` supernet, derives the 24-word
-   BIP-39 dual Org Root, runs a 2-word confirmation quiz (stdout-only by
-   default; plaintext recovery files are never written unless
-   `--write-recovery-plaintext` is passed), saves encrypted ciphertext at
-   `~/.config/ucloud/roots/<org>.root.json` and
+   a disjoint supernet, derives the 24-word BIP-39 dual Org Root, runs a
+   2-word confirmation quiz (stdout-only by default; plaintext recovery files
+   are never written unless `--write-recovery-plaintext` is passed), saves
+   encrypted ciphertext at `~/.config/ucloud/roots/<org>.root.json` and
    `recovery-kit.ucloud-recovery.json`, and emits optional secret-free Stage 1
    prep files (`cloud-init.yaml`, `post-install.sh`, and `autoinstall.yaml`
    with `--ssh-pubkey`).
 2. **Wave 2 (`clu bootstrap --ssh`):** Connects over SSH to `node1` and runs
    embedded local Ansible playbooks (`ansible-playbook -c local`; zero
    Ansible required on the workstation):
-   - **Stage 2a:** Installs any missing Stage 1 packages, stages SHA-256
-     verified `clud` and `ucloud-ctl`, and runs `clud keygen-controller` to
-     generate local CA and WireGuard private keys (`0600`), exporting only
-     public CSRs.
+   - **Stage 2a:** Installs missing Stage 1 packages, stages SHA-256 verified
+     `clud` and `ucloud-ctl`, and runs `clud keygen-controller` to generate
+     local CA and WireGuard private keys (`0600`), exporting only public CSRs.
    - **Workstation signing:** Unlocks the Org Root in RAM, signs both CA
      CSRs, generates the founding admin P-384 keypair and CSR, and dual-signs
      genesis `GlobalManifest` (`HaMode::SingleNode`).
@@ -209,11 +348,11 @@ TCP `22` when the window expires even if `ucloud-ctl` is unreachable.
      `clud apply-controller` applies `nftables`, brings up `wg0`, starts
      `ucloud-etcd` and `ucloud-ctl`, boots `k3s` with chained CAs, deploys
      `cert-manager` wired to `ClusterIssuer/ucloud-ca`, signs the founding
-     admin CSR locally, starts `clud`, and shreds `/tmp/ucloud-stage`.
-   - **Post-genesis:** Automatically enrolls the founding admin's `clu sudo`
-     step-up factor, optionally expands `--ha-peers`, connects `--connect`
-     (`clu wg up` + `clu kubeconfig`), and seals `--seal` after verifying
-     WireGuard overlay + `k3s` health.
+     admin CSR locally, starts `clud`, and shreds `/tmp/ucloud-stage` within
+     the same SSH session.
+   - **Post-genesis:** Enrolls the founding admin's `clu sudo` step-up
+     factor, optionally expands `--ha-peers`, connects `--connect`, and seals
+     `--seal` after verifying WireGuard overlay + `k3s` health.
 
 ### Single-node to HA progression
 
@@ -222,7 +361,7 @@ join. Adding controllers is rejected until a human `org-admin` flips the
 permanent one-way switch (`clu cluster enable-ha`), dual-signing an
 authoritative manifest revision with `ha_mode = ha`.
 
-Each secondary controller (`clu node add <host> --role controller --ssh ...`):
+Each secondary controller (`clu node add --role controller --ssh ...`):
 
 1. Runs Stage 2a (`clud keygen-controller`) to generate per-host CA and
    WireGuard keys locally.
@@ -235,6 +374,20 @@ Each secondary controller (`clu node add <host> --role controller --ssh ...`):
 4. Runs Stage 2b: brings up `wg0`, starts `ucloud-etcd`, promotes the synced
    learner to a full voting member over `wg0:2479`, starts `ucloud-ctl`,
    joins `k3s server` over `wg0`, and enables `clud.service`.
+
+### Controller revocation and offline recovery
+
+- **Controller revocation (`clu node revoke <controller>`):** Unlocks the
+  offline Org Root to sign a new authoritative Global Manifest marking that
+  controller's Identity and Infrastructure CAs `revoked = true`, removes its
+  `ucloud-etcd` Raft member and `k3s` node, updates `cert-manager`'s HA ACME
+  `Endpoints`, and strips its WireGuard peer and PSKs across surviving nodes.
+- **Offline admin recovery (`clu recovery admin-cert`):** Unlocks the Org
+  Root offline to dual-sign a fresh `AdminRecoveryPayload` (carrying a
+  single-use nonce and 5-minute timestamp window enforced via etcd CAS under
+  `/ucloud/recovery-nonces/`). `ucloud-ctl` verifies the proof and issues a
+  fresh admin certificate even if the sole `org-admin`'s standing cert
+  expired or elevation auth was locked out (`--reset-elevation`).
 
 ### User enrollment, renewal, and service certificates
 
@@ -254,11 +407,13 @@ Each secondary controller (`clu node add <host> --role controller --ssh ...`):
 
 ### Worker onboarding and coordinated OS maintenance
 
-- **Worker onboarding (`clu node add`):** Allocates the next `wg0` IP and
-  issues a single-use `NodeJoinBundle`. `clud join` generates local
-  WireGuard, P-384, and ML-KEM-1024 keys, joins over CA-pinned TLS, installs
-  `k3s-agent` and `clud.service`, and applies the cluster's SSH seal policy
-  only after `k3s-agent` and `clud` are running.
+- **Worker onboarding (`clu node add --ssh ...`):** Pre-flights SSH,
+  auto-infers hostname (`worker-1`, ...) and WireGuard endpoint, allocates
+  the next `wg0` IP, and creates a single-use `NodeJoinBundle`. `clud join`
+  generates local WireGuard, P-384, and ML-KEM-1024 keys, joins over
+  CA-pinned TLS, installs `k3s-agent` and `clud.service`, applies the
+  cluster's SSH seal policy only after `k3s-agent` and `clud` are active, and
+  removes `/tmp/ucloud-stage` inside the same SSH session.
 - **Coordinated reboots:** Nodes run `unattended-upgrades` with
   `Automatic-Reboot "false"`. `clud` reports `/var/run/reboot-required` and
   `boot_id` on heartbeats; `ucloud-ctl` enforces maintenance windows,
@@ -286,7 +441,7 @@ Each secondary controller (`clu node add <host> --role controller --ssh ...`):
   allows authenticated kubelet (`10250`) from cluster nodes and pods (for
   `metrics-server`); and drops pod traffic to IPv4/IPv6 cloud IMDS
   (`169.254.169.254/32`, `fd00:ec2::254/128`).
-- Single-use enrollment and node-join tokens are stored exclusively as
-  SHA-384 digests and consumed atomically via etcd CAS.
+- Single-use enrollment, recovery, and node-join tokens are stored
+  exclusively as SHA-384 digests and consumed atomically via etcd CAS.
 - Delegated principals (including AI agents) cannot amplify authority, hold
   `org-admin`/`cluster-admin`, flip `ha_mode`, or modify governance.
