@@ -218,6 +218,20 @@ impl AppState {
         }
     }
 
+    /// Directory on disk storing content-addressed staged upgrade artifacts
+    /// (`<state_dir>/upgrades`, or an org-scoped temp dir in memory-only tests).
+    pub fn upgrade_artifacts_dir(&self) -> PathBuf {
+        if let Ok(guard) = self.inner.keys_path.read() {
+            if let Some(parent) =
+                guard.as_deref().and_then(std::path::Path::parent)
+            {
+                return parent.join("upgrades");
+            }
+        }
+        std::env::temp_dir()
+            .join(format!("ucloud-ctl-upgrades-{}", self.org_id()))
+    }
+
     pub fn identity_ca(&self) -> &CaMaterial {
         &self.inner.identity_ca
     }

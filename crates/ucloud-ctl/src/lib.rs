@@ -7,6 +7,7 @@ pub mod promote;
 pub mod server;
 pub mod state;
 pub mod store;
+pub mod upgrade;
 
 pub use error::CtlError;
 pub use server::{build_router, serve_tls, PeerClientCert};

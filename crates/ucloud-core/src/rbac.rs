@@ -125,6 +125,7 @@ pub enum Action {
     ManageNodes,
     SealClusterSsh,
     ApplyMaintenance { target_node_count: u16 },
+    UpgradeCluster,
     UpdateManifestCache,
     EnableHa,
     UpdateGovernance,
@@ -222,6 +223,11 @@ pub fn authorize(
         Action::ApplyMaintenance { target_node_count } => {
             authorize_maintenance(caller, *target_node_count)
         }
+        Action::UpgradeCluster => require_human_min_role(
+            caller,
+            Role::OrgAdmin,
+            "upgrade cluster software",
+        ),
         Action::UpdateManifestCache => require_min_role(
             caller,
             Role::ClusterAdmin,

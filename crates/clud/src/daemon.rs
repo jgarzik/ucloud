@@ -694,6 +694,7 @@ mod tests {
             reboot_lock_id: None,
             maintenance_policy: None,
             promotion: None,
+            upgrade: None,
         };
 
         // 1st heartbeat with deleted PSK prunes state.peer_psks and reconciles
@@ -771,6 +772,7 @@ mod tests {
             reboot_lock_id: None,
             maintenance_policy: None,
             promotion: None,
+            upgrade: None,
         };
 
         // 1st attempt fails inside configure_wireguard.
@@ -803,6 +805,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ssh_seal_closes_port_22_and_expired_unseal_auto_reseals_locally() {
         let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
         let init =
@@ -850,6 +853,7 @@ mod tests {
                 reboot_lock_id: None,
                 maintenance_policy: None,
                 promotion: None,
+                upgrade: None,
             },
             false,
         )
@@ -876,6 +880,7 @@ mod tests {
                 reboot_lock_id: None,
                 maintenance_policy: None,
                 promotion: None,
+                upgrade: None,
             },
             false,
         )
@@ -970,6 +975,7 @@ mod tests {
             reboot_lock_id: None,
             maintenance_policy: None,
             promotion: None,
+            upgrade: None,
         };
 
         let res1 = apply_heartbeat_response(

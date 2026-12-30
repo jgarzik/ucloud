@@ -143,6 +143,8 @@ pub struct NodeHeartbeatResponse {
     pub maintenance_policy: Option<MaintenancePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<HeartbeatPromotionDirective>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<HeartbeatUpgradeDirective>,
 }
 
 /// Lifecycle phase of a zero-SSH in-place worker -> controller HA promotion.
@@ -502,4 +504,175 @@ pub struct AcmeDirectory {
     pub new_order: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<AcmeDirectoryMeta>,
+}
+
+/// Target software component managed by zero-SSH rolling cluster upgrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpgradeComponent {
+    UcloudNodeDeb,
+    Etcd,
+    K3s,
+}
+
+impl std::fmt::Display for UpgradeComponent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UcloudNodeDeb => f.write_str("ucloud-node"),
+            Self::Etcd => f.write_str("etcd"),
+            Self::K3s => f.write_str("k3s"),
+        }
+    }
+}
+
+/// Where `clud` fetches a SHA-256-pinned upgrade artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum UpgradeArtifactSource {
+    /// Content-addressed artifact staged on Cluster 0 controllers and served
+    /// over `wg0` mTLS (`GET /v1/upgrades/artifacts/{artifact_id}`).
+    Staged { artifact_id: String },
+    /// HTTPS download URL (e.g. GitHub Releases) verified against `sha256`.
+    Url { url: String },
+}
+
+/// Per-architecture upgrade artifact with mandatory SHA-256 digest pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeArchArtifact {
+    pub sha256: String,
+    pub source: UpgradeArtifactSource,
+}
+
+/// Single component upgrade specification inside a `ClusterUpgradePlan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeTarget {
+    pub component: UpgradeComponent,
+    pub version: String,
+    /// Map of Debian architecture (`amd64`, `arm64`) -> verified artifact.
+    pub artifacts: BTreeMap<String, UpgradeArchArtifact>,
+}
+
+/// Cluster-wide rollout state for an active or historical upgrade plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpgradePlanState {
+    Running,
+    Paused,
+    Completed,
+    Aborted,
+}
+
+impl std::fmt::Display for UpgradePlanState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running => f.write_str("running"),
+            Self::Paused => f.write_str("paused"),
+            Self::Completed => f.write_str("completed"),
+            Self::Aborted => f.write_str("aborted"),
+        }
+    }
+}
+
+/// Per-node execution phase inside a `ClusterUpgradePlan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NodeUpgradePhase {
+    Pending,
+    Draining,
+    Applying,
+    Completed,
+    RolledBack,
+    Failed,
+}
+
+impl std::fmt::Display for NodeUpgradePhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => f.write_str("pending"),
+            Self::Draining => f.write_str("draining"),
+            Self::Applying => f.write_str("applying"),
+            Self::Completed => f.write_str("completed"),
+            Self::RolledBack => f.write_str("rolled-back"),
+            Self::Failed => f.write_str("failed"),
+        }
+    }
+}
+
+/// Progress of a single node within a `ClusterUpgradePlan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeUpgradeProgress {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub role: NodeRole,
+    pub phase: NodeUpgradePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub rolled_back: bool,
+}
+
+/// Durable cluster-wide rolling upgrade plan stored in `ucloud-etcd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterUpgradePlan {
+    pub plan_id: String,
+    pub state: UpgradePlanState,
+    pub targets: Vec<UpgradeTarget>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub nodes: Vec<NodeUpgradeProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub drain_nodes: bool,
+}
+
+/// Directive Piggybacked on `NodeHeartbeatResponse` telling `clud` to execute
+/// the active upgrade plan on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatUpgradeDirective {
+    pub plan_id: String,
+    pub targets: Vec<UpgradeTarget>,
+}
+
+/// Response from `POST /v1/upgrades/stage`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageUpgradeArtifactResponse {
+    pub artifact_id: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Request body for `POST /v1/upgrades/plan`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateUpgradePlanRequest {
+    pub targets: Vec<UpgradeTarget>,
+    #[serde(default)]
+    pub drain_nodes: Option<bool>,
+}
+
+/// Response body for `GET /v1/upgrades/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpgradeStatusResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_plan: Option<ClusterUpgradePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_plan: Option<ClusterUpgradePlan>,
+}
+
+/// Request body for `POST /v1/nodes/{node_id}/upgrade/result`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportUpgradeResultRequest {
+    pub plan_id: String,
+    pub succeeded: bool,
+    #[serde(default)]
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub applied_versions: BTreeMap<String, String>,
 }
