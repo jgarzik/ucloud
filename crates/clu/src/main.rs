@@ -274,8 +274,16 @@ enum ManifestCmd {
 enum ClusterCmd {
     /// Display Cluster 0 health, manifest revisions, and inventory summary.
     Status,
-    /// Permanently switch Cluster 0 from single-node to HA mode (one-way).
+    /// Permanently switch Cluster 0 from single-node to HA mode (one-way)
+    /// and optionally promote existing Ready workers in-place without SSH.
     EnableHa {
+        /// Worker hostnames or IDs to promote into HA controllers (defaults
+        /// to auto-selecting 2 Ready workers when available).
+        #[arg(long, value_delimiter = ',')]
+        nodes: Vec<String>,
+        /// Flip `ha_mode = ha` only without promoting existing workers.
+        #[arg(long)]
+        no_promote: bool,
         /// Offline recovery kit path (optional if Org Root is stored locally).
         #[arg(long)]
         kit: Option<PathBuf>,
@@ -604,6 +612,18 @@ enum NodeCmd {
         /// Node hostname or ID (`node_...`; defaults to the sole node if only one exists).
         node: Option<String>,
     },
+    /// Promote a Ready worker node in-place into an HA Cluster 0 controller (zero-SSH).
+    Promote {
+        /// Worker hostname or ID (`node_...`).
+        node: String,
+        /// Offline recovery kit path (optional if Org Root is stored locally).
+        #[arg(long)]
+        kit: Option<PathBuf>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
     /// Schedule a coordinated drain + reboot for a node (by hostname or ID).
     Reboot {
         /// Node hostname or ID (`node_...`).
@@ -891,6 +911,8 @@ async fn dispatch_cluster(
     match action {
         ClusterCmd::Status => commands::cmd_status(org, endpoint).await,
         ClusterCmd::EnableHa {
+            nodes,
+            no_promote,
             kit,
             passphrase,
             shares,
@@ -899,6 +921,8 @@ async fn dispatch_cluster(
             ceremony::cmd_cluster_enable_ha(
                 org,
                 endpoint,
+                &nodes,
+                no_promote,
                 kit.as_deref(),
                 passphrase,
                 &shares,
@@ -1099,6 +1123,22 @@ async fn dispatch_node(
         NodeCmd::Show { node } => {
             commands::cmd_node_show(org.as_deref(), endpoint, node.as_deref())
                 .await
+        }
+        NodeCmd::Promote {
+            node,
+            kit,
+            passphrase,
+            shares,
+        } => {
+            ceremony::cmd_node_promote(
+                org.as_deref(),
+                endpoint,
+                &node,
+                kit.as_deref(),
+                passphrase,
+                &shares,
+            )
+            .await
         }
         NodeCmd::Reboot {
             node,

@@ -96,7 +96,8 @@ clu recovery cleanup --org acme --remove-local-root
 ```
 
 All Org-Root-signed commands (`bootstrap`, `cluster enable-ha`,
-`node add --role controller`, `node revoke`, `recovery admin-cert`) accept
+`node add --role controller`, `node promote`, `node revoke`,
+`recovery admin-cert`) accept
 `--kit <path>` directly from offline media.
 
 ## Step 2: Provision servers (optional Stage 1 prep)
@@ -187,21 +188,34 @@ Each worker generates local WireGuard, P-384, and ML-KEM-1024 keys, joins
 `wg0` and `k3s-agent`, starts `clud.service`, and applies the cluster's SSH
 seal policy after `clud` is active.
 
-## Step 5: Enable HA mode and add controllers
+## Step 5: Enable HA mode and promote controllers
 
-Adding controllers is rejected while Cluster 0 is in `single-node` mode. To
-run a 3-controller Raft quorum:
+Cluster 0 starts in `single-node` mode and transitions to HA via a permanent
+one-way switch (requires a human `org-admin` and a single Org Root unlock).
 
-1. Flip the permanent one-way HA switch (requires a human `org-admin` and
-   Org Root unlock):
+If you already have two `Ready` workers in the cluster, one command flips
+`ha_mode = ha` and promotes both workers in-place over existing mTLS +
+WireGuard heartbeats with **zero SSH** (`TCP 22` remains sealed):
 
 ```bash
-clu sudo clu cluster enable-ha
+clu sudo --ttl 30m clu cluster enable-ha
 ```
 
-2. Join `node2` and `node3` (use `--ttl 30m` for controller installs):
+If more than two `Ready` workers exist, select the two to promote explicitly
+with `--nodes worker-1,worker-2`. You can also promote an individual worker
+later (for example, to replace a lost controller) with:
 
 ```bash
+clu sudo --ttl 30m clu node promote worker-3
+```
+
+To flip `ha_mode = ha` without promoting existing workers (so you can join
+dedicated controller hosts over SSH instead), pass `--no-promote` and then add
+secondary controllers:
+
+```bash
+clu sudo clu cluster enable-ha --no-promote
+
 clu sudo --ttl 30m clu node add node2 \
   --role controller \
   --node-endpoint 203.0.113.12:51820 \
@@ -215,12 +229,14 @@ clu sudo --ttl 30m clu node add node3 \
   --stage-bins ./target/release
 ```
 
-Verify HA quorum and inspect node endpoints and hardware:
+Verify HA quorum, update your workstation WireGuard relay routes, and inspect
+node endpoints and hardware:
 
 ```bash
 clu status
 clu node list
 clu node show node1
+clu wg up
 ```
 
 ## Step 6: Manage users, AI agents, and nodes

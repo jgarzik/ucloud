@@ -357,23 +357,45 @@ A single workstation can administer and connect to multiple organizations
 ### Single-node to HA progression
 
 Cluster 0 bootstraps in `HaMode::SingleNode` and stays single-node as workers
-join. Adding controllers is rejected until a human `org-admin` flips the
-permanent one-way switch (`clu cluster enable-ha`), dual-signing an
-authoritative manifest revision with `ha_mode = ha`.
+join. Adding or promoting controllers is rejected until a human `org-admin`
+flips the permanent one-way switch (`clu cluster enable-ha`), dual-signing an
+authoritative manifest revision with `ha_mode = ha`. Removing controllers later
+operates in degraded HA mode; the cluster never reverts to single-node.
 
-Each secondary controller (`clu node add --role controller --ssh ...`):
+Two paths expand Cluster 0 to a 3-controller Raft quorum:
 
-1. Runs Stage 2a (`clud keygen-controller`) to generate per-host CA and
-   WireGuard keys locally.
-2. Signs the CA CSRs with the Org Root and appends them to `identity_cas` and
-   `infra_cas` in a new authoritative manifest revision.
-3. Registers with Cluster 0 (`POST /v1/controllers/register`), which assigns
-   256-bit WireGuard PSKs with peer controllers and adds the host to
-   `ucloud-etcd` as a **non-voting Raft learner** so a 1-node cluster never
-   loses write quorum before the new peer syncs.
-4. Runs Stage 2b: brings up `wg0`, starts `ucloud-etcd`, promotes the synced
-   learner to a full voting member over `wg0:2479`, starts `ucloud-ctl`,
-   joins `k3s server` over `wg0`, and enables `clud.service`.
+- **Zero-SSH in-place promotion (`clu cluster enable-ha` /
+  `clu node promote`):** When a single-node cluster has two `Ready` workers (or
+  when `--nodes` selects them), `clu cluster enable-ha` unlocks the Org Root
+  once, flips `ha_mode = ha`, and promotes each worker serially over existing
+  mTLS + WireGuard `wg0` heartbeats while `TCP 22` remains permanently sealed:
+  1. `ucloud-ctl` (`POST /v1/nodes/{id}/promote/begin`) queues a
+     `GenerateCsrs` directive; the worker's `clud` generates fresh local
+     Identity CA and Infrastructure CA keys while reusing its live `wg0`
+     keypair and uploads only public CSRs (`POST /v1/nodes/{id}/promote/csrs`).
+  2. `clu` signs both Sub-CA CSRs locally with the offline Org Root, appends
+     them to a new authoritative Global Manifest revision, and commits
+     (`POST /v1/nodes/{id}/promote/commit`). `ucloud-ctl` cordons/drains the
+     worker, promotes `NodeRecord` preserving `node_id`, `wg0` IP, and existing
+     ML-KEM-1024 WireGuard PSKs, refreshes `cert-manager` ACME `Endpoints`,
+     adds the host as a non-voting `ucloud-etcd` Raft learner, and stages
+     `ApplyController`.
+  3. On the next heartbeat, `clud` downloads `ucloud-ctl` over mTLS
+     (`GET /v1/nodes/{id}/promote/binary/ucloud-ctl`), verifies its SHA-256
+     digest, reconciles `wg0` and controller `nftables` while preserving the
+     Global Manifest SSH seal policy, starts and promotes `ucloud-etcd`, starts
+     `ucloud-ctl`, transitions `k3s-agent` to `k3s server`, and reports
+     completion (`POST /v1/nodes/{id}/promote/result`).
+- **Fresh secondary controller (`clu node add --role controller --ssh ...`):**
+  1. Runs Stage 2a (`clud keygen-controller`) to generate per-host CA and
+     WireGuard keys locally.
+  2. Signs the CA CSRs with the Org Root and appends them to `identity_cas` and
+     `infra_cas` in a new authoritative manifest revision.
+  3. Registers with Cluster 0 (`POST /v1/controllers/register`), assigning
+     256-bit WireGuard PSKs and adding a non-voting `ucloud-etcd` Raft learner.
+  4. Runs Stage 2b: brings up `wg0`, starts `ucloud-etcd`, promotes the synced
+     learner to a voting member over `wg0:2479`, starts `ucloud-ctl`, joins
+     `k3s server` over `wg0`, and enables `clud.service`.
 
 ### Controller revocation and offline recovery
 

@@ -10,14 +10,15 @@ use rand::RngExt;
 use ucloud_api::{
     build_pinned_client, AdminRecoveryPayload, AdminRecoveryRequest,
     AllocateControllerIpRequest, AllocateControllerIpResponse,
-    EnableHaResponse, RegisterControllerRequest, RegisterControllerResponse,
+    CommitNodePromoteRequest, EnableHaResponse, NodePromotionStatusResponse,
+    PromotionPhase, RegisterControllerRequest, RegisterControllerResponse,
     RevokeControllerRequest, RevokeResponse, UpdateManifestRequest,
     UserEnrollResponse,
 };
 use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
 use ucloud_core::{
     ClusterConfig, ClusterId, HaMode, NetworkId, NodeId, NodeRecord, NodeRole,
-    OrgId, PrincipalId, Role, WireGuardPeer,
+    NodeState, OrgId, PrincipalId, Role, WireGuardPeer,
 };
 use ucloud_manifest::{
     AuthoritativeSection, BootstrapCacheSection, ClusterDirectoryEntry,
@@ -941,10 +942,15 @@ fn build_genesis_manifest(
     )?)
 }
 
-/// Permanently flips Cluster 0 from `single-node` to `ha` mode.
+/// Permanently flips Cluster 0 from `single-node` to `ha` mode (one-way
+/// ratchet) and, unless `--no-promote` is set, promotes selected (or
+/// auto-selected) Ready worker nodes in-place into HA controllers without SSH.
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_cluster_enable_ha(
     org: Option<&str>,
     endpoint: Option<String>,
+    requested_nodes: &[String],
+    no_promote: bool,
     kit_path: Option<&Path>,
     passphrase: Option<String>,
     shares: &[String],
@@ -956,7 +962,12 @@ pub async fn cmd_cluster_enable_ha(
     let mut client = CluClient::connect(ctx, endpoint).await?;
 
     let current: GlobalManifest = client.get_json("/v1/manifest").await?;
-    if current.authoritative.governance.ha_mode == HaMode::Ha {
+    let all_nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    let targets =
+        select_ha_promotion_targets(&all_nodes, requested_nodes, no_promote)?;
+
+    let already_ha = current.authoritative.governance.ha_mode == HaMode::Ha;
+    if already_ha && targets.is_empty() {
         println!(
             "Cluster 0 `{org_name}` is already in HA mode (auth rev {}).",
             current.authoritative.revision
@@ -964,26 +975,137 @@ pub async fn cmd_cluster_enable_ha(
         return Ok(());
     }
 
-    if !yes {
-        let confirmed = Confirm::new()
-            .with_prompt(format!(
-                "Permanently switch Cluster 0 `{org_name}` from single-node \
-                 to HA mode? (one-way switch)"
-            ))
-            .default(false)
-            .interact()?;
-        if !confirmed {
-            bail!("aborted by operator");
-        }
+    confirm_enable_ha(&org_name, already_ha, &targets, yes)?;
+
+    let root_kp = unlock_org_root(&recovery_kit, passphrase, shares)?;
+    if !already_ha {
+        flip_manifest_to_ha(&mut client, &current, &root_kp, &org_name)
+            .await?;
+    }
+
+    if targets.is_empty() {
+        println!(
+            "Note: Cluster 0 is operating in degraded HA mode until 2 \
+             additional controllers join via `clu sudo clu node promote \
+             <worker>` or `clu sudo --ttl 30m clu node add <host> --role \
+             controller --ssh ubuntu@<ip>`."
+        );
+        return Ok(());
+    }
+
+    for target in &targets {
+        promote_worker_zero_ssh(
+            &mut client,
+            &root_kp,
+            target.node_id.as_str(),
+        )
+        .await?;
+    }
+
+    let final_nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    let ctrl_count = final_nodes
+        .iter()
+        .filter(|n| {
+            n.role == NodeRole::Controller && n.state != NodeState::Revoked
+        })
+        .count();
+    println!(
+        "\nCluster 0 `{org_name}` is now running in HA mode ({ctrl_count} \
+         controllers; TCP 22 remained sealed)."
+    );
+    println!(
+        "Tip: run `clu wg up` to update your workstation tunnel with all \
+         controller relay endpoints."
+    );
+    Ok(())
+}
+
+/// Promotes a single Ready worker node in-place into an HA Cluster 0
+/// controller strictly over mTLS + WireGuard `wg0` (zero SSH).
+pub async fn cmd_node_promote(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    node_ref: &str,
+    kit_path: Option<&Path>,
+    passphrase: Option<String>,
+    shares: &[String],
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let org_name = ctx.meta.org_name.clone();
+    let recovery_kit = load_recovery_kit(kit_path, Some(&org_name))?;
+    let mut client = CluClient::connect(ctx, endpoint).await?;
+
+    let current: GlobalManifest = client.get_json("/v1/manifest").await?;
+    if current.authoritative.governance.ha_mode != HaMode::Ha {
+        bail!(
+            "Cluster 0 `{org_name}` is in single-node mode; run `clu sudo \
+             clu cluster enable-ha` first"
+        );
     }
 
     let root_kp = unlock_org_root(&recovery_kit, passphrase, shares)?;
+    promote_worker_zero_ssh(&mut client, &root_kp, node_ref).await?;
+    println!(
+        "Tip: run `clu wg up` to update your workstation tunnel with the \
+         new controller relay endpoint."
+    );
+    Ok(())
+}
+
+fn confirm_enable_ha(
+    org_name: &str,
+    already_ha: bool,
+    targets: &[NodeRecord],
+    yes: bool,
+) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    let prompt = if targets.is_empty() {
+        format!(
+            "Permanently switch Cluster 0 `{org_name}` from single-node to \
+             HA mode? (one-way switch)"
+        )
+    } else {
+        let names = targets
+            .iter()
+            .map(|n| n.hostname.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if already_ha {
+            format!(
+                "Promote Ready worker(s) [{names}] into HA controllers for \
+                 `{org_name}` without opening SSH?"
+            )
+        } else {
+            format!(
+                "Permanently switch Cluster 0 `{org_name}` to HA mode \
+                 (one-way) and promote [{names}] in-place without opening SSH?"
+            )
+        }
+    };
+    let confirmed = Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()?;
+    if !confirmed {
+        bail!("aborted by operator");
+    }
+    Ok(())
+}
+
+async fn flip_manifest_to_ha(
+    client: &mut CluClient,
+    current: &GlobalManifest,
+    root_kp: &DualRootKeypair,
+    org_name: &str,
+) -> Result<()> {
     let mut next_auth = current.authoritative.clone();
     next_auth.revision += 1;
     next_auth.governance.ha_mode = HaMode::Ha;
 
     let live_root_pem = current.authoritative.root_ca_cert_pem.clone();
-    let signers = [(&root_kp, live_root_pem.as_str())];
+    let signers = [(root_kp, live_root_pem.as_str())];
     let updated = current.update_authoritative(next_auth, &signers)?;
 
     let resp: EnableHaResponse = client
@@ -995,17 +1117,279 @@ pub async fn cmd_cluster_enable_ha(
         )
         .await?;
     client.ctx.update_manifest(updated)?;
-
     println!(
         "Cluster 0 `{org_name}` switched to HA mode (auth rev {}, mode={}).",
         resp.authoritative_revision, resp.ha_mode
     );
+    Ok(())
+}
+
+/// Selects worker nodes to promote as part of `clu cluster enable-ha`.
+fn select_ha_promotion_targets(
+    all_nodes: &[NodeRecord],
+    requested: &[String],
+    no_promote: bool,
+) -> Result<Vec<NodeRecord>> {
+    if no_promote {
+        return Ok(Vec::new());
+    }
+    let active_controllers = all_nodes
+        .iter()
+        .filter(|n| {
+            n.role == NodeRole::Controller && n.state != NodeState::Revoked
+        })
+        .count();
+
+    if !requested.is_empty() {
+        let mut selected = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in requested {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let node = all_nodes
+                .iter()
+                .find(|n| {
+                    n.hostname == trimmed || n.node_id.as_str() == trimmed
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("node `{trimmed}` not found in Cluster 0")
+                })?;
+            if node.state == NodeState::Revoked {
+                bail!("node `{}` is revoked", node.hostname);
+            }
+            if node.role == NodeRole::Controller {
+                if node.state == NodeState::Ready {
+                    println!(
+                        "Node `{}` is already a Ready controller; skipping.",
+                        node.hostname
+                    );
+                    continue;
+                }
+                bail!(
+                    "controller `{}` is in state {:?}",
+                    node.hostname,
+                    node.state
+                );
+            }
+            if node.state != NodeState::Ready {
+                bail!(
+                    "worker `{}` is in state {:?}; must be Ready before \
+                     promotion",
+                    node.hostname,
+                    node.state
+                );
+            }
+            if seen.insert(node.node_id.clone()) {
+                selected.push(node.clone());
+            }
+        }
+        return Ok(selected);
+    }
+
+    let needed = 3usize.saturating_sub(active_controllers);
+    if needed == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ready_workers: Vec<NodeRecord> = all_nodes
+        .iter()
+        .filter(|n| n.role == NodeRole::Worker && n.state == NodeState::Ready)
+        .cloned()
+        .collect();
+    ready_workers.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+
+    match ready_workers.len().cmp(&needed) {
+        std::cmp::Ordering::Equal => Ok(ready_workers),
+        std::cmp::Ordering::Less => Ok(Vec::new()),
+        std::cmp::Ordering::Greater => {
+            let avail = ready_workers
+                .iter()
+                .map(|n| n.hostname.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "{} Ready workers available ({avail}), but only {needed} \
+                 needed for 3-controller HA quorum; pass `--nodes <w1>,<w2>` \
+                 to choose explicitly (or `--no-promote` to flip HA mode \
+                 without promoting)",
+                ready_workers.len()
+            );
+        }
+    }
+}
+
+async fn promote_worker_zero_ssh(
+    client: &mut CluClient,
+    root_kp: &DualRootKeypair,
+    target_ref: &str,
+) -> Result<()> {
+    let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    let node = nodes
+        .iter()
+        .find(|n| n.hostname == target_ref || n.node_id.as_str() == target_ref)
+        .ok_or_else(|| {
+            anyhow::anyhow!("node `{target_ref}` not found in Cluster 0")
+        })?
+        .clone();
+
+    if node.role == NodeRole::Controller && node.state == NodeState::Ready {
+        println!(
+            "Node `{}` is already a Ready controller; skipping.",
+            node.hostname
+        );
+        return Ok(());
+    }
+    if node.role != NodeRole::Worker {
+        bail!(
+            "node `{}` has role {:?} and state {:?}",
+            node.hostname,
+            node.role,
+            node.state
+        );
+    }
+
     println!(
-        "Next: add secondary controllers with \
-         `clu sudo --ttl 30m -- clu node add <host> --role controller \
-         --ssh ubuntu@<ip>`."
+        "\nPromoting worker `{}` ({}, wg_ip={}) to HA controller over mTLS \
+         (zero SSH)...",
+        node.hostname, node.node_id, node.wireguard_ip
+    );
+    let begin_path = format!("/v1/nodes/{}/promote/begin", node.node_id);
+    let _: NodePromotionStatusResponse = client
+        .post_json(&begin_path, &serde_json::json!({}))
+        .await?;
+
+    println!(
+        "  [1/3] Waiting for `{}` to generate local CA CSRs...",
+        node.hostname
+    );
+    let status_path = format!("/v1/nodes/{}/promote", node.node_id);
+    let csrs_status = poll_promotion_phase(
+        client,
+        &status_path,
+        PromotionPhase::CsrsReady,
+        90,
+    )
+    .await?;
+    let csr_report = csrs_status
+        .record
+        .csr_report
+        .context("promotion CsrsReady response missing csr_report")?;
+
+    println!(
+        "  [2/3] Signing `{}` Identity & Infrastructure CAs with Org Root \
+         and adding Raft learner...",
+        node.hostname
+    );
+    sign_and_commit_promotion(
+        client,
+        root_kp,
+        &node,
+        &csr_report,
+        csrs_status.config.pki.intermediate_ca_ttl_days,
+    )
+    .await?;
+
+    println!(
+        "  [3/3] Waiting for `{}` to join ucloud-etcd Raft, start \
+         ucloud-ctl, and transition k3s-agent -> k3s server...",
+        node.hostname
+    );
+    let _ = poll_promotion_phase(
+        client,
+        &status_path,
+        PromotionPhase::Completed,
+        300,
+    )
+    .await?;
+
+    let final_manifest: GlobalManifest =
+        client.get_json("/v1/manifest").await?;
+    client.ctx.update_manifest(final_manifest)?;
+    println!(
+        "Promoted `{}` ({}, wg_ip={}) to HA Cluster 0 controller.",
+        node.hostname, node.node_id, node.wireguard_ip
     );
     Ok(())
+}
+
+async fn sign_and_commit_promotion(
+    client: &mut CluClient,
+    root_kp: &DualRootKeypair,
+    node: &NodeRecord,
+    csr_report: &ucloud_bundle::ControllerCsrReport,
+    sub_ca_ttl_days: u32,
+) -> Result<()> {
+    let current: GlobalManifest = client.get_json("/v1/manifest").await?;
+    let (id_ca_cert, infra_ca_cert) = sign_controller_sub_cas(
+        root_kp,
+        &current.authoritative.root_ca_cert_pem,
+        &current.authoritative.org_id,
+        sub_ca_ttl_days,
+        &node.hostname,
+        &csr_report.identity_ca_csr_pem,
+        &csr_report.infra_ca_csr_pem,
+    )?;
+    let updated_manifest = append_controller_cas_and_sign(
+        &current,
+        root_kp,
+        &current.authoritative.root_ca_cert_pem,
+        &node.node_id,
+        &node.hostname,
+        &id_ca_cert,
+        &infra_ca_cert,
+    )?;
+
+    let commit_path = format!("/v1/nodes/{}/promote/commit", node.node_id);
+    let _: NodePromotionStatusResponse = client
+        .post_json(
+            &commit_path,
+            &CommitNodePromoteRequest {
+                identity_ca_cert_pem: id_ca_cert,
+                infra_ca_cert_pem: infra_ca_cert,
+                updated_manifest: updated_manifest.clone(),
+            },
+        )
+        .await?;
+    client.ctx.update_manifest(updated_manifest)?;
+    Ok(())
+}
+
+async fn poll_promotion_phase(
+    client: &CluClient,
+    status_path: &str,
+    target: PromotionPhase,
+    timeout_secs: u64,
+) -> Result<NodePromotionStatusResponse> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let st: NodePromotionStatusResponse =
+            client.get_json(status_path).await?;
+        if st.record.phase == target {
+            return Ok(st);
+        }
+        if st.record.phase == PromotionPhase::Failed {
+            bail!(
+                "promotion of `{}` failed: {}",
+                st.node.hostname,
+                st.record
+                    .error
+                    .as_deref()
+                    .unwrap_or("unknown error on worker")
+            );
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "timed out after {timeout_secs}s waiting for `{}` promotion \
+                 phase {:?} (currently {:?})",
+                st.node.hostname,
+                target,
+                st.record.phase
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 pub struct ControllerAddOpts {
@@ -1686,5 +2070,84 @@ mod tests {
             None, None, "work", false, false, false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn selects_ha_promotion_targets_for_single_3node_resume_and_large_clusters(
+    ) {
+        let mk = |host: &str, role: NodeRole, state: NodeState| NodeRecord {
+            node_id: NodeId::new(),
+            cluster_id: ClusterId::new(),
+            hostname: host.to_string(),
+            role,
+            state,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_pubkey: "PUB".to_string(),
+            endpoint: None,
+            capabilities: ucloud_core::NodeCapabilities::default(),
+            enrolled_at: Utc::now(),
+            last_seen: Utc::now(),
+            cordoned: false,
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            reboot_requested_at: None,
+            reboot_force: false,
+        };
+
+        // 1-node cluster (0 workers) -> flip HA only, no auto targets.
+        let one = vec![mk("node1", NodeRole::Controller, NodeState::Ready)];
+        assert_eq!(
+            select_ha_promotion_targets(&one, &[], false).unwrap().len(),
+            0
+        );
+
+        // 3-node cluster (1 ctrl + 2 Ready workers) -> auto-select both sorted.
+        let three = vec![
+            mk("node1", NodeRole::Controller, NodeState::Ready),
+            mk("worker-2", NodeRole::Worker, NodeState::Ready),
+            mk("worker-1", NodeRole::Worker, NodeState::Ready),
+        ];
+        let picked = select_ha_promotion_targets(&three, &[], false).unwrap();
+        let names: Vec<_> =
+            picked.iter().map(|n| n.hostname.as_str()).collect();
+        assert_eq!(names, vec!["worker-1", "worker-2"]);
+
+        // --no-promote overrides auto-selection.
+        assert_eq!(
+            select_ha_promotion_targets(&three, &[], true)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Interrupted resume (2 ctrls + 1 Ready worker) -> auto-selects remaining.
+        let resumed = vec![
+            mk("node1", NodeRole::Controller, NodeState::Ready),
+            mk("worker-1", NodeRole::Controller, NodeState::Ready),
+            mk("worker-2", NodeRole::Worker, NodeState::Ready),
+        ];
+        let rem = select_ha_promotion_targets(&resumed, &[], false).unwrap();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].hostname, "worker-2");
+
+        // Large cluster (1 ctrl + 3 Ready workers) -> refuses to guess; requires --nodes.
+        let large = vec![
+            mk("node1", NodeRole::Controller, NodeState::Ready),
+            mk("worker-1", NodeRole::Worker, NodeState::Ready),
+            mk("worker-2", NodeRole::Worker, NodeState::Ready),
+            mk("worker-3", NodeRole::Worker, NodeState::Ready),
+        ];
+        assert!(select_ha_promotion_targets(&large, &[], false).is_err());
+
+        // Explicit --nodes picks requested workers and skips already-Ready controllers.
+        let explicit = select_ha_promotion_targets(
+            &resumed,
+            &["worker-1".to_string(), "worker-2".to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].hostname, "worker-2");
     }
 }

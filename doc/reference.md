@@ -86,7 +86,7 @@ Common aliases: `ls` works for every `list` command; `inspect` works for
 | Setup & contexts | `clu init`, `clu bootstrap`, `clu enroll`, `clu context list\|show\|use\|delete` |
 | Cluster & status | `clu status` (`clu cluster status`), `clu whoami`, `clu cluster enable-ha\|seal\|unseal` |
 | Elevation (`ZSP`) | `clu sudo [cmd]`, `clu sudo -v\|-k\|-s`, `clu sudo enroll\|status\|drop` |
-| Inventory | `clu node list\|show\|add\|reboot\|revoke`, `clu user list\|show\|add\|invite\|revoke` |
+| Inventory | `clu node list\|show\|add\|promote\|reboot\|revoke`, `clu user list\|show\|add\|invite\|revoke` |
 | Networking & k8s | `clu wg up\|down\|status\|config\|list\|revoke`, `clu kubeconfig` |
 | Certificates | `clu cert issue\|renew\|list\|revoke` |
 | Maintenance | `clu maintenance status\|pause\|resume` |
