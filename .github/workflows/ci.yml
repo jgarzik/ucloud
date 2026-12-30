@@ -24,11 +24,16 @@ jobs:
         run: nice cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests (includes shellcheck on emitted scripts)
         run: nice cargo test --workspace
-      - name: Validate E2E Python harness syntax
+      - name: Validate Python scripts and E2E harnesses
         run: |
+          python3 -m py_compile scripts/build-deb.py
           python3 -m py_compile tests/e2e/run_kvm_e2e.py
           python3 -m py_compile tests/e2e/run_workstation_e2e.py
           python3 -m py_compile tests/e2e/run_reboot_e2e.py
+          python3 -m py_compile tests/e2e/run_promote_e2e.py
+      - name: Lint Debian maintainer scripts
+        run: |
+          shellcheck packaging/debian/ucloud-node/postinst packaging/debian/ucloud-node/prerm
       - name: Lint Ansible Stage 2 playbooks
         run: |
           sudo apt-get update -qq
@@ -37,3 +42,32 @@ jobs:
             ansible-playbook --syntax-check "$pb"
           done
           ansible-lint ansible/playbooks/*.yml
+
+  build-deb:
+    runs-on: ubuntu-24.04
+    needs: lint-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: nice cargo build --release --workspace
+      - name: Package .deb artifacts
+        run: |
+          python3 scripts/build-deb.py \
+            --bin-dir target/release \
+            --out-dir target/debian \
+            --write-manifest
+          for deb in target/debian/*.deb; do
+            dpkg-deb --info "$deb"
+            dpkg-deb --contents "$deb"
+          done
+      - name: Upload .deb CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucloud-deb-amd64
+          path: |
+            target/debian/*.deb
+            target/debian/SHA256SUMS
+            target/debian/release-manifest.json
+          retention-days: 14

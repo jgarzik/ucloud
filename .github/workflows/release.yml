@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag/version (e.g. v0.1.0; defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            TAG="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "deb_version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build release binaries (${{ matrix.arch }})
+        run: nice cargo build --release --workspace
+      - name: Package .deb artifacts (${{ matrix.arch }})
+        run: |
+          python3 scripts/build-deb.py \
+            --bin-dir target/release \
+            --out-dir dist \
+            --version "${{ steps.ver.outputs.deb_version }}" \
+            --arch "${{ matrix.arch }}"
+          for deb in dist/*.deb; do
+            dpkg-deb --info "$deb"
+            dpkg-deb --contents "$deb"
+          done
+      - name: Upload arch .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucloud-deb-${{ matrix.arch }}
+          path: dist/*.deb
+          retention-days: 7
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: build
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all architecture .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ucloud-deb-*
+          path: dist
+          merge-multiple: true
+      - name: Resolve release tag
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            TAG="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "deb_version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Generate unified SHA256SUMS and release-manifest.json
+        run: |
+          python3 - "${{ steps.ver.outputs.deb_version }}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("build_deb", "scripts/build-deb.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          dist = Path("dist")
+          mod.write_release_metadata(dist, sys.argv[1], sorted(dist.glob("*.deb")))
+          PY
+          cat dist/SHA256SUMS
+          cat dist/release-manifest.json
+      - name: Generate Keyless Sigstore OIDC build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/SHA256SUMS
+            dist/release-manifest.json
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.deb dist/SHA256SUMS dist/release-manifest.json --clobber
+          else
+            gh release create "$TAG" dist/*.deb dist/SHA256SUMS dist/release-manifest.json \
+              --title "Ulti-cloud $TAG" \
+              --generate-notes
+          fi

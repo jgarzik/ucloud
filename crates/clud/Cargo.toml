@@ -4,6 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Ulti-cloud host node agent (clud) and Cluster 0 controller package"
+
+[package.metadata.deb]
+name = "ucloud-node"
+maintainer = "Ulti-cloud Contributors <maintainers@ucloud.invalid>"
+section = "admin"
+priority = "optional"
+depends = "ca-certificates, curl, jq, nftables, wireguard-tools"
+maintainer-scripts = "../../packaging/debian/ucloud-node"
+assets = [
+    ["target/release/clud", "usr/bin/clud", "755"],
+    ["target/release/ucloud-ctl", "usr/bin/ucloud-ctl", "755"],
+    ["packaging/debian/ucloud-node/51ucloud-node-hold", "etc/apt/apt.conf.d/51ucloud-node-hold", "644"],
+]
 
 [lints]
 workspace = true

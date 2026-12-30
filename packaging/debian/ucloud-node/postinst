@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # Maintain FHS compatibility symlinks in /usr/local/bin so existing
+        # systemd units and scripts referencing /usr/local/bin/{clud,ucloud-ctl}
+        # seamlessly invoke the packaged /usr/bin binaries.
+        mkdir -p /usr/local/bin
+        for bin in clud ucloud-ctl; do
+            target="/usr/bin/$bin"
+            link="/usr/local/bin/$bin"
+            if [ -x "$target" ]; then
+                ln -sfn "$target" "${link}.ucloud-tmp"
+                mv -f "${link}.ucloud-tmp" "$link"
+            fi
+        done
+
+        # Hold ucloud-node out of blind unattended-upgrades so Cluster 0's
+        # quorum-aware upgrade coordinator controls controller-first rollout.
+        if command -v apt-mark >/dev/null 2>&1; then
+            apt-mark hold ucloud-node >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0
