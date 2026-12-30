@@ -219,6 +219,7 @@ impl OsDriver for UbuntuLtsDriver {
             kernel_version,
             k3s_version,
             disks,
+            gpus: Vec::new(),
             arch,
             ucloud_version,
             etcd_version,
@@ -679,6 +680,10 @@ fn discover_disks() -> Vec<DiskDevice> {
                 size_bytes,
                 rotational,
                 mounted,
+                media_type: None,
+                model: None,
+                mountpoints: Vec::new(),
+                os_disk: false,
             })
         })
         .collect()

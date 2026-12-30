@@ -950,6 +950,7 @@ mod tests {
             revoked: false,
             created_at: Utc::now(),
             revoked_at: None,
+            quota_override: None,
         };
         let yaml =
             render_user_k8s_yaml(&principal, &UserQuotaDefaults::default());
@@ -1016,6 +1017,7 @@ mod tests {
             revoked: false,
             created_at: Utc::now(),
             revoked_at: None,
+            quota_override: None,
         };
 
         let op_yaml = render_user_k8s_yaml(

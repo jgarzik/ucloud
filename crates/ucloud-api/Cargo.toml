@@ -21,3 +21,6 @@ ucloud-core.workspace = true
 ucloud-manifest.workspace = true
 ucloud-pki.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

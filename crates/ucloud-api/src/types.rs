@@ -8,7 +8,7 @@ use ucloud_core::{
     ClusterConfig, ElevationFactorKind, ElevationLeaseRecord, HaMode,
     MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId, NodeRecord,
     NodeRole, OrgId, PolicyConstraints, PrincipalKind, PrincipalRecord,
-    RebootLockRecord, Role, WgDeviceRecord, WireGuardPeer,
+    RebootLockRecord, Role, UserQuotaDefaults, WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{DualCmsSignature, IssuedCertBundle};
@@ -33,6 +33,35 @@ pub struct CreateUserRequest {
     pub kind: PrincipalKind,
     pub role: Role,
     pub constraints: PolicyConstraints,
+}
+
+/// Request to set or reset a per-user Kubernetes resource quota override.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetUserQuotaRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_requests: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_requests: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pods: Option<u32>,
+    /// When `true`, removes the per-user override and restores the cluster
+    /// default quota.
+    #[serde(default)]
+    pub reset: bool,
+}
+
+/// Effective Kubernetes resource quota reported for a principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuotaResponse {
+    pub username: String,
+    pub k8s_namespace: String,
+    pub effective: UserQuotaDefaults,
+    pub is_override: bool,
+    pub cluster_default: UserQuotaDefaults,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -675,4 +704,42 @@ pub struct ReportUpgradeResultRequest {
     pub error: Option<String>,
     #[serde(default)]
     pub applied_versions: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use ucloud_core::{
+        DiskMediaType, NodeCapabilities, UserQuotaDefaults, UserQuotaMode,
+    };
+
+    #[test]
+    fn v010_legacy_disk_and_quota_json_deserialize_cleanly() {
+        let legacy_caps = r#"{
+            "cpu_cores": 8,
+            "memory_bytes": 34359738368,
+            "gpu_count": 0,
+            "os_pretty_name": "Ubuntu 24.04 LTS",
+            "kernel_version": "6.8.0",
+            "k3s_version": "v1.31.6+k3s1",
+            "disks": [
+                {"path": "/dev/nvme0n1", "size_bytes": 1000000000, "rotational": false, "mounted": false}
+            ]
+        }"#;
+        let caps: NodeCapabilities =
+            serde_json::from_str(legacy_caps).unwrap();
+        assert_eq!(caps.gpus.len(), 0);
+        assert_eq!(caps.effective_gpu_count(), 0);
+        assert_eq!(caps.disks[0].effective_media_type(), DiskMediaType::Nvme);
+        assert!(caps.disks[0].is_unclaimed());
+
+        let legacy_quota = r#"{
+            "cpu_requests": "4",
+            "cpu_limits": "8",
+            "memory_requests": "8Gi",
+            "memory_limits": "16Gi",
+            "max_pods": 32
+        }"#;
+        let q: UserQuotaDefaults = serde_json::from_str(legacy_quota).unwrap();
+        assert_eq!(q.mode, UserQuotaMode::Auto);
+    }
 }

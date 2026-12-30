@@ -39,13 +39,105 @@ pub struct WireGuardPeer {
     pub is_workstation: bool,
 }
 
-/// Disk capability discovered by `clud` for future storage pooling.
+/// Physical storage media classification reported by `clud`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskMediaType {
+    Nvme,
+    Ssd,
+    Hdd,
+}
+
+impl std::fmt::Display for DiskMediaType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nvme => f.write_str("NVMe"),
+            Self::Ssd => f.write_str("SSD"),
+            Self::Hdd => f.write_str("HDD"),
+        }
+    }
+}
+
+/// Disk capability discovered by `clud` for inventory and storage pooling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskDevice {
     pub path: String,
     pub size_bytes: u64,
     pub rotational: bool,
     pub mounted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<DiskMediaType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mountpoints: Vec<String>,
+    #[serde(default)]
+    pub os_disk: bool,
+}
+
+impl DiskDevice {
+    /// Returns the classified storage media type, falling back to `path` and
+    /// `rotational` for legacy `v0.1.0` heartbeats.
+    #[must_use]
+    pub fn effective_media_type(&self) -> DiskMediaType {
+        if let Some(media) = self.media_type {
+            return media;
+        }
+        if self.path.contains("nvme") {
+            DiskMediaType::Nvme
+        } else if self.rotational {
+            DiskMediaType::Hdd
+        } else {
+            DiskMediaType::Ssd
+        }
+    }
+
+    /// Returns `true` when neither this disk nor any child partition/holder is
+    /// mounted and it is not backing the host OS.
+    #[must_use]
+    pub fn is_unclaimed(&self) -> bool {
+        !self.mounted && !self.os_disk && self.mountpoints.is_empty()
+    }
+}
+
+/// GPU / accelerator vendor reported by `clud`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+    Other,
+}
+
+impl std::fmt::Display for GpuVendor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Amd => f.write_str("amd"),
+            Self::Nvidia => f.write_str("nvidia"),
+            Self::Intel => f.write_str("intel"),
+            Self::Other => f.write_str("other"),
+        }
+    }
+}
+
+/// Discrete or integrated compute GPU discovered by `clud` via PCI sysfs
+/// (excluding BMC and virtual display adapters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDevice {
+    pub vendor: GpuVendor,
+    pub model: String,
+    pub pci_address: String,
+    #[serde(default)]
+    pub vendor_id: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub compute_ready: bool,
 }
 
 /// Hardware and software version telemetry reported by `clud` heartbeats.
@@ -58,12 +150,27 @@ pub struct NodeCapabilities {
     pub kernel_version: String,
     pub k3s_version: Option<String>,
     pub disks: Vec<DiskDevice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuDevice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ucloud_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etcd_version: Option<String>,
+}
+
+impl NodeCapabilities {
+    /// Returns the discovered GPU count (preferring `gpus.len()` when
+    /// populated, falling back to `gpu_count` for legacy telemetry).
+    #[must_use]
+    pub fn effective_gpu_count(&self) -> u32 {
+        if self.gpus.is_empty() {
+            self.gpu_count
+        } else {
+            u32::try_from(self.gpus.len()).unwrap_or(u32::MAX)
+        }
+    }
 }
 
 /// Registered cluster node stored in `ucloud-etcd`.
@@ -169,6 +276,11 @@ pub struct PrincipalRecord {
     pub revoked: bool,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Optional per-user Kubernetes resource quota override set by an
+    /// elevated admin (`clu sudo clu user quota set`). When `None`, the
+    /// cluster's auto-scaled or configured default quota applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_override: Option<crate::UserQuotaDefaults>,
 }
 
 impl PrincipalRecord {
@@ -416,11 +528,62 @@ pub struct ClusterStatus {
     pub ssh_sealed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_unsealed_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub total_cpu_cores: u64,
+    #[serde(default)]
+    pub total_memory_bytes: u64,
+    #[serde(default)]
+    pub total_storage_bytes: u64,
+    #[serde(default)]
+    pub unclaimed_storage_bytes: u64,
+    #[serde(default)]
+    pub total_gpus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_user_quota: Option<crate::UserQuotaDefaults>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_duration_secs;
+    use std::net::Ipv4Addr;
+
+    use chrono::Utc;
+
+    use super::*;
+    use crate::{
+        compute_auto_user_quotas, validate_k8s_quantity, ClusterId, NodeId,
+        UserQuotaDefaults, UserQuotaMode,
+    };
+
+    fn fake_node(
+        hostname: &str,
+        state: NodeState,
+        cpu_cores: u32,
+        mem_gib: u64,
+    ) -> NodeRecord {
+        NodeRecord {
+            node_id: NodeId::new(),
+            cluster_id: ClusterId::new(),
+            hostname: hostname.to_string(),
+            role: NodeRole::Worker,
+            state,
+            wireguard_ip: Ipv4Addr::new(10, 81, 0, 10),
+            wireguard_pubkey: "pk".to_string(),
+            endpoint: None,
+            capabilities: NodeCapabilities {
+                cpu_cores,
+                memory_bytes: mem_gib * 1024 * 1024 * 1024,
+                ..NodeCapabilities::default()
+            },
+            enrolled_at: Utc::now(),
+            last_seen: Utc::now(),
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
+        }
+    }
 
     #[test]
     fn parses_human_durations_and_rejects_invalid_inputs() {
@@ -433,5 +596,53 @@ mod tests {
         assert!(parse_duration_secs("0m").is_err());
         assert!(parse_duration_secs("15x").is_err());
         assert!(parse_duration_secs("1h30").is_err());
+    }
+
+    #[test]
+    fn auto_user_quotas_scale_with_heterogeneous_fleet_and_ignore_revoked() {
+        let floor = UserQuotaDefaults::default();
+        // Small fleet hits floor (16Gi / 8 CPU) with requests == limits.
+        let small = vec![fake_node("n1", NodeState::Ready, 4, 16)];
+        let q_small = compute_auto_user_quotas(&small, &floor);
+        assert_eq!(q_small.cpu_requests, "8");
+        assert_eq!(q_small.cpu_limits, "8");
+        assert_eq!(q_small.memory_requests, "16Gi");
+        assert_eq!(q_small.memory_limits, "16Gi");
+
+        // Large heterogeneous fleet (including a temporarily offline node
+        // and a revoked outlier that must be ignored).
+        let fleet = vec![
+            fake_node("n1", NodeState::Ready, 8, 32),
+            fake_node("n2", NodeState::Ready, 16, 64),
+            fake_node("n3", NodeState::Offline, 32, 128),
+            fake_node("rev", NodeState::Revoked, 128, 1024),
+        ];
+        // Avg across n1..n3: CPU = 56/3 = 18 -> /2 = 9; RAM = 224/3 = 74 -> /2 = 37Gi
+        let q = compute_auto_user_quotas(&fleet, &floor);
+        assert_eq!(q.cpu_requests, "9");
+        assert_eq!(q.cpu_limits, "9");
+        assert_eq!(q.memory_requests, "37Gi");
+        assert_eq!(q.memory_limits, "37Gi");
+
+        // Fixed mode preserves explicit static limits unchanged.
+        let fixed = UserQuotaDefaults {
+            mode: UserQuotaMode::Fixed,
+            cpu_requests: "2".to_string(),
+            cpu_limits: "4".to_string(),
+            memory_requests: "4Gi".to_string(),
+            memory_limits: "8Gi".to_string(),
+            max_pods: 16,
+        };
+        assert_eq!(compute_auto_user_quotas(&fleet, &fixed), fixed);
+    }
+
+    #[test]
+    fn validates_k8s_resource_quantities() {
+        for ok in ["1", "24", "500m", "512Mi", "64Gi", "1Ti", "10G"] {
+            assert!(validate_k8s_quantity(ok).is_ok(), "{ok} should pass");
+        }
+        for bad in ["", "0", "0Gi", "-4Gi", "16gb", "16Gi\nfoo", " 8", "8 "] {
+            assert!(validate_k8s_quantity(bad).is_err(), "{bad} should fail");
+        }
     }
 }

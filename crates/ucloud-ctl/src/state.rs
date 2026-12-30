@@ -662,6 +662,7 @@ async fn seed_initial_store(
         revoked: false,
         created_at: Utc::now(),
         revoked_at: None,
+        quota_override: None,
     };
     put_json(
         store,

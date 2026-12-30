@@ -750,6 +750,12 @@ async fn get_status(
         cert_manager_ready,
         ssh_sealed: manifest.bootstrap_cache.ssh_sealed,
         ssh_unsealed_until,
+        total_cpu_cores: 0,
+        total_memory_bytes: 0,
+        total_storage_bytes: 0,
+        unclaimed_storage_bytes: 0,
+        total_gpus: 0,
+        default_user_quota: None,
     }))
 }
 
@@ -1288,6 +1294,7 @@ async fn create_user(
         revoked: false,
         created_at: Utc::now(),
         revoked_at: None,
+        quota_override: None,
     };
     put_json(state.store(), &key, &principal).await?;
 

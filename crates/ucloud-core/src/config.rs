@@ -271,10 +271,26 @@ fn parse_hhmm(raw: &str) -> Option<u32> {
     }
 }
 
+/// Strategy for computing cluster-wide default user namespace quotas.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UserQuotaMode {
+    /// Dynamically compute defaults from average non-revoked node capacity
+    /// (`avg_ram / 2`, `avg_cpu / 2`, floored at the configured minimums) with
+    /// `requests == limits` so Guaranteed-QoS / large-RAM pods work cleanly.
+    #[default]
+    Auto,
+    /// Use the exact static values configured in `UserQuotaDefaults`.
+    Fixed,
+}
+
 /// Default per-user Kubernetes resource quota applied to user namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserQuotaDefaults {
+    pub mode: UserQuotaMode,
     pub cpu_requests: String,
     pub cpu_limits: String,
     pub memory_requests: String,
@@ -285,12 +301,167 @@ pub struct UserQuotaDefaults {
 impl Default for UserQuotaDefaults {
     fn default() -> Self {
         Self {
-            cpu_requests: "4".to_string(),
+            mode: UserQuotaMode::Auto,
+            cpu_requests: "8".to_string(),
             cpu_limits: "8".to_string(),
-            memory_requests: "8Gi".to_string(),
+            memory_requests: "16Gi".to_string(),
             memory_limits: "16Gi".to_string(),
             max_pods: 32,
         }
+    }
+}
+
+/// Validates a positive Kubernetes resource quantity string (e.g. `8`, `500m`,
+/// `16Gi`, `64G`, `512Mi`) and rejects quotes, whitespace, or injection chars.
+pub fn validate_k8s_quantity(raw: &str) -> Result<(), CoreError> {
+    let s = raw.trim();
+    if s.is_empty() || s != raw {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid Kubernetes quantity `{raw}`"
+        )));
+    }
+    let digit_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if digit_end == 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid Kubernetes quantity `{raw}` (must start with a positive integer)"
+        )));
+    }
+    let num: u64 = s[..digit_end].parse().map_err(|_| {
+        CoreError::InvalidConfig(format!(
+            "Kubernetes quantity `{raw}` overflows"
+        ))
+    })?;
+    if num == 0 {
+        return Err(CoreError::InvalidConfig(format!(
+            "Kubernetes quantity `{raw}` must be greater than zero"
+        )));
+    }
+    let suffix = &s[digit_end..];
+    let valid_suffix = matches!(
+        suffix,
+        "" | "m"
+            | "Ki"
+            | "Mi"
+            | "Gi"
+            | "Ti"
+            | "Pi"
+            | "K"
+            | "M"
+            | "G"
+            | "T"
+            | "P"
+    );
+    if !valid_suffix {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid Kubernetes quantity suffix `{suffix}` in `{raw}` \
+             (use e.g. `8`, `500m`, `512Mi`, `64Gi`, `1Ti`)"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses a Kubernetes CPU quantity (e.g. `8`, `2500m`) into whole vCPUs
+/// (rounded up when non-zero).
+#[must_use]
+pub fn parse_k8s_cpu_cores(raw: &str) -> Option<u64> {
+    validate_k8s_quantity(raw).ok()?;
+    if let Some(millis) = raw.strip_suffix('m') {
+        let m: u64 = millis.parse().ok()?;
+        Some(m.div_ceil(1000).max(1))
+    } else if raw.chars().all(|c| c.is_ascii_digit()) {
+        raw.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Parses a Kubernetes memory quantity (e.g. `16Gi`, `4096Mi`) into GiB
+/// (rounded up when non-zero).
+#[must_use]
+pub fn parse_k8s_memory_gib(raw: &str) -> Option<u64> {
+    const GIB: u128 = 1024 * 1024 * 1024;
+    validate_k8s_quantity(raw).ok()?;
+    let digit_end =
+        raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let val: u64 = raw[..digit_end].parse().ok()?;
+    let bytes: u128 = match &raw[digit_end..] {
+        "" => u128::from(val),
+        "Ki" => u128::from(val) * 1024,
+        "Mi" => u128::from(val) * 1024 * 1024,
+        "Gi" => u128::from(val) * 1024 * 1024 * 1024,
+        "Ti" => u128::from(val) * 1024 * 1024 * 1024 * 1024,
+        "Pi" => u128::from(val) * 1024 * 1024 * 1024 * 1024 * 1024,
+        "K" => u128::from(val) * 1_000,
+        "M" => u128::from(val) * 1_000_000,
+        "G" => u128::from(val) * 1_000_000_000,
+        "T" => u128::from(val) * 1_000_000_000_000,
+        "P" => u128::from(val) * 1_000_000_000_000_000,
+        _ => return None,
+    };
+    let gib = bytes.div_ceil(GIB).max(1);
+    u64::try_from(gib).ok()
+}
+
+/// Computes the effective cluster default user quota from non-revoked cluster
+/// nodes.
+///
+/// In `UserQuotaMode::Fixed`, returns `floor` unchanged. In
+/// `UserQuotaMode::Auto`, averages CPU and RAM across all non-revoked nodes
+/// with reported capabilities (stable across transient reboots), halves the
+/// average, floors at `max(8 CPU, floor.cpu_limits)` and
+/// `max(16Gi, floor.memory_limits)`, and sets `requests == limits`.
+#[must_use]
+pub fn compute_auto_user_quotas(
+    nodes: &[crate::NodeRecord],
+    floor: &UserQuotaDefaults,
+) -> UserQuotaDefaults {
+    const GIB: u128 = 1024 * 1024 * 1024;
+    if floor.mode == UserQuotaMode::Fixed {
+        return floor.clone();
+    }
+
+    let floor_cpu = parse_k8s_cpu_cores(&floor.cpu_limits).unwrap_or(8).max(8);
+    let floor_mem_gib = parse_k8s_memory_gib(&floor.memory_limits)
+        .unwrap_or(16)
+        .max(16);
+
+    let mut cpu_sum: u64 = 0;
+    let mut cpu_nodes: u64 = 0;
+    let mut mem_sum: u128 = 0;
+    let mut mem_nodes: u128 = 0;
+
+    for node in nodes {
+        if node.state == crate::NodeState::Revoked {
+            continue;
+        }
+        if node.capabilities.cpu_cores > 0 {
+            cpu_sum =
+                cpu_sum.saturating_add(u64::from(node.capabilities.cpu_cores));
+            cpu_nodes += 1;
+        }
+        if node.capabilities.memory_bytes > 0 {
+            mem_sum = mem_sum
+                .saturating_add(u128::from(node.capabilities.memory_bytes));
+            mem_nodes += 1;
+        }
+    }
+
+    let avg_half_cpu = cpu_sum.checked_div(cpu_nodes).map_or(0, |avg| avg / 2);
+    let avg_half_mem_gib = mem_sum.checked_div(mem_nodes).map_or(0, |avg| {
+        let avg_gib = avg / GIB;
+        u64::try_from(avg_gib / 2).unwrap_or(u64::MAX)
+    });
+
+    let target_cpu = avg_half_cpu.max(floor_cpu);
+    let target_mem_gib = avg_half_mem_gib.max(floor_mem_gib);
+
+    UserQuotaDefaults {
+        mode: UserQuotaMode::Auto,
+        cpu_requests: target_cpu.to_string(),
+        cpu_limits: target_cpu.to_string(),
+        memory_requests: format!("{target_mem_gib}Gi"),
+        memory_limits: format!("{target_mem_gib}Gi"),
+        max_pods: floor.max_pods.max(32),
     }
 }
 
@@ -582,6 +753,7 @@ fn reject_unknown_toml_keys(val: &toml::Value) -> Result<(), CoreError> {
         "auto_enable_distributed_min_nodes",
     ];
     const QUOTA_KEYS: &[&str] = &[
+        "mode",
         "cpu_requests",
         "cpu_limits",
         "memory_requests",
