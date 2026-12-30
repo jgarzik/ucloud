@@ -16,8 +16,6 @@ on:
           - run_promote_e2e.py
           - run_upgrade_e2e.py
           - run_hardware_quota_e2e.py
-  schedule:
-    - cron: "0 4 * * *"
 
 env:
   CARGO_TERM_COLOR: always
