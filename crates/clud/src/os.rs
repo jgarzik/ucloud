@@ -669,6 +669,8 @@ struct LsblkEntry {
     size: Option<serde_json::Value>,
     #[serde(default)]
     rota: Option<serde_json::Value>,
+    #[serde(default)]
+    ro: Option<serde_json::Value>,
     #[serde(default, rename = "type")]
     dev_type: Option<String>,
     #[serde(default)]
@@ -749,6 +751,11 @@ pub fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
         if entry.dev_type.as_deref() != Some("disk") {
             continue;
         }
+        // Skip read-only block devices (e.g. VirtIO cloud-init `cidata` /
+        // OpenStack `config-2` seed ISOs exposed as `type="disk", ro=true`).
+        if json_val_to_bool(entry.ro.as_ref()) {
+            continue;
+        }
         if entry.name.starts_with("loop")
             || entry.name.starts_with("sr")
             || entry.name.starts_with("zram")
@@ -804,8 +811,8 @@ pub fn parse_lsblk_json(raw: &str) -> Result<Vec<DiskDevice>> {
 }
 
 fn discover_disks() -> Vec<DiskDevice> {
-    let cols_modern = "NAME,SIZE,ROTA,TYPE,TRAN,MODEL,MOUNTPOINTS";
-    let cols_legacy = "NAME,SIZE,ROTA,TYPE,TRAN,MODEL,MOUNTPOINT";
+    let cols_modern = "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,MOUNTPOINTS";
+    let cols_legacy = "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,MOUNTPOINT";
     let output = Command::new("lsblk")
         .args(["-J", "-b", "-o", cols_modern])
         .output()
@@ -1247,6 +1254,14 @@ mod tests {
                     "rota": false,
                     "type": "loop",
                     "mountpoints": ["/snap/core22/1"]
+                },
+                {
+                    "name": "vdb",
+                    "size": 376832,
+                    "rota": false,
+                    "ro": true,
+                    "type": "disk",
+                    "mountpoints": [null]
                 },
                 {
                     "name": "nvme0n1",
