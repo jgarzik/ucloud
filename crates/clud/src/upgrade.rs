@@ -138,31 +138,43 @@ pub fn record_pending_upgrade_hb_failure(
     true
 }
 
-/// Posts a node upgrade result to Cluster 0.
+/// Posts a node upgrade result to Cluster 0, falling back across manifest
+/// controller endpoints if the primary endpoint is mid-restart.
 pub async fn post_upgrade_result(
     client: &reqwest::Client,
-    ep: &str,
+    primary_ep: &str,
+    manifest: &GlobalManifest,
     node_id: &ucloud_core::NodeId,
     req: &ReportUpgradeResultRequest,
 ) -> bool {
-    let url = format!(
-        "{}/v1/nodes/{node_id}/upgrade/result",
-        ep.trim_end_matches('/')
-    );
-    match client.post(&url).json(req).send().await {
-        Ok(r) if r.status().is_success() => true,
-        Ok(r) => {
-            warn!(
-                status = %r.status(),
-                "Cluster 0 rejected upgrade result report"
-            );
-            false
-        }
-        Err(err) => {
-            warn!(error = %err, "failed posting upgrade result report");
-            false
+    let mut endpoints = vec![primary_ep.trim_end_matches('/').to_string()];
+    for ep in &manifest.bootstrap_cache.cluster0_endpoints {
+        let clean = ep.trim_end_matches('/').to_string();
+        if !endpoints.contains(&clean) {
+            endpoints.push(clean);
         }
     }
+    for ep in endpoints {
+        let url = format!("{ep}/v1/nodes/{node_id}/upgrade/result");
+        match client.post(&url).json(req).send().await {
+            Ok(r) if r.status().is_success() => return true,
+            Ok(r) => {
+                warn!(
+                    url = %url,
+                    status = %r.status(),
+                    "Cluster 0 rejected upgrade result report"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    url = %url,
+                    error = %err,
+                    "failed posting upgrade result report"
+                );
+            }
+        }
+    }
+    false
 }
 
 /// Executes all targets inside a `HeartbeatUpgradeDirective` in order
@@ -451,6 +463,12 @@ async fn apply_ucloud_node_deb_upgrade(
         if !healthy {
             warn!("upgraded ucloud-ctl failed /v1/health; rolling back");
             let _ = restore_ucloud_binaries_from_backup(backup_dir, true);
+            let _ = wait_for_ctl_health(
+                manifest,
+                state.wireguard_ip,
+                state.api_port,
+            )
+            .await;
             return Err(UpgradeFailure {
                 message: "upgraded ucloud-ctl failed /v1/health check; \
                           automatically rolled back"

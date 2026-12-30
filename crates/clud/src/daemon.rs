@@ -218,6 +218,7 @@ async fn heartbeat_once(
         let committed_plan_id = flush_upgrade_watchdog_state(
             &client,
             ep,
+            &updated_manifest,
             state_dir,
             &state.node_id,
         )
@@ -466,6 +467,7 @@ async fn fetch_promotion_ctl_binary(
 async fn flush_upgrade_watchdog_state(
     client: &reqwest::Client,
     ep: &str,
+    manifest: &GlobalManifest,
     state_dir: &Path,
     node_id: &NodeId,
 ) -> Option<String> {
@@ -477,7 +479,7 @@ async fn flush_upgrade_watchdog_state(
             error: Some(rb.error),
             applied_versions: BTreeMap::new(),
         };
-        if post_upgrade_result(client, ep, node_id, &req).await {
+        if post_upgrade_result(client, ep, manifest, node_id, &req).await {
             clear_rollback_report(state_dir);
         }
         return Some(rb.plan_id);
@@ -494,7 +496,7 @@ async fn flush_upgrade_watchdog_state(
             error: None,
             applied_versions: pending.applied_versions,
         };
-        if post_upgrade_result(client, ep, node_id, &req).await {
+        if post_upgrade_result(client, ep, manifest, node_id, &req).await {
             clear_pending_upgrade(state_dir);
         }
         return Some(pending.plan_id);
@@ -524,8 +526,14 @@ async fn handle_upgrade_directive(
                 error: None,
                 applied_versions,
             };
-            let _ =
-                post_upgrade_result(client, ep, &state.node_id, &req).await;
+            let _ = post_upgrade_result(
+                client,
+                ep,
+                manifest,
+                &state.node_id,
+                &req,
+            )
+            .await;
         }
         Ok(UpgradeApplyOutcome::RestartCludForCommit) => {
             info!(
@@ -549,8 +557,14 @@ async fn handle_upgrade_directive(
                 error: Some(failure.message),
                 applied_versions: BTreeMap::new(),
             };
-            let _ =
-                post_upgrade_result(client, ep, &state.node_id, &req).await;
+            let _ = post_upgrade_result(
+                client,
+                ep,
+                manifest,
+                &state.node_id,
+                &req,
+            )
+            .await;
         }
     }
 }

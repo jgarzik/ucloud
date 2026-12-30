@@ -133,7 +133,7 @@ pub async fn create_upgrade_plan(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
 
-    validate_upgrade_targets(&req.targets)?;
+    validate_upgrade_targets(&req.targets, &state.upgrade_artifacts_dir())?;
 
     let _guard = state.maintenance_guard().lock().await;
     if let Some(existing) =
@@ -730,6 +730,7 @@ fn build_ordered_upgrade_queue(
 
 fn validate_upgrade_targets(
     targets: &[UpgradeTarget],
+    artifacts_dir: &Path,
 ) -> Result<(), CtlError> {
     if targets.is_empty() {
         return Err(CtlError::BadRequest(
@@ -770,6 +771,14 @@ fn validate_upgrade_targets(
                             "staged artifact_id must match SHA-256 digest for \
                              `{}` ({arch})",
                             t.component
+                        )));
+                    }
+                    let path =
+                        artifacts_dir.join(format!("{artifact_id}.bin"));
+                    if !path.is_file() {
+                        return Err(CtlError::BadRequest(format!(
+                            "staged artifact `{artifact_id}` not found on \
+                             controller; upload via `/v1/upgrades/stage` first"
                         )));
                     }
                 }
