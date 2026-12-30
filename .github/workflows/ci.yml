@@ -37,12 +37,12 @@ jobs:
           shellcheck packaging/debian/ucloud-node/postinst packaging/debian/ucloud-node/prerm
       - name: Lint Ansible Stage 2 playbooks
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ansible-core ansible-lint
+          python3 -m venv /tmp/ansible-lint-venv
+          /tmp/ansible-lint-venv/bin/pip install --quiet ansible-lint
           for pb in ansible/playbooks/*.yml; do
-            ansible-playbook --syntax-check "$pb"
+            /tmp/ansible-lint-venv/bin/ansible-playbook --syntax-check "$pb"
           done
-          ansible-lint ansible/playbooks/*.yml
+          /tmp/ansible-lint-venv/bin/ansible-lint ansible/playbooks/*.yml
 
   build-deb:
     runs-on: ubuntu-24.04
