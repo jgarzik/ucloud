@@ -75,6 +75,7 @@ pub trait OsDriver: Send + Sync {
         peer_psks: &BTreeMap<NodeId, String>,
     ) -> Result<()>;
     fn install_systemd_unit(&self, name: &str, content: &str) -> Result<()>;
+    fn reconcile_k3s_reservations(&self, role: NodeRole) -> Result<bool>;
     fn collect_capabilities(&self) -> NodeCapabilities;
     fn is_k3s_active(&self, role: NodeRole) -> bool;
     fn read_boot_id(&self) -> Option<String>;
@@ -196,6 +197,32 @@ impl OsDriver for UbuntuLtsDriver {
         run_cmd("systemctl", &["daemon-reload"])?;
         run_cmd("systemctl", &["enable", "--now", name])?;
         Ok(())
+    }
+
+    fn reconcile_k3s_reservations(&self, role: NodeRole) -> Result<bool> {
+        let changed = crate::bootstrap::ensure_k3s_reservations_config()?;
+        if changed && self.is_k3s_active(role) {
+            let k3s_unit = match role {
+                NodeRole::Controller => "k3s",
+                NodeRole::Worker => "k3s-agent",
+            };
+            match run_cmd("systemctl", &["restart", k3s_unit]) {
+                Ok(_) => {
+                    info!(
+                        unit = k3s_unit,
+                        "applied k3s reservations drop-in and restarted service"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        unit = k3s_unit,
+                        error = %err,
+                        "failed to restart k3s after applying reservations drop-in"
+                    );
+                }
+            }
+        }
+        Ok(changed)
     }
 
     fn collect_capabilities(&self) -> NodeCapabilities {

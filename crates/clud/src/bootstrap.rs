@@ -487,9 +487,15 @@ pub fn render_k3s_reservations_config() -> &'static str {
 
 /// Ensures `/etc/rancher/k3s/config.yaml.d/10-ucloud-reservations.yaml` is
 /// present and up to date. Returns `Ok(true)` when the file was created or
-/// modified so callers (e.g. rolling upgrade) know whether to restart k3s.
+/// modified so callers know whether to restart k3s.
 pub fn ensure_k3s_reservations_config() -> Result<bool> {
-    let path = Path::new(K3S_RESERVATIONS_DROPIN_PATH);
+    ensure_k3s_reservations_config_at(Path::new(K3S_RESERVATIONS_DROPIN_PATH))
+}
+
+/// Ensures the k3s reservations drop-in at `path` matches
+/// [`render_k3s_reservations_config`]. Returns `Ok(true)` when created or
+/// updated, and `Ok(false)` when already up to date.
+pub fn ensure_k3s_reservations_config_at(path: &Path) -> Result<bool> {
     let desired = render_k3s_reservations_config();
     if std::fs::read_to_string(path).ok().as_deref() == Some(desired) {
         return Ok(false);
@@ -1131,5 +1137,34 @@ mod tests {
         );
         assert!(agent.contains("--node-ip=10.90.0.2"));
         assert!(!agent.contains("K3S_TOKEN"));
+    }
+
+    #[test]
+    fn ensure_k3s_reservations_config_at_creates_is_idempotent_and_repairs_drift(
+    ) {
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-k3s-res-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dropin = tmp.join("config.yaml.d/10-ucloud-reservations.yaml");
+
+        // First call creates the missing drop-in (upgraded v0.1.0 node).
+        assert!(ensure_k3s_reservations_config_at(&dropin).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            render_k3s_reservations_config()
+        );
+
+        // Second call is a no-op so k3s is not restarted on steady restarts.
+        assert!(!ensure_k3s_reservations_config_at(&dropin).unwrap());
+
+        // Drifted content is detected and repaired.
+        std::fs::write(&dropin, "kubelet-arg: []\n").unwrap();
+        assert!(ensure_k3s_reservations_config_at(&dropin).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            render_k3s_reservations_config()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

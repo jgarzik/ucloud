@@ -639,6 +639,46 @@ async fn renew_node_cert(
     Ok(())
 }
 
+fn reconcile_heartbeat_firewall(
+    driver: &dyn OsDriver,
+    state: &mut NodeStateFile,
+    body: &NodeHeartbeatResponse,
+    force_reconcile: bool,
+    manifest_advanced: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    let desired_ssh = body
+        .manifest
+        .bootstrap_cache
+        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
+    let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
+    if !(force_reconcile || manifest_advanced || ssh_changed) {
+        return false;
+    }
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&body.wireguard_peers);
+    match driver.apply_firewall(&FirewallSpec {
+        wireguard_port: state.wireguard_port,
+        api_port: state.api_port,
+        expose_api_port: state.expose_api_port,
+        expose_public_ingress: state.expose_public_ingress,
+        allow_breakglass_ssh: desired_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
+    }) {
+        Ok(()) => {
+            if ssh_changed {
+                state.applied_allow_breakglass_ssh = Some(desired_ssh);
+                return true;
+            }
+        }
+        Err(err) => {
+            errors.push(format!("firewall reconcile failed: {err}"));
+        }
+    }
+    false
+}
+
 fn apply_heartbeat_response(
     driver: &dyn OsDriver,
     manifest_path: &Path,
@@ -659,38 +699,15 @@ fn apply_heartbeat_response(
     // Apply firewall/SSH policy FIRST and independently of WireGuard and
     // unattended-upgrades so an unrelated `wg syncconf` or apt failure can
     // NEVER block an emergency `clu cluster unseal` (or `clu cluster seal`).
-    let desired_ssh = body
-        .manifest
-        .bootstrap_cache
-        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
-    let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
-
     let mut errors: Vec<String> = Vec::new();
-    let mut state_dirty = false;
-
-    if force_reconcile || manifest_advanced || ssh_changed {
-        let (controller_wg_ips, cluster_node_wg_ips) =
-            firewall_peer_sets(&body.wireguard_peers);
-        match driver.apply_firewall(&FirewallSpec {
-            wireguard_port: state.wireguard_port,
-            api_port: state.api_port,
-            expose_api_port: state.expose_api_port,
-            expose_public_ingress: state.expose_public_ingress,
-            allow_breakglass_ssh: desired_ssh,
-            controller_wg_ips,
-            cluster_node_wg_ips,
-        }) {
-            Ok(()) => {
-                if ssh_changed {
-                    state.applied_allow_breakglass_ssh = Some(desired_ssh);
-                    state_dirty = true;
-                }
-            }
-            Err(err) => {
-                errors.push(format!("firewall reconcile failed: {err}"));
-            }
-        }
-    }
+    let mut state_dirty = reconcile_heartbeat_firewall(
+        driver,
+        state,
+        &body,
+        force_reconcile,
+        manifest_advanced,
+        &mut errors,
+    );
 
     let policy_changed = body
         .maintenance_policy
@@ -709,6 +726,15 @@ fn apply_heartbeat_response(
                     ));
                 }
             }
+        }
+    }
+
+    if force_reconcile {
+        if let Err(err) = driver.reconcile_k3s_reservations(state.role) {
+            warn!(
+                error = %err,
+                "failed to reconcile k3s reservations drop-in on startup"
+            );
         }
     }
 
@@ -777,6 +803,7 @@ mod tests {
         wg_calls: AtomicUsize,
         fail_wg_calls: AtomicUsize,
         fw_calls: AtomicUsize,
+        k3s_res_calls: AtomicUsize,
         last_ssh_allowed: std::sync::Mutex<Option<bool>>,
     }
 
@@ -786,6 +813,7 @@ mod tests {
                 wg_calls: AtomicUsize::new(0),
                 fail_wg_calls: AtomicUsize::new(fail_wg_calls),
                 fw_calls: AtomicUsize::new(0),
+                k3s_res_calls: AtomicUsize::new(0),
                 last_ssh_allowed: std::sync::Mutex::new(None),
             }
         }
@@ -825,6 +853,10 @@ mod tests {
         }
         fn install_systemd_unit(&self, _: &str, _: &str) -> Result<()> {
             Ok(())
+        }
+        fn reconcile_k3s_reservations(&self, _: NodeRole) -> Result<bool> {
+            self.k3s_res_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
         }
         fn collect_capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::default()
@@ -1200,6 +1232,86 @@ mod tests {
         .unwrap();
         assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 2);
         assert_eq!(state.peer_psks, next_psks);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn startup_reconcile_applies_k3s_reservations_on_upgraded_node() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-k3s-res-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest_path = tmp.join("manifest.json");
+        let state_path = tmp.join("state.json");
+        std::fs::write(
+            &manifest_path,
+            init.manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        let mut state = NodeStateFile {
+            node_id: init.bootstrap_bundle.node0_id.clone(),
+            hostname: "node1".into(),
+            role: NodeRole::Controller,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_prefix_len: 16,
+            wireguard_port: 51820,
+            wireguard_private_key: "PRIV".into(),
+            peer_psks: BTreeMap::new(),
+            applied_maintenance_policy: Some(cfg.maintenance.clone()),
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: false,
+            applied_allow_breakglass_ssh: Some(false),
+        };
+
+        let driver = CountingDriver::new(0);
+        let hb = || NodeHeartbeatResponse {
+            manifest: init.manifest.clone(),
+            wireguard_peers: Vec::new(),
+            peer_psks: BTreeMap::new(),
+            reboot_lease_granted: false,
+            reboot_lock_id: None,
+            maintenance_policy: Some(cfg.maintenance.clone()),
+            promotion: None,
+            upgrade: None,
+        };
+
+        // Simulate first startup heartbeat of a newly upgraded N binary after
+        // N-1 clud installed the .deb (manifest unchanged, force_reconcile=true).
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            hb(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            driver.k3s_res_calls.load(Ordering::SeqCst),
+            1,
+            "startup reconcile must apply k3s reservations drop-in on upgraded nodes"
+        );
+
+        // Steady-state heartbeats (force_reconcile=false) must not re-run it.
+        apply_heartbeat_response(
+            &driver,
+            &manifest_path,
+            &state_path,
+            &init.manifest,
+            &mut state,
+            hb(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(driver.k3s_res_calls.load(Ordering::SeqCst), 1);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
