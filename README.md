@@ -1,44 +1,43 @@
 # Ulti-cloud
 
-Ulti-cloud is an autonomous, self-hosted, distributed computing environment
+Ulti-cloud is an autonomous, self-hosted distributed computing environment
 that presents the simplicity of a multi-user Linux server across heterogeneous
 machines, networks, and locations.
 
 Think of Ulti-cloud as an opinionated Linux distribution for a fleet of
-computers. Kubernetes (`k3s`) is the workload orchestrator, WireGuard is the
-private network fabric, and X.509 with post-quantum dual signatures is the
-universal root of trust.
+computers. Kubernetes (`k3s`) orchestrates workloads, WireGuard forms the
+private network fabric, and X.509 with post-quantum dual signatures anchors
+all trust.
 
 ## Goals and non-goals
 
 **Goals:**
 
-- **Zero-secret cloud-init and local-Ansible bootstrap:** Provision Ubuntu
-  24.04 LTS hosts with a tiny (~600-byte) secret-free Stage 1 `cloud-init`,
-  then run embedded Stage 2 local-Ansible CSR ceremonies where private keys
-  never cross the wire.
+- **Secret-free host prep and local-Ansible bootstrap:** Provision Ubuntu LTS
+  (24.04+) hosts with optional secret-free Stage 1 prep, then run embedded
+  Stage 2 local-Ansible CSR ceremonies where private keys never cross the
+  wire.
 - **Effortless X.509 and CA UX:** Deterministic 24-word BIP-39 Org Root
   (ECDSA P-384 + FIPS 204 ML-DSA-87), per-controller online CAs, automatic
-  short-lived user/node/controller certificate rotation, offline Org-Root admin
-  cert recovery (`clu recovery admin-cert`), namespace-scoped service
-  certificates, and HA `cert-manager` wired to Cluster 0's EAB-authenticated
-  ACME issuer on Day 1.
-- **Explicit single-node to HA progression:** Cluster 0 starts in single-node
-  mode even as workers join; an org-admin flips a permanent one-way switch
-  (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`
-  controllers.
-- **Full OS ownership:** A privileged host daemon (`clud`) manages the host OS
-  (`unattended-upgrades` with cluster-coordinated serial reboots, persistent
-  deny-by-default `nftables` with IMDS pod isolation, WireGuard with
-  ML-KEM-1024 preshared keys, `k3s`), while unprivileged `ucloud-ctl` owns PKI,
-  reboot coordination, and governance.
+  short-lived cert rotation, offline Org Root admin recovery, namespace-scoped
+  service certs, and HA `cert-manager` wired to Cluster 0's ACME issuer.
+- **Zero Standing Privileges (`clu sudo`) and SSH sealing:** Admin accounts
+  run day-to-day with read-only cluster observability, elevate temporarily via
+  Argon2id passphrase or RFC 6238 TOTP in session-bound `tmpfs`, and seal
+  break-glass SSH (`TCP 22`) cluster-wide once WireGuard and `k3s` are ready.
+- **Explicit single-node to HA progression:** Cluster 0 starts single-node
+  even as workers join; a human `org-admin` flips a permanent one-way switch
+  (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`.
+- **Full OS ownership:** Privileged `clud` manages the host OS (Ubuntu
+  `unattended-upgrades` with cluster-coordinated serial reboots, persistent
+  deny-by-default `nftables`, WireGuard with ML-KEM-1024 PSKs, `k3s`), while
+  unprivileged `ucloud-ctl` owns PKI, elevation leases, and governance.
 - **Infrastructure independence:** No central SaaS provider, proprietary VPN
   coordinator, public DNS requirement, or blockchain dependency.
 
 **Non-goals:**
 
-- Supporting arbitrary unmanaged host layouts where the cluster does not own
-  the underlying OS.
+- Supporting unmanaged host OS layouts that the cluster does not own.
 - Exposing raw OpenSSL workflows, manual CA file juggling, or workstation
   Ansible setups to admins or users.
 
@@ -46,49 +45,36 @@ universal root of trust.
 
 ### Build from source
 
-Requires Rust 1.88+ (tested on 1.100):
+Requires Rust 1.88+ and `shellcheck` (for integration tests):
 
 ```bash
-nice cargo build --workspace
+nice cargo build --release --workspace
 nice cargo test --workspace
 ```
 
-Binaries land in `target/debug/`:
+Binaries land in `target/release/`:
 
-- `clu` — primary CLI for administrators and users
+- `clu` — administrator and user CLI
 - `ucloud-ctl` — unprivileged Cluster 0 controller, CA, and ACME issuer
 - `clud` — privileged host OS and node lifecycle daemon
 
-### Initialize an organization and bootstrap Cluster 0 (admin)
+### Initialize and bootstrap Cluster 0 (admin)
 
-Run the 4-prompt 100%-offline Org Root interview (no servers required yet; or
-bypass it with `--config ucloud.toml`):
+Create your offline Org Root and non-overlapping private network supernet
+(no servers required yet):
 
 ```bash
 clu init
 ```
 
-`clu init` automatically allocates a fresh non-overlapping `10.<64..254>.0.0/16`
-supernet (`/20` WireGuard, `/20` Services, `/17` Pods) avoiding other local
-organizations and active host routes, and generates:
+`clu init` stores only ciphertext on disk
+(`~/.config/ucloud/roots/<org>.root.json` and an offline
+`recovery-kit.ucloud-recovery.json`), prints your 24-word BIP-39 phrase to the
+terminal only, and writes optional secret-free Stage 1 prep files
+(`cloud-init.yaml`, `post-install.sh`, `ucloud.toml`).
 
-- `~/.config/ucloud/roots/<org>.root.json` — locally encrypted Org Root
-  (Argon2id + ChaCha20Poly1305 or Shamir M-of-N)
-- `recovery-kit.ucloud-recovery.json` — offline encrypted recovery kit
-- Terminal-only 24-word BIP-39 recovery sheet (or Shamir shares) — printed to
-  stdout and confirmed via quiz before saving; **never written in plaintext to
-  disk by default** (pass `--write-recovery-plaintext` only when intentionally
-  targeting offline/encrypted media)
-- `cloud-init.yaml`, `post-install.sh` (and `autoinstall.yaml` when
-  `--ssh-pubkey` is passed) — secret-free Stage 1 host prep (both optional
-  when bootstrapping plain Ubuntu 24.04 LTS hosts over SSH; attach your own
-  SSH public key in your provider console)
-- `ucloud.toml` — reusable preseed configuration
-
-Once you have an Ubuntu 24.04 LTS server ready, bootstrap `node1` over SSH
-(zero private keys cross the wire; no Ansible needed on your laptop; `clud`
-and `ucloud-ctl` are auto-discovered beside `clu`, in `~/.local/lib/ucloud`,
-or on `$PATH`):
+Once an Ubuntu LTS (24.04+) server accepts SSH, bootstrap `node1`, connect
+WireGuard + `kubeconfig`, and seal break-glass SSH:
 
 ```bash
 clu bootstrap --org acme --ssh ubuntu@203.0.113.10 --connect --seal
@@ -101,26 +87,28 @@ clu bootstrap --org acme --ssh ubuntu@203.0.113.10 \
   --ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12 --connect --seal
 ```
 
-`clu bootstrap` automatically enrolls your `clu sudo` step-up factor
-(Argon2id passphrase or RFC 6238 TOTP). Check cluster health standing
-(Zero Standing Privileges), then elevate via `clu sudo` for mutating admin
-operations:
+Inspect cluster health and bare-metal inventory standing (Zero Standing
+Privileges), then elevate via `clu sudo` for mutating admin operations:
 
 ```bash
 clu status
-clu sudo -- clu user add bob --role developer
-clu sudo -- clu node add worker-1 --ssh ubuntu@203.0.113.20
+clu node list
+clu node show
+
+clu sudo
+clu user add bob --role developer
+clu node add worker-1 --ssh ubuntu@203.0.113.20
+clu sudo -k
 ```
 
-If you started single-node and later want multi-controller HA, flip the
-permanent one-way switch and add secondary controllers (`node2`, `node3`):
+To promote an existing single-node Cluster 0 to HA:
 
 ```bash
-clu sudo -- clu cluster enable-ha
-clu sudo --ttl 30m -- clu node add node2 --role controller --ssh ubuntu@203.0.113.12
+clu sudo clu cluster enable-ha
+clu sudo --ttl 30m clu node add node2 --role controller --ssh ubuntu@203.0.113.12
 ```
 
-### Enroll, connect WireGuard, and deploy (user)
+### Enroll, connect, and deploy (user)
 
 Paste the single-use invite emitted by `clu user add`:
 
@@ -131,21 +119,20 @@ clu kubeconfig
 clu cert issue api --dns api.bob.svc.acme.ucloud --out-dir ./certs
 ```
 
-`clu` generates your ECDSA P-384 and WireGuard private keys locally (they
-never leave your workstation), derives a FIPS 203 ML-KEM-1024 WireGuard
-preshared key with Cluster 0, mints a short-lived Kubernetes `kubeconfig`
-scoped to your namespace (`u-<username>`), and auto-renews your client
-certificate transparently over mTLS.
+`clu` generates ECDSA P-384 and WireGuard keys locally, derives a FIPS 203
+ML-KEM-1024 WireGuard PSK with Cluster 0, merges a namespace-scoped
+`kubeconfig` (`u-<username>`), and auto-renews your client cert over mTLS.
 
 ## Documentation
 
-- [DESIGN.md](DESIGN.md) — system architecture, PKI hierarchy, two-stage
-  bootstrap, HA Raft expansion, and security invariants
-- [doc/admin-guide.md](doc/admin-guide.md) — initializing the Org Root,
-  two-stage OVH/cloud/bare-metal provisioning, enabling HA, and managing users
-  and nodes
-- [doc/user-guide.md](doc/user-guide.md) — enrolling with `clu`, managing
-  contexts, issuing service certificates, and using Kubernetes namespaces
-- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, linting, and live
-  3-VM KVM E2E testing
+- [DESIGN.md](DESIGN.md) — founding principles, system architecture, PKI,
+  ZSP elevation, and security invariants
+- [doc/admin-guide.md](doc/admin-guide.md) — Org Root initialization, host
+  provisioning, HA expansion, user/node management, and `clu sudo`
+- [doc/user-guide.md](doc/user-guide.md) — workstation enrollment, WireGuard,
+  Kubernetes access, and service certificates
+- [doc/reference.md](doc/reference.md) — full `ucloud.toml` schema, firewall
+  port matrix, CLI summary, and troubleshooting commands
+- [CONTRIBUTING.md](CONTRIBUTING.md) — developer setup, debugging, linting,
+  and 4-VM KVM E2E test suites
 - [doc/roadmap.md](doc/roadmap.md) — upcoming phases and open milestones

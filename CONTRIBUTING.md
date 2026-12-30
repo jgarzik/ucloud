@@ -10,12 +10,12 @@ test harnesses.
 - `shellcheck` (validated automatically by `clu` integration tests)
 - `ansible-core` and `ansible-lint` (for validating `ansible/playbooks/*.yml`)
 - Python 3.12+
-- Optional for full 4-VM KVM E2E tests: `/dev/kvm` access,
-  `qemu-system-x86_64`, `qemu-img`, and `xorriso`
+- Optional for 4-VM KVM E2E tests: `/dev/kvm` access, `qemu-system-x86_64`,
+  `qemu-img`, and `xorriso`
 
-## Build and verify
+## Build, test, and debug
 
-Always run local builds and test suites under `nice`:
+Run local builds and test suites under `nice`:
 
 ```bash
 cargo fmt --all -- --check
@@ -24,13 +24,26 @@ nice cargo test --workspace
 ansible-lint ansible/playbooks/*.yml
 ```
 
-Run the full rootless 4-VM QEMU/KVM Ubuntu 24.04 LTS E2E suite (boots
-`node1`, `worker-1`, `node2`, and `node3` simultaneously with the secret-free
-Stage 1 `cloud-init.yaml`, upgrades 1 → 2 → 3 HA controllers with
-`ucloud-etcd` Raft + `k3s` `control-plane,etcd`, verifies live `cert-manager`
-issuance and ML-KEM-1024 WireGuard PSKs, powers off `node1` to test 2/3
-degraded quorum failover and live writes, then powers `node1` back on to
-verify Raft catch-up and multi-CA recovery):
+Build release binaries (used when staging `clud`/`ucloud-ctl` onto hosts):
+
+```bash
+nice cargo build --release --workspace
+```
+
+Targeted debugging tips:
+
+- Run a single crate or integration test:
+  `nice cargo test -p ucloud-ctl` or
+  `nice cargo test -p clu --test cli_flow <test_name>`
+- Enable verbose tracing logs on `ucloud-ctl` or `clud`:
+  `RUST_LOG=ucloud_ctl=debug,clud=debug`
+- Isolate local CLI state during manual testing without touching
+  `~/.config/ucloud`: `UCLOUD_CONFIG_DIR=/tmp/ucloud-dev clu ...`
+
+### Live QEMU/KVM E2E suites
+
+Run the rootless Ubuntu LTS KVM harnesses (caches the Ubuntu cloud image
+under `.e2e-cache/` and cleans up temporary disks and QEMU processes on exit):
 
 ```bash
 nice python3 tests/e2e/run_kvm_e2e.py
@@ -38,18 +51,15 @@ nice python3 tests/e2e/run_workstation_e2e.py
 nice python3 tests/e2e/run_reboot_e2e.py
 ```
 
-`run_workstation_e2e.py` boots a Cluster 0 controller plus an unjoined Ubuntu
-workstation VM to prove live admin and user `clu wg up` (ML-KEM-1024 PSK),
-`clu kubeconfig` (`kubectl` RBAC isolation over `wg0`), `clu user invite`,
-and triple-layer cascade revocation.
-
-`run_reboot_e2e.py` boots a controller and worker VM to prove persistent
-`ucloud-nftables.service` and `sysctl` hardening across real OS reboots,
-`clu maintenance pause|resume`, strictly serial cordon/drain/reboot/uncordon,
-and post-reboot `wg0`/`k3s`/`ucloud-etcd` recovery.
-
-The KVM harness caches the Ubuntu cloud image under `.e2e-cache/` and cleans
-up all temporary disks and QEMU processes on exit or `SIGINT`/`SIGTERM`.
+- `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
+  upgrades 1 -> 2 -> 3 HA controllers (`ucloud-etcd` Raft + `k3s`), verifies
+  `cert-manager` ACME issuance, ML-KEM-1024 WireGuard PSKs, ZSP `clu sudo`,
+  SSH sealing, and 2/3 degraded quorum failover/recovery.
+- `run_workstation_e2e.py`: proves live `clu wg up`, `clu kubeconfig` RBAC
+  isolation over `wg0`, `clu user invite`, and triple-layer revocation.
+- `run_reboot_e2e.py`: proves persistent `ucloud-nftables.service` and
+  `sysctl` across real OS reboots, `clu maintenance pause|resume`, serial
+  cordon/drain/reboot/uncordon, and post-reboot recovery.
 
 ## Workspace structure
 
@@ -57,21 +67,22 @@ Key crates in `crates/`:
 
 - `ucloud-core` — domain types, TOML preseed config, `HaMode`, RBAC engine
 - `ucloud-pki` — deterministic BIP-39 ECDSA P-384 + ML-DSA-87 dual root, CMS
-  multisig, Shamir recovery kits, functional CAs, k3s CA chaining, ML-KEM-1024
+  multisig, Shamir recovery kits, functional CAs, elevated CSRs, ML-KEM-1024
   WireGuard PSKs
-- `ucloud-manifest` — RFC 8785 Canonical JSON Global Manifest with multi-CA
-  and one-way `HaMode` verification
-- `ucloud-bundle` — Stage 1 secret-free `cloud-init`/`autoinstall` and Stage 2
-  CSR ceremony payloads
+- `ucloud-manifest` — RFC 8785 Canonical JSON Global Manifest with multi-CA,
+  SSH seal policy, and one-way `HaMode` verification
+- `ucloud-bundle` — Stage 1 secret-free `cloud-init`/`post-install.sh` and
+  Stage 2 CSR ceremony payloads
 - `ucloud-api` — HTTPS/JSON API contract and CA-pinned mTLS builders
 - `ucloud-ctl` — unprivileged Cluster 0 controller (`ucloud-etcd` Raft,
-  multi-CA auth, ACME v2)
+  multi-CA auth, ZSP elevation leases, reboot coordinator, ACME v2)
 - `clud` — privileged host OS and node daemon (`OsDriver`, Stage 2 CSR
-  ceremony, WireGuard/nftables/k3s/cert-manager)
-- `clu` — primary admin and user CLI with embedded Stage 2 Ansible playbooks
+  ceremony, WireGuard/nftables/k3s/cert-manager, local SSH auto-reseal)
+- `clu` — admin and user CLI with embedded Stage 2 Ansible playbooks and
+  session-bound `tmpfs` `clu sudo` cache
 
 Stage 2 Ansible playbooks live under `ansible/playbooks/` and are embedded
-directly into `clu` at compile time.
+into `clu` at compile time.
 
 ## Coding conventions
 
