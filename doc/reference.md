@@ -92,7 +92,16 @@ Common aliases: `ls` works for every `list` command; `inspect` works for
 | Maintenance | `clu maintenance status\|pause\|resume` |
 | Trust & recovery | `clu manifest inspect\|sync`, `clu recovery verify\|restore\|admin-cert\|cleanup` |
 
-## Host daemons and troubleshooting
+## Node ownership, host daemons, and troubleshooting
+
+Ulti-cloud owns every joined VM or bare-metal server in full (OS and non-OS,
+compute, memory, network, all storage, and hardware lifecycle). Only the base
+host OS, installed Ulti-cloud services, and cluster-managed state or storage
+volumes are preserved; any unowned file, package, user, or block device is
+expendable. On Ubuntu LTS hosts, the `ucloud-node` `.deb` package installs
+`/usr/bin/clud` and `/usr/bin/ucloud-ctl`, held out of blind
+`unattended-upgrades` so updates flow exclusively through
+`clu cluster upgrade`.
 
 - **Inspect controller daemons:**
   ```bash

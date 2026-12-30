@@ -7,12 +7,13 @@ Open milestones and planned phases.
 - Automatic activation of Longhorn (distributed block and RWX shared
   filesystem) and Garage or SeaweedFS (S3-compatible object storage) once
   two or more storage-eligible nodes join.
-- Hardware capability-aware scheduling labels (`clud` GPU and NVMe disk
-  discovery mapped onto Kubernetes node labels and taints).
+- Automated discovery, wiping/formatting, and claiming of non-OS-root block
+  devices under the total node ownership contract, paired with `clud` GPU
+  and NVMe labels and taints for capability-aware scheduling.
 - Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
   in Global Manifest recovery metadata.
 
-## Phase 3: Linux-inspired workload UX
+## Phase 3: Linux-inspired workload UX and autonomous host lifecycle
 
 - Cluster-wide user workload commands in `clu` abstracting Kubernetes
   complexity (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
@@ -20,8 +21,13 @@ Open milestones and planned phases.
 - Kubernetes `exec` credential plugin (`clu kube-credential`) so bare
   `kubectl` dynamically honors active per-terminal `clu sudo` leases without
   modifying `~/.kube/config`.
-- Automated `k3s` version upgrades extending the OS reboot coordinator
-  (`clu maintenance`) within policy windows.
+- Scheduled, unattended policy-window upgrades for `ucloud-node`,
+  `ucloud-etcd`, and `k3s` extending the operator-triggered
+  `clu cluster upgrade` engine.
+- Active host drift reclamation in `clud` (pruning unowned packages,
+  services, and out-of-band files) and bare-metal firmware lifecycle
+  management (`fwupd` for BIOS, NVMe, and NIC updates coordinated through
+  the cluster reboot lock).
 
 ## Phase 4: Federation and ecosystem expansion
 

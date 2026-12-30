@@ -10,7 +10,7 @@ test harnesses.
 - `shellcheck` (validated automatically by `clu` integration tests)
 - `ansible-core` and `ansible-lint` (for validating `ansible/playbooks/*.yml`)
 - Python 3.12+
-- Optional for 4-VM KVM E2E tests: `/dev/kvm` access, `qemu-system-x86_64`,
+- Optional for KVM E2E tests: `/dev/kvm` access, `qemu-system-x86_64`,
   `qemu-img`, and `xorriso`
 
 ## Build, test, and debug
@@ -24,10 +24,11 @@ nice cargo test --workspace
 ansible-lint ansible/playbooks/*.yml
 ```
 
-Build release binaries (used when staging `clud`/`ucloud-ctl` onto hosts):
+Build release binaries and local Debian `.deb` packages:
 
 ```bash
 nice cargo build --release --workspace
+python3 scripts/build-deb.py --bin-dir target/release --out-dir target/debian
 ```
 
 Targeted debugging tips:
@@ -49,6 +50,8 @@ under `.e2e-cache/` and cleans up temporary disks and QEMU processes on exit):
 nice python3 tests/e2e/run_kvm_e2e.py
 nice python3 tests/e2e/run_workstation_e2e.py
 nice python3 tests/e2e/run_reboot_e2e.py
+nice python3 tests/e2e/run_promote_e2e.py
+nice python3 tests/e2e/run_upgrade_e2e.py
 ```
 
 - `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
@@ -60,6 +63,11 @@ nice python3 tests/e2e/run_reboot_e2e.py
 - `run_reboot_e2e.py`: proves persistent `ucloud-nftables.service` and
   `sysctl` across real OS reboots, `clu maintenance pause|resume`, serial
   cordon/drain/reboot/uncordon, and post-reboot recovery.
+- `run_promote_e2e.py`: proves zero-SSH in-place worker-to-controller HA
+  promotion (`clu cluster enable-ha`) while `TCP 22` remains sealed.
+- `run_upgrade_e2e.py`: proves Day-1 `.deb` install, zero-SSH rolling
+  `ucloud-node` `.deb` upgrades, broken-package auto-rollback + circuit
+  breaker, and pinned `k3s`/`ucloud-etcd` rolling upgrades.
 
 ## Workspace structure
 

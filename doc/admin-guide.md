@@ -8,12 +8,19 @@ port matrix, CLI summary, and host troubleshooting commands.
 
 ## Prerequisites
 
-- Target hosts running **Ubuntu LTS (24.04+)** dedicated to Ulti-cloud
-  (`clud` owns apt upgrades, `nftables`, WireGuard, and `k3s`).
+- **Dedicated Ubuntu LTS (24.04+) hosts only:** Never join a shared server
+  or keep personal or out-of-band data on a cluster node. Joining a VM or
+  bare-metal machine cedes **100% exclusive control** of OS and non-OS
+  resources (CPU, memory, network, firewall, packages, all storage devices,
+  and bare-metal lifecycle). Cluster management holds blanket authority to
+  overwrite, reformat, or delete any file, package, user account, service,
+  or disk not mandated by the base OS or installed Ulti-cloud services;
+  nothing under `/home`, `/root`, `/opt`, or `/tmp` is preserved.
 - `clu` on your admin workstation (no Ansible installation required; Stage 2
   playbooks are embedded in `clu` and run locally on each server).
-- Prebuilt `clud` and `ucloud-ctl` binaries alongside `clu`, in
-  `~/.local/lib/ucloud`, or on `$PATH` (override with `--stage-bins`).
+- Prebuilt `ucloud-node` `.deb` (`--deb`) or `clud` and `ucloud-ctl`
+  binaries alongside `clu`, in `~/.local/lib/ucloud`, or on `$PATH`
+  (override with `--stage-bins`).
 
 ## Step 1: Initialize the Org Root (offline)
 
@@ -357,14 +364,14 @@ and Kubernetes (`k3s`):
   (RFC 9106) or TOTP (RFC 6238):
   ```bash
   clu sudo enroll                          # set passphrase or TOTP once
-  clu sudo                                 # elevate this terminal (5m, no extra shell)
-  clu sudo -v --ttl 15m                    # same as bare `clu sudo` (custom TTL)
-  clu sudo clu cluster seal                # prompts once, caches 5m in this terminal
-  clu sudo kubectl get clusterrolebindings # reuses terminal lease, no re-prompt
+  clu sudo                                 # elevate terminal (5m, no subshell)
+  clu sudo -v --ttl 15m                    # elevate with custom TTL
+  clu sudo clu cluster seal                # prompt once, cache 5m in terminal
+  clu sudo kubectl get clusterrolebindings # reuse terminal lease, no prompt
   clu sudo --no-cache -- clu cluster seal  # strict one-shot (instant drop)
   clu sudo -s --ttl 15m --reason "upgrade" # optional elevated subshell
-  clu sudo status                          # view enrollment, terminal cache, leases
-  clu sudo -k                              # drop/revoke active lease immediately
+  clu sudo status                          # show enrollment, cache, and leases
+  clu sudo -k                              # drop/revoke active lease now
   ```
   Elevated certs and ephemeral k3s `ServiceAccount` tokens live strictly in
   `0700` verified `tmpfs` (`$XDG_RUNTIME_DIR` or `/dev/shm` via
