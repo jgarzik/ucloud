@@ -14,6 +14,7 @@ use ucloud_ctl::{
 #[derive(Parser)]
 #[command(
     name = "ucloud-ctl",
+    version,
     about = "Unprivileged Cluster 0 controller, CA, and WireGuard coordinator"
 )]
 struct Cli {
