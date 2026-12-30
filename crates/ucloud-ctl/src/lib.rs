@@ -3,6 +3,7 @@ pub mod elevation;
 pub mod error;
 pub mod k8s;
 pub mod maintenance;
+pub mod promote;
 pub mod server;
 pub mod state;
 pub mod store;

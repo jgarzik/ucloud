@@ -482,6 +482,7 @@ mod tests {
             reboot_lease_granted: false,
             reboot_lock_id: None,
             maintenance_policy: None,
+            promotion: None,
         };
 
         // 1st heartbeat with deleted PSK prunes state.peer_psks and reconciles
@@ -558,6 +559,7 @@ mod tests {
             reboot_lease_granted: false,
             reboot_lock_id: None,
             maintenance_policy: None,
+            promotion: None,
         };
 
         // 1st attempt fails inside configure_wireguard.
@@ -636,6 +638,7 @@ mod tests {
                 reboot_lease_granted: false,
                 reboot_lock_id: None,
                 maintenance_policy: None,
+                promotion: None,
             },
             false,
         )
@@ -661,6 +664,7 @@ mod tests {
                 reboot_lease_granted: false,
                 reboot_lock_id: None,
                 maintenance_policy: None,
+                promotion: None,
             },
             false,
         )
@@ -754,6 +758,7 @@ mod tests {
             reboot_lease_granted: false,
             reboot_lock_id: None,
             maintenance_policy: None,
+            promotion: None,
         };
 
         let res1 = apply_heartbeat_response(

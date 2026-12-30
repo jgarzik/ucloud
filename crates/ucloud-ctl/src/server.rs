@@ -76,6 +76,11 @@ use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
     lock_key, DEFAULT_REBOOT_TIMEOUT_SECS, MAINTENANCE_STATE_KEY,
 };
+use crate::promote::{
+    begin_node_promote, commit_node_promote, download_promotion_ctl_binary,
+    get_node_promote_status, load_heartbeat_promotion_directive,
+    report_promotion_result, submit_promotion_csrs,
+};
 use crate::state::{merge_node_status, AppState};
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
@@ -121,6 +126,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/nodes/{node_id}/renew", post(renew_node_cert))
         .route("/v1/nodes/{node_id}/reboot", post(request_node_reboot))
         .route("/v1/nodes/{node_id}/revoke", post(revoke_node))
+        .route("/v1/nodes/{node_id}/promote", get(get_node_promote_status))
+        .route(
+            "/v1/nodes/{node_id}/promote/begin",
+            post(begin_node_promote),
+        )
+        .route(
+            "/v1/nodes/{node_id}/promote/csrs",
+            post(submit_promotion_csrs),
+        )
+        .route(
+            "/v1/nodes/{node_id}/promote/commit",
+            post(commit_node_promote),
+        )
+        .route(
+            "/v1/nodes/{node_id}/promote/binary/ucloud-ctl",
+            get(download_promotion_ctl_binary),
+        )
+        .route(
+            "/v1/nodes/{node_id}/promote/result",
+            post(report_promotion_result),
+        )
         .route("/v1/maintenance", get(get_maintenance_status))
         .route("/v1/maintenance/pause", post(pause_maintenance))
         .route("/v1/maintenance/resume", post(resume_maintenance))
@@ -408,7 +434,7 @@ pub async fn serve_tls(
     }
 }
 
-async fn authenticate_caller(
+pub(crate) async fn authenticate_caller(
     state: &AppState,
     peer: &PeerClientCert,
 ) -> Result<CallerIdentity, CtlError> {
@@ -969,7 +995,7 @@ async fn register_controller(
     }))
 }
 
-async fn sync_controller_acme_endpoints(
+pub(crate) async fn sync_controller_acme_endpoints(
     state: &AppState,
     nodes: &[NodeRecord],
 ) {
@@ -2811,6 +2837,8 @@ async fn node_heartbeat(
     let manifest = state.current_manifest().await?;
     let wireguard_peers = manifest.bootstrap_cache.wireguard_peers.clone();
     let peer_psks = state.load_peer_psks(&node_id).await?;
+    let promotion =
+        load_heartbeat_promotion_directive(&state, &node_id).await?;
     Ok(Json(NodeHeartbeatResponse {
         manifest,
         wireguard_peers,
@@ -2818,6 +2846,7 @@ async fn node_heartbeat(
         reboot_lease_granted: decision.lease_granted,
         reboot_lock_id: decision.lock_id,
         maintenance_policy: Some(state.config().maintenance.clone()),
+        promotion,
     }))
 }
 
@@ -5772,5 +5801,335 @@ mod tests {
                 .status(),
             reqwest::StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn zero_ssh_worker_promotion_preserves_wg_psk_and_promotes_to_controller(
+    ) {
+        let srv = spawn_test_server().await;
+        let ca = srv.init.manifest.ca_bundle_pem();
+
+        // 1. Join a worker node with ML-KEM-1024 WireGuard PSK.
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: "worker-prom".into(),
+                role: NodeRole::Worker,
+                endpoint: Some("203.0.113.20:51820".into()),
+                keep_breakglass_ssh: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let wg = WireGuardKeypair::generate();
+        let pq = PqPskKeypair::generate();
+        let (node_csr, node_key) =
+            generate_p384_csr("worker-prom", &[], &[]).unwrap();
+        let joined: NodeJoinResponse = srv
+            .pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                csr_pem: node_csr,
+                wireguard_pubkey: wg.public_key_b64.clone(),
+                endpoint: Some("203.0.113.20:51820".into()),
+                pq_encapsulation_key_b64: Some(pq.encapsulation_key_b64()),
+                capabilities: NodeCapabilities::default(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let orig_psk = pq
+            .decapsulate_wg_psk(
+                joined.pq_psk_ciphertext_b64.as_deref().unwrap(),
+            )
+            .unwrap();
+        let worker_id = joined.node.node_id.clone();
+        let worker_client =
+            build_mtls_client(&ca, &joined.node_cert.chain_pem, &node_key)
+                .unwrap();
+
+        // 2. Promotion must be rejected before `enable-ha` (400) and for
+        //    standing non-elevated admin (403).
+        assert_eq!(
+            srv.standing_admin
+                .post(format!(
+                    "{}/v1/nodes/{worker_id}/promote/begin",
+                    srv.base
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            srv.admin
+                .post(format!(
+                    "{}/v1/nodes/{worker_id}/promote/begin",
+                    srv.base
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        // 3. Flip one-way `enable-ha` ratchet.
+        let root_kp = srv
+            .init
+            .recovery_kit
+            .unseal_with_passphrase("very-secure-passphrase")
+            .unwrap();
+        let root_pem =
+            srv.init.manifest.authoritative.root_ca_cert_pem.clone();
+        let cur: GlobalManifest = srv
+            .admin
+            .get(format!("{}/v1/manifest", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut next_auth = cur.authoritative.clone();
+        next_auth.revision += 1;
+        next_auth.governance.ha_mode = HaMode::Ha;
+        let ha_manifest = cur
+            .update_authoritative(next_auth, &[(&root_kp, &root_pem)])
+            .unwrap();
+        assert_eq!(
+            srv.admin
+                .post(format!("{}/v1/cluster/enable-ha", srv.base))
+                .json(&UpdateManifestRequest {
+                    manifest: ha_manifest,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // 4. Begin promotion -> worker heartbeat receives GenerateCsrs.
+        let begun: ucloud_api::NodePromotionStatusResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes/{worker_id}/promote/begin", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            begun.record.phase,
+            ucloud_api::PromotionPhase::KeygenRequested
+        );
+        let expected_sha = begun.record.ctl_binary_sha256.clone().unwrap();
+
+        let hb1: NodeHeartbeatResponse = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: vec![],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(
+            hb1.promotion,
+            Some(ucloud_api::HeartbeatPromotionDirective::GenerateCsrs { .. })
+        ));
+
+        // 5. Worker generates local CA CSRs and uploads over node mTLS.
+        let org_id = srv.init.manifest.authoritative.org_id.clone();
+        let (id_csr, _) = ucloud_pki::generate_sub_ca_csr(
+            "worker-prom User Identity CA",
+            &org_id,
+        )
+        .unwrap();
+        let (infra_csr, _) = ucloud_pki::generate_sub_ca_csr(
+            "worker-prom Infrastructure CA",
+            &org_id,
+        )
+        .unwrap();
+        let csr_resp: ucloud_api::NodePromotionRecord = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/promote/csrs", srv.base))
+            .json(&ucloud_api::SubmitPromotionCsrsRequest {
+                csr_report: ucloud_bundle::ControllerCsrReport {
+                    version: 1,
+                    org_id: org_id.clone(),
+                    hostname: "worker-prom".into(),
+                    identity_ca_csr_pem: id_csr.clone(),
+                    infra_ca_csr_pem: infra_csr.clone(),
+                    wireguard_pubkey: wg.public_key_b64.clone(),
+                    pq_encapsulation_key_b64: String::new(),
+                },
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(csr_resp.phase, ucloud_api::PromotionPhase::CsrsReady);
+
+        // 6. Admin signs CA CSRs with offline Org Root and commits promotion.
+        let id_cert = ucloud_pki::sign_sub_ca_csr(
+            &root_kp,
+            &root_pem,
+            &id_csr,
+            &org_id,
+            "worker-prom User Identity CA",
+            ucloud_pki::SubCaBranch::Identity,
+            1095,
+        )
+        .unwrap();
+        let infra_cert = ucloud_pki::sign_sub_ca_csr(
+            &root_kp,
+            &root_pem,
+            &infra_csr,
+            &org_id,
+            "worker-prom Infrastructure CA",
+            ucloud_pki::SubCaBranch::Infrastructure,
+            1095,
+        )
+        .unwrap();
+        let latest_m: GlobalManifest = srv
+            .admin
+            .get(format!("{}/v1/manifest", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut prom_auth = latest_m.authoritative.clone();
+        prom_auth.revision += 1;
+        prom_auth
+            .identity_cas
+            .push(ucloud_manifest::ControllerCaEntry {
+                controller_node_id: worker_id.clone(),
+                hostname: "worker-prom".into(),
+                cert_pem: id_cert.clone(),
+                revoked: false,
+            });
+        prom_auth
+            .infra_cas
+            .push(ucloud_manifest::ControllerCaEntry {
+                controller_node_id: worker_id.clone(),
+                hostname: "worker-prom".into(),
+                cert_pem: infra_cert.clone(),
+                revoked: false,
+            });
+        let prom_manifest = latest_m
+            .update_authoritative(prom_auth, &[(&root_kp, &root_pem)])
+            .unwrap();
+        let committed: ucloud_api::NodePromotionStatusResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes/{worker_id}/promote/commit", srv.base))
+            .json(&ucloud_api::CommitNodePromoteRequest {
+                updated_manifest: prom_manifest,
+                identity_ca_cert_pem: id_cert,
+                infra_ca_cert_pem: infra_cert,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            committed.record.phase,
+            ucloud_api::PromotionPhase::ApplyReady
+        );
+        assert_eq!(committed.node.role, NodeRole::Controller);
+        assert_eq!(committed.node.wireguard_ip, joined.node.wireguard_ip);
+
+        // 7. Worker heartbeat receives ApplyController preserving original PSK
+        //    and downloads SHA-256 verified ucloud-ctl binary over mTLS.
+        let hb2: NodeHeartbeatResponse = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities::default(),
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: vec![],
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let Some(ucloud_api::HeartbeatPromotionDirective::ApplyController {
+            payload,
+            ctl_binary_sha256,
+        }) = hb2.promotion
+        else {
+            panic!(
+                "expected ApplyController directive, got {:?}",
+                hb2.promotion
+            );
+        };
+        assert_eq!(ctl_binary_sha256, expected_sha);
+        let ha_join = payload.ha_join.as_ref().unwrap();
+        assert_eq!(
+            ha_join
+                .peer_psks
+                .get(&srv.init.bootstrap_bundle.node0_id)
+                .map(String::as_str),
+            Some(orig_psk.as_str()),
+            "existing node1<->worker ML-KEM PSK must be preserved during promotion"
+        );
+
+        let bin_bytes = worker_client
+            .get(format!(
+                "{}/v1/nodes/{worker_id}/promote/binary/ucloud-ctl",
+                srv.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let dl_sha = hex::encode(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bin_bytes)
+                .as_ref(),
+        );
+        assert_eq!(dl_sha, expected_sha);
+
+        // 8. Worker reports completion -> apply_payload cleared and node Ready.
+        let done: ucloud_api::NodePromotionRecord = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/promote/result", srv.base))
+            .json(&ucloud_api::ReportPromotionResultRequest {
+                succeeded: true,
+                error: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(done.phase, ucloud_api::PromotionPhase::Completed);
+        assert!(done.apply_payload.is_none());
     }
 }

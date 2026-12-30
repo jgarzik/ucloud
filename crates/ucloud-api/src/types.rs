@@ -5,10 +5,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
-    ElevationFactorKind, ElevationLeaseRecord, HaMode, MaintenancePolicy,
-    MaintenanceState, NodeCapabilities, NodeId, NodeRecord, NodeRole, OrgId,
-    PolicyConstraints, PrincipalKind, PrincipalRecord, RebootLockRecord, Role,
-    WgDeviceRecord, WireGuardPeer,
+    ClusterConfig, ElevationFactorKind, ElevationLeaseRecord, HaMode,
+    MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId, NodeRecord,
+    NodeRole, OrgId, PolicyConstraints, PrincipalKind, PrincipalRecord,
+    RebootLockRecord, Role, WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{DualCmsSignature, IssuedCertBundle};
@@ -141,6 +141,115 @@ pub struct NodeHeartbeatResponse {
     pub reboot_lock_id: Option<String>,
     #[serde(default)]
     pub maintenance_policy: Option<MaintenancePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<HeartbeatPromotionDirective>,
+}
+
+/// Lifecycle phase of a zero-SSH in-place worker -> controller HA promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromotionPhase {
+    KeygenRequested,
+    CsrsReady,
+    ApplyReady,
+    Completed,
+    Failed,
+}
+
+/// Directive Piggybacked onto `NodeHeartbeatResponse` to drive zero-SSH
+/// worker -> controller promotion entirely over mTLS + WireGuard.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum HeartbeatPromotionDirective {
+    GenerateCsrs {
+        org_id: OrgId,
+        hostname: String,
+    },
+    ApplyController {
+        payload: Box<ucloud_bundle::ControllerApplyPayload>,
+        ctl_binary_sha256: String,
+    },
+}
+
+impl std::fmt::Debug for HeartbeatPromotionDirective {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GenerateCsrs { org_id, hostname } => f
+                .debug_struct("GenerateCsrs")
+                .field("org_id", org_id)
+                .field("hostname", hostname)
+                .finish(),
+            Self::ApplyController {
+                ctl_binary_sha256, ..
+            } => f
+                .debug_struct("ApplyController")
+                .field("ctl_binary_sha256", ctl_binary_sha256)
+                .field("payload", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Durable promotion state stored in `ucloud-etcd` at `/ucloud/promotions/{id}`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NodePromotionRecord {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub phase: PromotionPhase,
+    pub requested_by: String,
+    pub requested_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr_report: Option<ucloud_bundle::ControllerCsrReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_payload: Option<Box<ucloud_bundle::ControllerApplyPayload>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctl_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for NodePromotionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodePromotionRecord")
+            .field("node_id", &self.node_id)
+            .field("hostname", &self.hostname)
+            .field("phase", &self.phase)
+            .field("requested_by", &self.requested_by)
+            .field("requested_at", &self.requested_at)
+            .field("updated_at", &self.updated_at)
+            .field("ctl_binary_sha256", &self.ctl_binary_sha256)
+            .field("has_csr_report", &self.csr_report.is_some())
+            .field("has_apply_payload", &self.apply_payload.is_some())
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodePromotionStatusResponse {
+    pub record: NodePromotionRecord,
+    pub node: NodeRecord,
+    pub config: ClusterConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitPromotionCsrsRequest {
+    pub csr_report: ucloud_bundle::ControllerCsrReport,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CommitNodePromoteRequest {
+    pub updated_manifest: GlobalManifest,
+    pub identity_ca_cert_pem: String,
+    pub infra_ca_cert_pem: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportPromotionResultRequest {
+    pub succeeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
