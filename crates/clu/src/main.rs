@@ -588,6 +588,11 @@ enum UserCmd {
         /// Principal username (defaults to active local principal).
         username: Option<String>,
     },
+    /// Inspect or override a user's Kubernetes namespace resource quota.
+    Quota {
+        #[command(subcommand)]
+        action: UserQuotaCmd,
+    },
     /// Re-issue a single-use 24h enrollment invite for an active user.
     Invite {
         username: String,
@@ -596,6 +601,37 @@ enum UserCmd {
     },
     /// Immediately revoke a principal (API, WireGuard, and Kubernetes).
     Revoke { username: String },
+}
+
+#[derive(Subcommand)]
+enum UserQuotaCmd {
+    /// Show a user's effective Kubernetes resource quota.
+    Show {
+        /// Principal username (defaults to active local principal).
+        username: Option<String>,
+    },
+    /// Override a user's Kubernetes resource quota (requires `clu sudo`).
+    Set {
+        username: String,
+        /// Shorthand setting both CPU requests and limits (e.g. `24`).
+        #[arg(long)]
+        cpu: Option<String>,
+        /// Shorthand setting both memory requests and limits (e.g. `96Gi`).
+        #[arg(long)]
+        memory: Option<String>,
+        #[arg(long)]
+        cpu_requests: Option<String>,
+        #[arg(long)]
+        cpu_limits: Option<String>,
+        #[arg(long)]
+        memory_requests: Option<String>,
+        #[arg(long)]
+        memory_limits: Option<String>,
+        #[arg(long)]
+        max_pods: Option<u32>,
+    },
+    /// Clear a per-user override and restore the cluster default quota.
+    Reset { username: String },
 }
 
 #[derive(Subcommand)]
@@ -669,12 +705,19 @@ enum NodeCmd {
     },
     /// List registered nodes, endpoints, hardware summary, and mesh IPs.
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// Include revoked historical node records.
+        #[arg(long)]
+        all: bool,
+    },
     /// Show full bare-metal hardware, network, and maintenance details for a node.
     #[command(visible_alias = "inspect")]
     Show {
         /// Node hostname or ID (`node_...`; defaults to the sole node if only one exists).
         node: Option<String>,
+        /// Show full details for every active node in the cluster.
+        #[arg(long)]
+        all: bool,
     },
     /// Promote a Ready worker node in-place into an HA Cluster 0 controller (zero-SSH).
     Promote {
@@ -1144,11 +1187,65 @@ async fn dispatch_user(
         UserCmd::Show { username } => {
             commands::cmd_user_show(org, endpoint, username.as_deref()).await
         }
+        UserCmd::Quota { action } => {
+            dispatch_user_quota(action, org, endpoint).await
+        }
         UserCmd::Invite { username, out } => {
             commands::cmd_user_invite(org, endpoint, &username, out).await
         }
         UserCmd::Revoke { username } => {
             commands::cmd_user_revoke(org, endpoint, &username).await
+        }
+    }
+}
+
+async fn dispatch_user_quota(
+    action: UserQuotaCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        UserQuotaCmd::Show { username } => {
+            commands::cmd_user_quota_show(org, endpoint, username.as_deref())
+                .await
+        }
+        UserQuotaCmd::Set {
+            username,
+            cpu,
+            memory,
+            cpu_requests,
+            cpu_limits,
+            memory_requests,
+            memory_limits,
+            max_pods,
+        } => {
+            commands::cmd_user_quota_set(
+                org,
+                endpoint,
+                &username,
+                ucloud_api::SetUserQuotaRequest {
+                    cpu_requests: cpu_requests.or_else(|| cpu.clone()),
+                    cpu_limits: cpu_limits.or(cpu),
+                    memory_requests: memory_requests
+                        .or_else(|| memory.clone()),
+                    memory_limits: memory_limits.or(memory),
+                    max_pods,
+                    reset: false,
+                },
+            )
+            .await
+        }
+        UserQuotaCmd::Reset { username } => {
+            commands::cmd_user_quota_set(
+                org,
+                endpoint,
+                &username,
+                ucloud_api::SetUserQuotaRequest {
+                    reset: true,
+                    ..ucloud_api::SetUserQuotaRequest::default()
+                },
+            )
+            .await
         }
     }
 }
@@ -1219,12 +1316,17 @@ async fn dispatch_node(
             })
             .await
         }
-        NodeCmd::List => {
-            commands::cmd_node_list(org.as_deref(), endpoint).await
+        NodeCmd::List { all } => {
+            commands::cmd_node_list(org.as_deref(), endpoint, all).await
         }
-        NodeCmd::Show { node } => {
-            commands::cmd_node_show(org.as_deref(), endpoint, node.as_deref())
-                .await
+        NodeCmd::Show { node, all } => {
+            commands::cmd_node_show(
+                org.as_deref(),
+                endpoint,
+                node.as_deref(),
+                all,
+            )
+            .await
         }
         NodeCmd::Promote {
             node,

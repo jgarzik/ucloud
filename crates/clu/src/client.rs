@@ -294,11 +294,28 @@ impl CluClient {
         path: &str,
         body: &B,
     ) -> Result<T> {
+        self.send_json(reqwest::Method::POST, path, body).await
+    }
+
+    pub async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.send_json(reqwest::Method::PUT, path, body).await
+    }
+
+    async fn send_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
         let http = self.http_client()?;
         let mut last_err = String::new();
         for ep in self.endpoints() {
             let url = format!("{ep}{path}");
-            match http.post(&url).json(body).send().await {
+            match http.request(method.clone(), &url).json(body).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     self.record_endpoint(&ep);
                     return Ok(resp.json::<T>().await?);

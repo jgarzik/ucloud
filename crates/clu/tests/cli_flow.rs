@@ -1229,3 +1229,129 @@ async fn bare_clu_sudo_elevates_without_extra_shell_and_drops_on_k() {
 
     server.abort();
 }
+
+fn run_clu_sudo_oneshot(
+    cfg_dir: &Path,
+    endpoint: &str,
+    sub_args: &[&str],
+) -> std::process::Output {
+    let clu_bin = env!("CARGO_BIN_EXE_clu");
+    let mut args = vec![
+        "--endpoint",
+        endpoint,
+        "sudo",
+        "--no-cache",
+        "--",
+        clu_bin,
+        "--endpoint",
+        endpoint,
+    ];
+    args.extend_from_slice(sub_args);
+    Command::new(clu_bin)
+        .env("UCLOUD_CONFIG_DIR", cfg_dir)
+        .env("UCLOUD_ELEVATION_PASSPHRASE", TEST_SUDO_PASSPHRASE)
+        .args(&args)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clu_user_quota_and_node_ux_flows_work_end_to_end() {
+    let work = TempDir::new().unwrap();
+    let admin_cfg = work.path().join("admin-cfg");
+    let init_out = seed_test_org_for_cli(work.path(), &admin_cfg);
+    let (endpoint, server) =
+        spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+
+    enroll_test_sudo(&admin_cfg, &endpoint);
+
+    let st = run_clu(&admin_cfg, &["--endpoint", &endpoint, "status"]);
+    assert_ok(&st, "clu status");
+    assert!(String::from_utf8_lossy(&st.stdout).contains("User Quota:"));
+
+    let u_show =
+        run_clu(&admin_cfg, &["--endpoint", &endpoint, "user", "show"]);
+    assert_ok(&u_show, "clu user show");
+    assert!(String::from_utf8_lossy(&u_show.stdout).contains("Quota:"));
+
+    let q_show = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "user", "quota", "show"],
+    );
+    assert_ok(&q_show, "clu user quota show");
+    assert!(String::from_utf8_lossy(&q_show.stdout)
+        .contains("Source:          cluster default"));
+
+    // Standing admin cannot mutate quota (ZSP).
+    let denied = run_clu(
+        &admin_cfg,
+        &[
+            "--endpoint",
+            &endpoint,
+            "user",
+            "quota",
+            "set",
+            "alice",
+            "--cpu",
+            "24",
+            "--memory",
+            "96Gi",
+        ],
+    );
+    assert!(!denied.status.success());
+
+    // Elevated admin sets per-user override with --cpu/--memory shorthands.
+    let quota_set = run_clu_sudo_oneshot(
+        &admin_cfg,
+        &endpoint,
+        &[
+            "user",
+            "quota",
+            "set",
+            "alice",
+            "--cpu",
+            "24",
+            "--memory",
+            "96Gi",
+            "--max-pods",
+            "64",
+        ],
+    );
+    assert_ok(&quota_set, "clu sudo user quota set");
+    let quota_set_stdout = String::from_utf8_lossy(&quota_set.stdout);
+    assert!(quota_set_stdout.contains("Updated quota override for `alice`"));
+    assert!(quota_set_stdout.contains("RAM req=96Gi / lim=96Gi"));
+
+    let q_after = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "user", "quota", "show", "alice"],
+    );
+    assert_ok(&q_after, "clu user quota show after set");
+    let q_after_out = String::from_utf8_lossy(&q_after.stdout);
+    assert!(q_after_out.contains("per-user override"));
+    assert!(q_after_out.contains("requests=96Gi, limits=96Gi"));
+    assert!(q_after_out.contains("Max Pods:        64"));
+
+    // Reset restores cluster default.
+    let quota_reset = run_clu_sudo_oneshot(
+        &admin_cfg,
+        &endpoint,
+        &["user", "quota", "reset", "alice"],
+    );
+    assert_ok(&quota_reset, "clu sudo user quota reset");
+    assert!(String::from_utf8_lossy(&quota_reset.stdout)
+        .contains("Reset quota for `alice`"));
+
+    let nl = run_clu(&admin_cfg, &["--endpoint", &endpoint, "node", "list"]);
+    assert_ok(&nl, "clu node list");
+    assert!(String::from_utf8_lossy(&nl.stdout).contains("STORAGE"));
+
+    let ns_all = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "node", "show", "--all"],
+    );
+    assert_ok(&ns_all, "clu node show --all");
+    assert!(String::from_utf8_lossy(&ns_all.stdout).contains("Node:"));
+
+    server.abort();
+}
