@@ -32,6 +32,14 @@
         DEBIAN_FRONTEND: noninteractive
       changed_when: true
 
+    - name: Hold ucloud-node out of uncoordinated apt upgrades
+      ansible.builtin.command:
+        argv:
+          - apt-mark
+          - hold
+          - ucloud-node
+      changed_when: true
+
     - name: Remove staged ucloud-node.deb after install
       ansible.builtin.file:
         path: "{{ stage_dir }}/ucloud-node.deb"

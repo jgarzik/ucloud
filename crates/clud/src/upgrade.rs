@@ -419,6 +419,7 @@ async fn apply_ucloud_node_deb_upgrade(
             rolled_back: true,
         });
     }
+    let _ = run_cmd("apt-mark", &["hold", "ucloud-node"]);
 
     if let Err(err) = smoke_test_installed_ucloud(state.role) {
         warn!(error = %err, "new ucloud-node binary failed smoke check; rolling back");

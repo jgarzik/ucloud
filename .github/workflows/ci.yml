@@ -31,6 +31,7 @@ jobs:
           python3 -m py_compile tests/e2e/run_workstation_e2e.py
           python3 -m py_compile tests/e2e/run_reboot_e2e.py
           python3 -m py_compile tests/e2e/run_promote_e2e.py
+          python3 -m py_compile tests/e2e/run_upgrade_e2e.py
       - name: Lint Debian maintainer scripts
         run: |
           shellcheck packaging/debian/ucloud-node/postinst packaging/debian/ucloud-node/prerm

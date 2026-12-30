@@ -3,9 +3,6 @@ set -e
 
 case "$1" in
     remove)
-        if command -v apt-mark >/dev/null 2>&1; then
-            apt-mark unhold ucloud-node >/dev/null 2>&1 || true
-        fi
         for bin in clud ucloud-ctl; do
             link="/usr/local/bin/$bin"
             if [ -L "$link" ] && [ "$(readlink "$link")" = "/usr/bin/$bin" ]; then

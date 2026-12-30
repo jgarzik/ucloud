@@ -6,6 +6,9 @@ case "$1" in
         # Maintain FHS compatibility symlinks in /usr/local/bin so existing
         # systemd units and scripts referencing /usr/local/bin/{clud,ucloud-ctl}
         # seamlessly invoke the packaged /usr/bin binaries.
+        # (Unattended-upgrades exclusion is enforced via
+        # /etc/apt/apt.conf.d/51ucloud-node-hold; dpkg holds its lock during
+        # postinst so `apt-mark hold` is applied outside dpkg by stage2/clud.)
         mkdir -p /usr/local/bin
         for bin in clud ucloud-ctl; do
             target="/usr/bin/$bin"
@@ -15,12 +18,6 @@ case "$1" in
                 mv -f "${link}.ucloud-tmp" "$link"
             fi
         done
-
-        # Hold ucloud-node out of blind unattended-upgrades so Cluster 0's
-        # quorum-aware upgrade coordinator controls controller-first rollout.
-        if command -v apt-mark >/dev/null 2>&1; then
-            apt-mark hold ucloud-node >/dev/null 2>&1 || true
-        fi
         ;;
 esac
 
