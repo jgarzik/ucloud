@@ -73,7 +73,7 @@ Every node runs a persistent deny-by-default `nftables` ruleset
 | --- | --- | --- |
 | Public / LAN | `51820/udp` (WireGuard), optional `8443/tcp` (`ucloud-ctl`), optional `80`/`443/tcp` ingress, optional rate-limited `22/tcp` | `22/tcp` dropped cluster-wide when SSH is sealed |
 | Controller `wg0` | `2479`/`2480/tcp` (`ucloud-etcd`), `2379`/`2380/tcp` (`k3s` etcd) | Restricted to controller `wg0` IPs; Raft peers enforce `--peer-cert-allowed-cn=ucloud-etcd-peer` |
-| Cluster-node `wg0` | `10250/tcp` (kubelet), `8472/udp` (Flannel VXLAN) | Restricted to registered cluster node `wg0` IPs |
+| Cluster-node `wg0` | `10250/tcp` (kubelet), `8472/udp` (Flannel VXLAN), `9500-9502`/`10000-32767/tcp` (Longhorn) | Restricted to registered cluster node `wg0` IPs |
 | Workstation `wg0` | `6443/tcp` (`k3s` API), `8443/tcp` (`ucloud-ctl`), `80`/`443/tcp`, ICMP ping | `/acme/*` rejected `403` for workstations |
 | Pods (`cni0`, `flannel.1`) | `53` (DNS), `6443`, `8443`, `80`/`443`, authenticated `10250/tcp` (kubelet for `metrics-server`) | Host SSH, etcd, and IPv4/IPv6 IMDS (`169.254.169.254`, `fd00:ec2::254`) dropped |
 
@@ -87,7 +87,8 @@ Common aliases: `ls` works for every `list` command; `inspect` works for
 | Setup & contexts | `clu init`, `clu bootstrap`, `clu enroll`, `clu context list\|show\|use\|delete` |
 | Cluster & status | `clu status` (`clu cluster status`), `clu whoami`, `clu cluster enable-ha\|upgrade\|seal\|unseal` |
 | Elevation (`ZSP`) | `clu sudo [cmd]`, `clu sudo -v\|-k\|-s`, `clu sudo enroll\|status\|drop` |
-| Inventory | `clu node list\|show\|add\|promote\|reboot\|revoke`, `clu user list\|show\|quota\|add\|invite\|revoke` |
+| Inventory | `clu node list\|show\|add\|set-site\|promote\|reboot\|revoke`, `clu user list\|show\|quota\|add\|invite\|revoke` |
+| Storage | `clu df [--nodes\|--volumes\|--site]`, `clu storage pool list\|show\|create\|update\|set-default\|delete`, `clu storage volumes` |
 | Networking & k8s | `clu wg up\|down\|status\|config\|list\|revoke`, `clu kubeconfig` |
 | Certificates | `clu cert issue\|renew\|list\|revoke` |
 | Maintenance | `clu maintenance status\|pause\|resume` |

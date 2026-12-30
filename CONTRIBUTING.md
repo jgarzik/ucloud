@@ -53,6 +53,7 @@ nice python3 tests/e2e/run_reboot_e2e.py
 nice python3 tests/e2e/run_promote_e2e.py
 nice python3 tests/e2e/run_upgrade_e2e.py
 nice python3 tests/e2e/run_hardware_quota_e2e.py
+nice python3 tests/e2e/run_storage_e2e.py
 ```
 
 - `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
@@ -73,6 +74,10 @@ nice python3 tests/e2e/run_hardware_quota_e2e.py
   disk discovery (filtering read-only cloud-init ISOs), QEMU virtual VGA
   filtering, live `ucloud.io/*` `k3s` node labeling, and live `k3s`
   `ResourceQuota` admission enforcement via `clu user quota set|reset`.
+- `run_storage_e2e.py`: proves live Longhorn V1 deployment via k3s
+  `HelmChart`, honest `stat -f` capacity + `clu df`, 1-node 1-copy PVC ->
+  2nd node auto-promotion to 2 replicas, site-confined 2-copy replication,
+  and volume survival across node loss.
 
 ## Workspace structure
 
