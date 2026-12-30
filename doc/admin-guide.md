@@ -322,11 +322,12 @@ Each secondary controller generates its own per-host `User/Identity CA` and
 voting member over `wg0:2479`, joins `k3s server` over `wg0`, and shares
 fresh 256-bit WireGuard preshared keys with peer controllers.
 
-Verify HA quorum:
+Verify HA quorum and inspect bare-metal node hardware/endpoints:
 
 ```bash
 clu status
 clu node list
+clu node show node1
 ```
 
 ## Step 6: Manage users, AI agents, and nodes

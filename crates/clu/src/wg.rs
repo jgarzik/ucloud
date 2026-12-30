@@ -462,15 +462,34 @@ pub async fn cmd_wg_list(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    let devices: Vec<WgDeviceRecord> =
+    let mut devices: Vec<WgDeviceRecord> =
         client.get_json("/v1/wg/devices").await?;
-    for d in devices {
-        let st = if d.revoked { "REVOKED" } else { "active" };
-        println!(
-            "{:<16} {:<16} {:<15} {:<8} {}",
-            d.owner_username, d.device_name, d.wireguard_ip, st, d.device_id
-        );
+    if devices.is_empty() {
+        println!("No WireGuard workstation devices registered.");
+        return Ok(());
     }
+    devices.sort_by(|a, b| {
+        a.owner_username
+            .cmp(&b.owner_username)
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+    let rows: Vec<Vec<String>> = devices
+        .into_iter()
+        .map(|d| {
+            let st = if d.revoked { "REVOKED" } else { "active" };
+            vec![
+                d.owner_username,
+                d.device_name,
+                d.wireguard_ip.to_string(),
+                st.to_string(),
+                d.device_id.to_string(),
+            ]
+        })
+        .collect();
+    crate::format::print_table(
+        &["OWNER", "DEVICE", "WG IP", "STATE", "ID"],
+        &rows,
+    );
     Ok(())
 }
 

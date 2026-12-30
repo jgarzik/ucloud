@@ -3,6 +3,7 @@ mod ceremony;
 mod client;
 mod commands;
 mod context;
+mod format;
 mod interview;
 mod kubeconfig;
 mod net;
@@ -85,7 +86,7 @@ enum Command {
     /// Bootstrap Cluster 0 Node 0 over SSH via local Ansible CSR ceremony.
     Bootstrap(BootstrapArgs),
 
-    /// Manage Cluster 0 lifecycle and HA mode.
+    /// Manage Cluster 0 lifecycle, status, HA mode, and break-glass SSH seal.
     Cluster {
         #[command(subcommand)]
         action: ClusterCmd,
@@ -130,7 +131,7 @@ enum Command {
         action: ManifestCmd,
     },
 
-    /// Verify offline Org Root recovery kits and Shamir share quorums.
+    /// Verify, restore, recover admin access, and clean up offline Org Root backups.
     Recovery {
         #[command(subcommand)]
         action: RecoveryCmd,
@@ -142,7 +143,7 @@ enum Command {
         action: UserCmd,
     },
 
-    /// Add, list, reboot, and revoke cluster nodes.
+    /// Add, list, inspect, reboot, and revoke cluster nodes.
     Node {
         #[command(subcommand)]
         action: NodeCmd,
@@ -160,13 +161,13 @@ enum Command {
         action: CertCmd,
     },
 
-    /// Switch between enrolled organization contexts.
+    /// List, inspect, switch, and delete local organization contexts.
     Context {
         #[command(subcommand)]
         action: ContextCmd,
     },
 
-    /// Temporarily elevate to admin privileges via step-up auth (`clu sudo`).
+    /// Temporarily elevate admin privileges via step-up auth (`clu sudo`).
     Sudo(SudoArgs),
 }
 
@@ -251,14 +252,19 @@ struct SudoArgs {
     #[command(subcommand)]
     action: Option<SudoCmd>,
 
-    /// Command to execute under an ephemeral elevated lease (`clu sudo -- <cmd>`).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    command: Vec<String>,
+    /// Command to execute elevated (`clu sudo <cmd>` or `clu sudo -- <cmd>`).
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "CMD"
+    )]
+    cmd: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum ManifestCmd {
     /// Verify and display details of a Global Manifest file or active context.
+    #[command(visible_alias = "show")]
     Inspect { file: Option<PathBuf> },
     /// Fetch and verify the latest Global Manifest from Cluster 0.
     Sync,
@@ -266,6 +272,8 @@ enum ManifestCmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
+    /// Display Cluster 0 health, manifest revisions, and inventory summary.
+    Status,
     /// Permanently switch Cluster 0 from single-node to HA mode (one-way).
     EnableHa {
         /// Offline recovery kit path (optional if Org Root is stored locally).
@@ -503,7 +511,14 @@ enum UserCmd {
         out: Option<PathBuf>,
     },
     /// List principals registered in Cluster 0.
+    #[command(visible_alias = "ls")]
     List,
+    /// Show detailed principal metadata, role, and constraints.
+    #[command(visible_alias = "inspect")]
+    Show {
+        /// Principal username (defaults to active local principal).
+        username: Option<String>,
+    },
     /// Re-issue a single-use 24h enrollment invite for an active user.
     Invite {
         username: String,
@@ -540,6 +555,7 @@ enum WgCmd {
     /// Show local WireGuard device metadata and tunnel status.
     Status,
     /// List registered WireGuard workstation devices on Cluster 0.
+    #[command(visible_alias = "ls")]
     List,
     /// Revoke a workstation WireGuard device immediately.
     Revoke { device_id: String },
@@ -578,11 +594,18 @@ enum NodeCmd {
         #[arg(long = "share")]
         shares: Vec<String>,
     },
-    /// List registered nodes and their WireGuard mesh IPs.
+    /// List registered nodes, endpoints, hardware summary, and mesh IPs.
+    #[command(visible_alias = "ls")]
     List,
+    /// Show full bare-metal hardware, network, and maintenance details for a node.
+    #[command(visible_alias = "inspect")]
+    Show {
+        /// Node hostname or ID (`node_...`; defaults to the sole node if only one exists).
+        node: Option<String>,
+    },
     /// Schedule a coordinated drain + reboot for a node (by hostname or ID).
     Reboot {
-        /// Node hostname or ID (`nd_...`).
+        /// Node hostname or ID (`node_...`).
         node: String,
         /// Override maintenance pause, PDB drain blocks, or HA quorum checks.
         #[arg(long)]
@@ -593,7 +616,8 @@ enum NodeCmd {
     },
     /// Revoke a node (workers directly; controllers via Org-Root CA revocation).
     Revoke {
-        node_id: String,
+        /// Node hostname or ID (`node_...`).
+        node: String,
         /// Offline recovery kit path (for controller revocations when root is offline).
         #[arg(long)]
         kit: Option<PathBuf>,
@@ -637,6 +661,7 @@ enum CertCmd {
     /// Rotate your local client X.509 certificate over mTLS.
     Renew,
     /// List certificates visible to your role.
+    #[command(visible_alias = "ls")]
     List,
     /// Revoke an issued certificate by serial number.
     Revoke { serial: String },
@@ -645,8 +670,10 @@ enum CertCmd {
 #[derive(Subcommand)]
 enum ContextCmd {
     /// List local organizations (initialized and enrolled).
+    #[command(visible_alias = "ls")]
     List,
     /// Show full local configuration, IDs, CIDRs, and paths for an organization.
+    #[command(visible_alias = "inspect")]
     Show {
         /// Organization name (defaults to `--org`, active context, or sole local org).
         org_name: Option<String>,
@@ -830,11 +857,11 @@ async fn dispatch_sudo(
             };
             if args.shell {
                 sudo::cmd_sudo_shell(opts).await
-            } else if args.validate || args.command.is_empty() {
+            } else if args.validate || args.cmd.is_empty() {
                 sudo::cmd_sudo_elevate(opts).await?;
                 Ok(0)
             } else {
-                sudo::cmd_sudo_exec(opts, &args.command).await
+                sudo::cmd_sudo_exec(opts, &args.cmd).await
             }
         }
     }
@@ -861,6 +888,7 @@ async fn dispatch_cluster(
     endpoint: Option<String>,
 ) -> Result<()> {
     match action {
+        ClusterCmd::Status => commands::cmd_status(org, endpoint).await,
         ClusterCmd::EnableHa {
             kit,
             passphrase,
@@ -988,6 +1016,9 @@ async fn dispatch_user(
             .await
         }
         UserCmd::List => commands::cmd_user_list(org, endpoint).await,
+        UserCmd::Show { username } => {
+            commands::cmd_user_show(org, endpoint, username.as_deref()).await
+        }
         UserCmd::Invite { username, out } => {
             commands::cmd_user_invite(org, endpoint, &username, out).await
         }
@@ -1064,6 +1095,10 @@ async fn dispatch_node(
         NodeCmd::List => {
             commands::cmd_node_list(org.as_deref(), endpoint).await
         }
+        NodeCmd::Show { node } => {
+            commands::cmd_node_show(org.as_deref(), endpoint, node.as_deref())
+                .await
+        }
         NodeCmd::Reboot {
             node,
             force,
@@ -1079,7 +1114,7 @@ async fn dispatch_node(
             .await
         }
         NodeCmd::Revoke {
-            node_id,
+            node,
             kit,
             passphrase,
             shares,
@@ -1087,7 +1122,7 @@ async fn dispatch_node(
             commands::cmd_node_revoke(
                 org.as_deref(),
                 endpoint,
-                &node_id,
+                &node,
                 kit.as_deref(),
                 passphrase,
                 &shares,

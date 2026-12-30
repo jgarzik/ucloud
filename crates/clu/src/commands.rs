@@ -937,17 +937,85 @@ pub async fn cmd_user_list(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
+    let mut users: Vec<PrincipalRecord> = client.get_json("/v1/users").await?;
+    if users.is_empty() {
+        println!("No principals registered.");
+        return Ok(());
+    }
+    users.sort_by(|a, b| a.username.cmp(&b.username));
+    let rows: Vec<Vec<String>> = users
+        .into_iter()
+        .map(|u| {
+            let state = if u.revoked { "REVOKED" } else { "active" };
+            vec![
+                u.username,
+                u.role.to_string(),
+                u.kind.to_string(),
+                u.k8s_namespace,
+                state.to_string(),
+            ]
+        })
+        .collect();
+    crate::format::print_table(
+        &["USER", "ROLE", "KIND", "NAMESPACE", "STATE"],
+        &rows,
+    );
+    Ok(())
+}
+
+pub async fn cmd_user_show(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    username: Option<&str>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let default_user = ctx.meta.username.clone();
+    let target = username.unwrap_or(&default_user);
+    let client = CluClient::connect(ctx, endpoint).await?;
     let users: Vec<PrincipalRecord> = client.get_json("/v1/users").await?;
-    for u in users {
-        let state = if u.revoked { "REVOKED" } else { "active" };
+    let u = users
+        .into_iter()
+        .find(|p| p.username == target)
+        .ok_or_else(|| anyhow::anyhow!("principal `{target}` not found"))?;
+    let now = chrono::Utc::now();
+    let state = if u.revoked {
+        match u.revoked_at {
+            Some(ts) => {
+                format!("REVOKED ({})", crate::format::format_utc_ts(ts))
+            }
+            None => "REVOKED".to_string(),
+        }
+    } else {
+        "active".to_string()
+    };
+    let role_display = if u.is_admin_eligible() {
+        format!(
+            "{} (standing: {}; elevate via `clu sudo`)",
+            u.role,
+            u.standing_role()
+        )
+    } else {
+        u.role.to_string()
+    };
+    println!("Principal:    {} ({})", u.username, u.principal_id);
+    println!("Kind:         {}", u.kind);
+    println!("Role:         {role_display}");
+    println!("State:        {state}");
+    println!("Email:        {}", u.email.as_deref().unwrap_or("-"));
+    println!("Namespace:    {}", u.k8s_namespace);
+    println!(
+        "Created:      {} ({})",
+        crate::format::format_utc_ts(u.created_at),
+        crate::format::format_relative_age(u.created_at, now)
+    );
+    if !u.constraints.allowed_dns_suffixes.is_empty() {
         println!(
-            "{:<18} {:<18} {:<8} {:<16} {}",
-            u.username,
-            u.role.to_string(),
-            u.kind.to_string(),
-            u.k8s_namespace,
-            state
+            "DNS suffixes: {}",
+            u.constraints.allowed_dns_suffixes.join(", ")
         );
+    }
+    if let Some(max) = u.constraints.max_concurrent_nodes {
+        println!("Max nodes:    {max}");
     }
     Ok(())
 }
@@ -996,8 +1064,9 @@ pub async fn cmd_user_invite(
 
 pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
     let ctx = load_active_context(org)?;
-    let remaining = ctx.meta.cert_expires_at - chrono::Utc::now();
-    let hours = remaining.num_hours();
+    let now = chrono::Utc::now();
+    let remaining =
+        crate::format::format_remaining(ctx.meta.cert_expires_at, now);
     let renew_note = if ctx.needs_auto_renewal() {
         "will auto-renew on next API call"
     } else {
@@ -1011,6 +1080,20 @@ pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
         "Principal:    {} (role: {})",
         ctx.meta.username, ctx.meta.role
     );
+    let cached_slot = crate::sudo_cache::SessionBinding::capture_current()
+        .and_then(|binding| {
+            crate::sudo_cache::verified_tmpfs_cache_root(binding.uid).and_then(
+                |root| {
+                    crate::sudo_cache::load_matching_slot(
+                        &root,
+                        &binding,
+                        &ctx.meta.org_name,
+                        &ctx.meta.username,
+                        ctx.meta.endpoint_override.as_deref(),
+                    )
+                },
+            )
+        });
     if let Some(elev) =
         crate::sudo::active_elevation_for_org(&ctx.meta.org_name)
     {
@@ -1018,16 +1101,24 @@ pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
             "Session:      ELEVATED (role: {}, lease: {}, expires: {})",
             elev.role, elev.lease_id, elev.expires
         );
+    } else if let Some(slot) = cached_slot {
+        println!(
+            "Session:      ELEVATED (role: {}, lease: {}, {} remaining — run \
+             `clu sudo -k` to drop)",
+            slot.meta.role,
+            slot.meta.lease_id,
+            crate::format::format_remaining(slot.meta.expires_at, now)
+        );
     } else if matches!(ctx.meta.role, Role::OrgAdmin | Role::ClusterAdmin) {
         println!(
-            "Session:      standing (non-admin; use `clu sudo` for admin \
+            "Session:      standing (non-admin; run `clu sudo` for admin \
              actions)"
         );
     }
     println!("Namespace:    {}", ctx.meta.k8s_namespace);
     println!(
-        "Client cert:  expires {} ({hours}h remaining, {renew_note})",
-        ctx.meta.cert_expires_at
+        "Client cert:  expires {} ({remaining} remaining, {renew_note})",
+        crate::format::format_utc_ts(ctx.meta.cert_expires_at)
     );
     if let Some(wg) = crate::wg::load_local_wg_state(&ctx.dir) {
         println!(
@@ -1038,7 +1129,9 @@ pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
             wg.interface_name
         );
     } else {
-        println!("WireGuard:    not configured (run `clu wg up` or `clu wg config`)");
+        println!(
+            "WireGuard:    not configured (run `clu wg up` or `clu wg config`)"
+        );
     }
     warn_if_plaintext_backups_linger(&ctx.meta.org_name);
     Ok(())
@@ -1173,28 +1266,212 @@ pub async fn cmd_node_list(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
+    let mut nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+    if nodes.is_empty() {
+        println!("No nodes registered.");
+        return Ok(());
+    }
+    nodes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    let rows: Vec<Vec<String>> = nodes
+        .into_iter()
+        .map(|n| {
+            let maint = format_node_maintenance(&n);
+            let ep = n
+                .endpoint
+                .as_deref()
+                .map_or("-", crate::format::strip_endpoint_port)
+                .to_string();
+            let hw = format_node_hw_summary(&n.capabilities);
+            vec![
+                n.hostname,
+                format!("{:?}", n.role).to_lowercase(),
+                format!("{:?}", n.state).to_lowercase(),
+                n.wireguard_ip.to_string(),
+                ep,
+                hw,
+                maint,
+                n.node_id.to_string(),
+            ]
+        })
+        .collect();
+    crate::format::print_table(
+        &[
+            "NODE",
+            "ROLE",
+            "STATE",
+            "WG IP",
+            "ENDPOINT",
+            "HARDWARE",
+            "MAINTENANCE",
+            "ID",
+        ],
+        &rows,
+    );
+    Ok(())
+}
+
+pub async fn cmd_node_show(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    target: Option<&str>,
+) -> Result<()> {
+    let ctx = load_active_context(org)?;
+    let client = CluClient::connect(ctx, endpoint).await?;
     let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-    for n in nodes {
-        let reboot_flag = if n.cordoned {
-            "cordoned/rebooting"
-        } else if n.reboot_requested_at.is_some() {
-            "reboot-scheduled"
-        } else if n.reboot_required {
-            "reboot-required"
+    if nodes.is_empty() {
+        bail!("no nodes registered in cluster");
+    }
+    let node = match target {
+        Some(q) => nodes
+            .into_iter()
+            .find(|n| n.hostname == q || n.node_id.as_str() == q)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "node `{q}` not found (run `clu node list` to view nodes)"
+                )
+            })?,
+        None if nodes.len() == 1 => nodes.into_iter().next().unwrap(),
+        None => {
+            let names: Vec<String> =
+                nodes.iter().map(|n| n.hostname.clone()).collect();
+            bail!(
+                "multiple nodes exist ({}); specify a node: `clu node show \
+                 <hostname-or-id>`",
+                names.join(", ")
+            );
+        }
+    };
+
+    let now = chrono::Utc::now();
+    let caps = &node.capabilities;
+    println!("Node:          {} ({})", node.hostname, node.node_id);
+    println!(
+        "Role:          {}",
+        format!("{:?}", node.role).to_lowercase()
+    );
+    println!(
+        "State:         {}",
+        format!("{:?}", node.state).to_lowercase()
+    );
+    println!(
+        "Endpoint:      {}",
+        node.endpoint.as_deref().unwrap_or("none (overlay-only)")
+    );
+    println!("WireGuard IP:  {}", node.wireguard_ip);
+    println!("WireGuard Key: {}", node.wireguard_pubkey);
+    println!(
+        "OS:            {}",
+        if caps.os_pretty_name.is_empty() {
+            "unknown"
         } else {
-            "-"
-        };
+            &caps.os_pretty_name
+        }
+    );
+    println!(
+        "Kernel:        {}",
+        if caps.kernel_version.is_empty() {
+            "unknown"
+        } else {
+            &caps.kernel_version
+        }
+    );
+    println!(
+        "Kubernetes:    {}",
+        caps.k3s_version.as_deref().unwrap_or("not reported")
+    );
+    println!("Hardware:      {}", format_node_hw_detail(caps));
+    println!(
+        "Boot ID:       {}",
+        node.boot_id.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "Enrolled:      {} ({})",
+        crate::format::format_utc_ts(node.enrolled_at),
+        crate::format::format_relative_age(node.enrolled_at, now)
+    );
+    println!(
+        "Last Seen:     {} ({})",
+        crate::format::format_utc_ts(node.last_seen),
+        crate::format::format_relative_age(node.last_seen, now)
+    );
+    let maint = format_node_maintenance(&node);
+    if node.reboot_required_pkgs.is_empty() {
+        println!("Maintenance:   {maint}");
+    } else {
         println!(
-            "{:<16} {:<11} {:<9} {:<15} {:<18} {}",
-            n.hostname,
-            format!("{:?}", n.role).to_lowercase(),
-            format!("{:?}", n.state).to_lowercase(),
-            n.wireguard_ip,
-            reboot_flag,
-            n.node_id
+            "Maintenance:   {maint} (packages: {})",
+            node.reboot_required_pkgs.join(", ")
         );
     }
+    print_node_disks(&caps.disks);
     Ok(())
+}
+
+fn print_node_disks(disks: &[ucloud_core::DiskDevice]) {
+    if disks.is_empty() {
+        println!("Disks:         none reported");
+        return;
+    }
+    println!("\nDisks:");
+    let disk_rows: Vec<Vec<String>> = disks
+        .iter()
+        .map(|d| {
+            vec![
+                d.path.clone(),
+                crate::format::format_bytes_binary(d.size_bytes),
+                if d.rotational {
+                    "HDD".to_string()
+                } else {
+                    "SSD/NVMe".to_string()
+                },
+                if d.mounted {
+                    "yes".to_string()
+                } else {
+                    "no".to_string()
+                },
+            ]
+        })
+        .collect();
+    crate::format::print_table(
+        &["DEVICE", "SIZE", "TYPE", "MOUNTED"],
+        &disk_rows,
+    );
+}
+
+fn format_node_maintenance(n: &NodeRecord) -> String {
+    if n.cordoned {
+        "cordoned/rebooting".to_string()
+    } else if n.reboot_requested_at.is_some() {
+        "reboot-scheduled".to_string()
+    } else if n.reboot_required {
+        "reboot-required".to_string()
+    } else {
+        "-".to_string()
+    }
+}
+
+fn format_node_hw_summary(caps: &ucloud_core::NodeCapabilities) -> String {
+    if caps.cpu_cores == 0 && caps.memory_bytes == 0 {
+        return "-".to_string();
+    }
+    let mem = crate::format::format_bytes_binary(caps.memory_bytes);
+    if caps.gpu_count > 0 {
+        format!("{}c / {mem} / {} GPU", caps.cpu_cores, caps.gpu_count)
+    } else {
+        format!("{}c / {mem}", caps.cpu_cores)
+    }
+}
+
+fn format_node_hw_detail(caps: &ucloud_core::NodeCapabilities) -> String {
+    if caps.cpu_cores == 0 && caps.memory_bytes == 0 {
+        return "not yet reported".to_string();
+    }
+    let mem = crate::format::format_bytes_binary(caps.memory_bytes);
+    if caps.gpu_count > 0 {
+        format!("{} vCPU, {mem} RAM, {} GPU", caps.cpu_cores, caps.gpu_count)
+    } else {
+        format!("{} vCPU, {mem} RAM", caps.cpu_cores)
+    }
 }
 
 pub async fn cmd_node_reboot(
@@ -1260,7 +1537,10 @@ pub async fn cmd_maintenance_status(
     for lock in &st.active_locks {
         println!(
             "    - {} ({:?}, phase={:?}, acquired={})",
-            lock.hostname, lock.role, lock.phase, lock.acquired_at
+            lock.hostname,
+            lock.role,
+            lock.phase,
+            crate::format::format_utc_ts(lock.acquired_at)
         );
     }
     println!(
@@ -1421,18 +1701,37 @@ pub async fn cmd_cert_list(
 ) -> Result<()> {
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    let certs: Vec<IssuedCertRecord> = client.get_json("/v1/certs").await?;
-    for c in certs {
-        let st = if c.revoked_at.is_some() {
-            "REVOKED"
-        } else {
-            "active"
-        };
-        println!(
-            "{:<26} {:<14} {:<8} {}",
-            c.subject_cn, c.owner_username, st, c.serial_hex
-        );
+    let mut certs: Vec<IssuedCertRecord> =
+        client.get_json("/v1/certs").await?;
+    if certs.is_empty() {
+        println!("No certificates issued.");
+        return Ok(());
     }
+    certs.sort_by_key(|a| std::cmp::Reverse(a.issued_at));
+    let now = chrono::Utc::now();
+    let rows: Vec<Vec<String>> = certs
+        .into_iter()
+        .map(|c| {
+            let st = if c.revoked_at.is_some() {
+                "REVOKED"
+            } else if now >= c.expires_at {
+                "EXPIRED"
+            } else {
+                "active"
+            };
+            vec![
+                c.subject_cn,
+                c.owner_username,
+                st.to_string(),
+                crate::format::format_remaining(c.expires_at, now),
+                c.serial_hex,
+            ]
+        })
+        .collect();
+    crate::format::print_table(
+        &["COMMON NAME", "OWNER", "STATE", "EXPIRES", "SERIAL"],
+        &rows,
+    );
     Ok(())
 }
 

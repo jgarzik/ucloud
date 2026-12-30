@@ -673,9 +673,48 @@ fn verify_maintenance_cli(admin_cfg: &Path, endpoint: &str) {
     );
     let nodes = run_clu(admin_cfg, &["--endpoint", endpoint, "node", "list"]);
     assert_ok(&nodes, "clu node list");
-    assert!(
-        String::from_utf8_lossy(&nodes.stdout).contains("reboot-scheduled")
+    let nodes_text = String::from_utf8_lossy(&nodes.stdout);
+    assert!(nodes_text.contains("NODE") && nodes_text.contains("ENDPOINT"));
+    assert!(nodes_text.contains("reboot-scheduled"));
+
+    let node_show = run_clu(
+        admin_cfg,
+        &["--endpoint", endpoint, "node", "show", "node1"],
     );
+    assert_ok(&node_show, "clu node show node1");
+    let node_show_text = String::from_utf8_lossy(&node_show.stdout);
+    assert!(node_show_text.contains("Node:          node1"));
+    assert!(node_show_text.contains("Endpoint:"));
+    assert!(node_show_text.contains("Hardware:"));
+
+    let user_show =
+        run_clu(admin_cfg, &["--endpoint", endpoint, "user", "show"]);
+    assert_ok(&user_show, "clu user show");
+    let user_show_text = String::from_utf8_lossy(&user_show.stdout);
+    assert!(user_show_text.contains("Principal:    alice"));
+    assert!(user_show_text.contains("standing: developer"));
+
+    let user_ls = run_clu(admin_cfg, &["--endpoint", endpoint, "user", "ls"]);
+    assert_ok(&user_ls, "clu user ls");
+    assert!(String::from_utf8_lossy(&user_ls.stdout).contains("USER"));
+
+    let cert_ls = run_clu(admin_cfg, &["--endpoint", endpoint, "cert", "ls"]);
+    assert_ok(&cert_ls, "clu cert ls");
+    assert!(String::from_utf8_lossy(&cert_ls.stdout).contains("EXPIRES"));
+
+    let wg_ls = run_clu(admin_cfg, &["--endpoint", endpoint, "wg", "ls"]);
+    assert_ok(&wg_ls, "clu wg ls");
+    assert!(String::from_utf8_lossy(&wg_ls.stdout).contains("DEVICE"));
+
+    let cl_status =
+        run_clu(admin_cfg, &["--endpoint", endpoint, "cluster", "status"]);
+    assert_ok(&cl_status, "clu cluster status");
+    assert!(String::from_utf8_lossy(&cl_status.stdout).contains("HA Mode:"));
+
+    let manifest_show = run_clu(admin_cfg, &["manifest", "show"]);
+    assert_ok(&manifest_show, "clu manifest show");
+    assert!(String::from_utf8_lossy(&manifest_show.stdout)
+        .contains("Global Manifest VERIFIED"));
 
     assert_ok(
         &run_clu_sudo(admin_cfg, endpoint, &["maintenance", "resume"]),
