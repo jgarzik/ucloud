@@ -1,7 +1,6 @@
 # Ulti-cloud roadmap
 
-Upcoming milestones beyond the zero-to-one Cluster 0, two-stage local-Ansible
-bootstrap, HA Raft/k3s controllers, PKI, WireGuard PSKs, and `clu` foundation:
+Open milestones and planned phases.
 
 ## Phase 2: Shared storage and cluster services
 
@@ -18,8 +17,11 @@ bootstrap, HA Raft/k3s controllers, PKI, WireGuard PSKs, and `clu` foundation:
 - Cluster-wide user workload commands in `clu` abstracting Kubernetes
   complexity (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
   `clu df`, `clu ulimit`, `clu service`).
-- Automated `k3s` version upgrades extending the built-in OS reboot
-  coordinator (`clu maintenance`) within policy windows.
+- Kubernetes `exec` credential plugin (`clu kube-credential`) so bare
+  `kubectl` dynamically honors active per-terminal `clu sudo` leases without
+  modifying `~/.kube/config`.
+- Automated `k3s` version upgrades extending the OS reboot coordinator
+  (`clu maintenance`) within policy windows.
 
 ## Phase 4: Federation and ecosystem expansion
 

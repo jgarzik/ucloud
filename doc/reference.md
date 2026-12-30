@@ -1,0 +1,120 @@
+# Ulti-cloud reference
+
+Configuration schema, firewall port isolation matrix, CLI command summary,
+and host troubleshooting commands.
+
+## Configuration (`ucloud.toml`)
+
+Omit `[node0]` and `[network]` in a minimal preseed (`org_name` and
+`admin_username` only) to auto-allocate disjoint private CIDRs and defer
+Node 0's address until `clu bootstrap`:
+
+```toml
+org_name = "acme"
+org_domain = "acme.ucloud"
+admin_username = "alice"
+deploy_cert_manager = true
+
+[node0]
+hostname = "node1"
+endpoint = "203.0.113.10"
+ssh_user = "ubuntu"
+keep_breakglass_ssh = true
+delivery = "cloud-init"
+host_os = "ubuntu2404-lts"
+
+[network]
+wireguard_cidr = "10.90.0.0/16"
+wireguard_port = 51820
+pod_cidr = "10.91.0.0/16"
+service_cidr = "10.92.0.0/16"
+api_port = 8443
+expose_external_api = true
+expose_public_ingress = false
+
+[pki]
+root_ca_ttl_days = 3650
+intermediate_ca_ttl_days = 1095
+user_cert_ttl_days = 7
+node_cert_ttl_days = 30
+service_cert_ttl_days = 14
+# Optional Shamir quorum (omit to use Argon2id passphrase):
+# shamir_threshold = 2
+# shamir_shares = 3
+
+[maintenance]
+unattended_upgrades = true
+auto_reboot = true
+window_utc = "03:00-05:00"
+max_concurrent_nodes = 1
+
+[storage]
+phase1_local_path = true
+distributed_block_engine = "longhorn"
+object_storage_engine = "garage"
+auto_enable_distributed_min_nodes = 2
+
+[user_quotas]
+cpu_requests = "4"
+cpu_limits = "8"
+memory_requests = "8Gi"
+memory_limits = "16Gi"
+max_pods = 32
+```
+
+## Firewall and network isolation
+
+Every node runs a persistent deny-by-default `nftables` ruleset
+(`ucloud-nftables.service`, `table inet ucloud`) dynamically reconciled by
+`clud` from the signed Global Manifest:
+
+| Zone / interface | Permitted inbound traffic | Notes |
+| --- | --- | --- |
+| Public / LAN | `51820/udp` (WireGuard), optional `8443/tcp` (`ucloud-ctl`), optional `80`/`443/tcp` ingress, optional rate-limited `22/tcp` | `22/tcp` dropped cluster-wide when SSH is sealed |
+| Controller `wg0` | `2479`/`2480/tcp` (`ucloud-etcd`), `2379`/`2380/tcp` (`k3s` etcd) | Restricted to controller `wg0` IPs; Raft peers enforce `--peer-cert-allowed-cn=ucloud-etcd-peer` |
+| Cluster-node `wg0` | `10250/tcp` (kubelet), `8472/udp` (Flannel VXLAN) | Restricted to registered cluster node `wg0` IPs |
+| Workstation `wg0` | `6443/tcp` (`k3s` API), `8443/tcp` (`ucloud-ctl`), `80`/`443/tcp`, ICMP ping | `/acme/*` rejected `403` for workstations |
+| Pods (`cni0`, `flannel.1`) | `53` (DNS), `6443`, `8443`, `80`/`443`, authenticated `10250/tcp` (kubelet for `metrics-server`) | Host SSH, etcd, and IPv4/IPv6 IMDS (`169.254.169.254`, `fd00:ec2::254`) dropped |
+
+## CLI command summary
+
+Common aliases: `ls` works for every `list` command; `inspect` works for
+`node`/`user`/`context show`; `show` works for `manifest inspect`.
+
+| Domain | Commands |
+| --- | --- |
+| Setup & contexts | `clu init`, `clu bootstrap`, `clu enroll`, `clu context list\|show\|use\|delete` |
+| Cluster & status | `clu status` (`clu cluster status`), `clu whoami`, `clu cluster enable-ha\|seal\|unseal` |
+| Elevation (`ZSP`) | `clu sudo [cmd]`, `clu sudo -v\|-k\|-s`, `clu sudo enroll\|status\|drop` |
+| Inventory | `clu node list\|show\|add\|reboot\|revoke`, `clu user list\|show\|add\|invite\|revoke` |
+| Networking & k8s | `clu wg up\|down\|status\|config\|list\|revoke`, `clu kubeconfig` |
+| Certificates | `clu cert issue\|renew\|list\|revoke` |
+| Maintenance | `clu maintenance status\|pause\|resume` |
+| Trust & recovery | `clu manifest inspect\|sync`, `clu recovery verify\|restore\|admin-cert\|cleanup` |
+
+## Host daemons and troubleshooting
+
+- **Inspect controller daemons:**
+  ```bash
+  systemctl status ucloud-nftables wg-quick@wg0 ucloud-etcd ucloud-ctl k3s clud
+  ```
+- **Inspect `ucloud-etcd` Raft members:**
+  ```bash
+  sudo etcdctl --endpoints=https://127.0.0.1:2479 \
+    --cacert=/var/lib/ucloud/ctl/ca.crt \
+    --cert=/var/lib/ucloud/ctl/etcd-client.crt \
+    --key=/var/lib/ucloud/ctl/etcd-client.key member list
+  ```
+- **Inspect WireGuard mesh and PSKs:** `sudo wg show wg0`
+- **Inspect firewall rules and IMDS drops:** `sudo nft list table inet ucloud`
+- **Verify signed Global Manifest:** `clu manifest inspect`
+- **Automatic certificate rotation:** `clud` rotates node mTLS certs at half
+  TTL (`POST /v1/nodes/{id}/renew`), and `ucloud-ctl` rotates its TLS server
+  cert and hot-reloads `TlsAcceptor` without restarting.
+- **Internal ACME (`cert-manager`):** `ClusterIssuer/ucloud-ca` targets
+  `ucloud-ctl-acme.cert-manager.svc.cluster.local:8443` with RFC 8555 EAB
+  (`Secret/ucloud-acme-eab` in `cert-manager`) and single-use nonces.
+- **Back up Cluster 0 state:** Snapshot `ucloud-etcd` with `etcdctl` using the
+  mTLS certs in `/var/lib/ucloud/ctl/` alongside `manifest.json`. Keep your
+  24-word recovery phrase (or Shamir shares) and
+  `recovery-kit.ucloud-recovery.json` offline and independent of Cluster 0.
