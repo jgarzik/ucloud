@@ -168,19 +168,19 @@ Cluster 0 remains in `single-node` mode as workers join. Elevate once via
 ### SSH push via local Ansible
 
 ```bash
-clu sudo clu node add worker-1 \
-  --role worker \
-  --node-endpoint 203.0.113.11:51820 \
-  --ssh ubuntu@203.0.113.11 \
-  --stage-bins ./target/release
+clu sudo clu node add --ssh ubuntu@203.0.113.11
 ```
+
+Hostnames (`worker-1`, `worker-2`, ...) and WireGuard endpoints are
+auto-inferred from `--ssh` (pass an explicit hostname or `--node-endpoint`
+only when overriding).
 
 ### Pull join (NATted edge nodes or cloud-init VMs)
 
 Omit `--ssh` to emit `cloud-init.yaml`, `join.sh`, and `join-bundle.json`:
 
 ```bash
-clu sudo clu node add pi-edge-1 --role worker --out-dir ./pi-edge-1
+clu sudo clu node add pi-edge-1 --out-dir ./pi-edge-1
 ```
 
 Each worker generates local WireGuard, P-384, and ML-KEM-1024 keys, joins

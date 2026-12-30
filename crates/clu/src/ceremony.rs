@@ -1036,6 +1036,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
              enable-ha` before adding controller nodes"
         );
     }
+    ssh_check_reachable(&opts.ssh)?;
 
     let root_kp = unlock_org_root(
         &org_root.recovery_kit,
@@ -1546,7 +1547,7 @@ fn resolve_controller_endpoint(
     (ext_host, wg_endpoint)
 }
 
-fn extract_ssh_host(target: &str) -> String {
+pub(crate) fn extract_ssh_host(target: &str) -> String {
     let host = target.rsplit_once('@').map_or(target, |(_, h)| h);
     host.trim().to_string()
 }

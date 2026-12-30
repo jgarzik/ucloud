@@ -97,7 +97,7 @@ clu node show
 
 clu sudo
 clu user add bob --role developer
-clu node add worker-1 --ssh ubuntu@203.0.113.20
+clu node add --ssh ubuntu@203.0.113.20
 clu sudo -k
 ```
 

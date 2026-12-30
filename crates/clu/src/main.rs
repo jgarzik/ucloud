@@ -563,19 +563,20 @@ enum WgCmd {
 
 #[derive(Subcommand)]
 enum NodeCmd {
-    /// Register a new node and emit cloud-init / join script (or push via SSH).
+    /// Register a new node and join via SSH (or emit pull-join artifacts).
     Add {
-        hostname: String,
+        /// Optional node hostname (auto-assigns `worker-1`, `worker-2`, ... or `node2`, ...).
+        hostname: Option<String>,
         #[arg(long, value_enum, default_value_t = CliNodeRole::Worker)]
         role: CliNodeRole,
-        /// Optional static WireGuard endpoint (ip:port) for this node.
+        /// Optional WireGuard endpoint (`host` or `host:port`; auto-inferred from `--ssh`, or `none` for NAT-only).
         #[arg(long)]
         node_endpoint: Option<String>,
         #[arg(long)]
         keep_breakglass_ssh: bool,
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        /// Optional SSH target (e.g. ubuntu@192.168.77.11) to push immediately.
+        /// SSH target (e.g. `ubuntu@203.0.113.11`) to join immediately.
         #[arg(long)]
         ssh: Option<String>,
         #[arg(long, default_value_t = 22)]

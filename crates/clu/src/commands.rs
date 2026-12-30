@@ -1140,7 +1140,7 @@ pub fn cmd_whoami(org: Option<&str>) -> Result<()> {
 pub struct NodeAddOpts {
     pub org: Option<String>,
     pub endpoint: Option<String>,
-    pub hostname: String,
+    pub hostname: Option<String>,
     pub role: NodeRole,
     pub node_endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
@@ -1156,6 +1156,16 @@ pub struct NodeAddOpts {
 }
 
 pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+    let ctx = load_active_context(opts.org.as_deref())?;
+    let wg_port = manifest_wg_port(&ctx.manifest);
+    let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;
+    let hostname = if let Some(h) = opts.hostname {
+        h
+    } else {
+        let existing: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+        resolve_next_node_hostname(opts.role, &existing)
+    };
+
     if opts.role == NodeRole::Controller {
         let Some(target) = opts.ssh_target else {
             bail!(
@@ -1163,16 +1173,17 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
                  the Stage 2 CSR ceremony"
             );
         };
+        let ssh = SshTarget {
+            target,
+            port: opts.ssh_port,
+            ssh_key: opts.ssh_key,
+        };
         return cmd_node_add_controller(ControllerAddOpts {
             org: opts.org,
             endpoint: opts.endpoint,
-            hostname: opts.hostname,
+            hostname,
             node_endpoint: opts.node_endpoint,
-            ssh: SshTarget {
-                target,
-                port: opts.ssh_port,
-                ssh_key: opts.ssh_key,
-            },
+            ssh,
             stage_bins: opts.stage_bins_dir,
             kit: opts.kit,
             passphrase: opts.passphrase,
@@ -1181,15 +1192,27 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         .await;
     }
 
-    let ctx = load_active_context(opts.org.as_deref())?;
-    let client = CluClient::connect(ctx, opts.endpoint).await?;
+    let ssh = opts.ssh_target.as_ref().map(|target| SshTarget {
+        target: target.clone(),
+        port: opts.ssh_port,
+        ssh_key: opts.ssh_key.clone(),
+    });
+    if let Some(ssh_ref) = &ssh {
+        crate::ansible::ssh_check_reachable(ssh_ref)?;
+    }
+
+    let worker_endpoint = resolve_worker_endpoint(
+        opts.node_endpoint.as_deref(),
+        opts.ssh_target.as_deref(),
+        wg_port,
+    );
     let resp: CreateNodeResponse = client
         .post_json(
             "/v1/nodes",
             &CreateNodeRequest {
-                hostname: opts.hostname.clone(),
+                hostname: hostname.clone(),
                 role: opts.role,
-                endpoint: opts.node_endpoint,
+                endpoint: worker_endpoint,
                 keep_breakglass_ssh: opts.keep_breakglass_ssh,
             },
         )
@@ -1198,66 +1221,150 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     let src = BinarySource {
         base_url: opts.binary_base_url,
     };
-    let out_dir = opts.out_dir.unwrap_or_else(|| {
-        PathBuf::from(format!("ucloud-node-{}", opts.hostname))
-    });
-    std::fs::create_dir_all(&out_dir)?;
-
-    write_mode(
-        &out_dir.join("join-bundle.json"),
-        &serde_json::to_string_pretty(&resp.join_bundle)?,
-        0o600,
-    )?;
-    write_mode(
-        &out_dir.join("cloud-init.yaml"),
-        &emit_node_join_cloud_init(&resp.join_bundle, &src)?,
-        0o600,
-    )?;
     let join_script = emit_node_join_script(&resp.join_bundle, &src)?;
-    write_mode(&out_dir.join("join.sh"), &join_script, 0o700)?;
+
+    // Only write join artifacts to disk for pull-join mode (no `--ssh`) or
+    // when `--out-dir` is explicitly requested, avoiding stray local files.
+    if ssh.is_none() || opts.out_dir.is_some() {
+        let out_dir = opts.out_dir.unwrap_or_else(|| {
+            PathBuf::from(format!("ucloud-node-{hostname}"))
+        });
+        std::fs::create_dir_all(&out_dir)?;
+        write_mode(
+            &out_dir.join("join-bundle.json"),
+            &serde_json::to_string_pretty(&resp.join_bundle)?,
+            0o600,
+        )?;
+        write_mode(
+            &out_dir.join("cloud-init.yaml"),
+            &emit_node_join_cloud_init(&resp.join_bundle, &src)?,
+            0o600,
+        )?;
+        write_mode(&out_dir.join("join.sh"), &join_script, 0o700)?;
+        println!("Join artifacts written to {}", out_dir.display());
+    }
 
     println!(
-        "Created worker `{}` ({}, wg_ip={})",
-        opts.hostname, resp.node_id, resp.join_bundle.assigned_wg_ip
+        "Created worker `{hostname}` ({}, wg_ip={})",
+        resp.node_id, resp.join_bundle.assigned_wg_ip
     );
-    println!("Join artifacts written to {}", out_dir.display());
 
-    if let Some(ssh_target) = &opts.ssh_target {
-        let ssh = SshTarget {
-            target: ssh_target.clone(),
-            port: opts.ssh_port,
-            ssh_key: opts.ssh_key.clone(),
-        };
-        // When `--binary-base-url` is specified without explicit `--stage-bins`,
-        // always run the pull-join script so cross-architecture downloads are
-        // never silently overridden by a local workstation `clud` binary.
-        let use_local_bins =
-            opts.stage_bins_dir.is_some() || src.base_url.is_none();
-        if use_local_bins {
-            if let Ok(bins_dir) = resolve_stage_bins_dir(
-                opts.stage_bins_dir.as_deref(),
-                &["clud"],
-            ) {
-                run_stage2_worker(&ssh, &bins_dir, &resp.join_bundle)?;
-            } else {
-                run_remote_script(
-                    ssh_target,
-                    opts.ssh_port,
-                    opts.ssh_key.as_deref(),
-                    &join_script,
-                )?;
-            }
-        } else {
-            run_remote_script(
-                ssh_target,
-                opts.ssh_port,
-                opts.ssh_key.as_deref(),
-                &join_script,
-            )?;
-        }
-        println!("Worker `{}` joined over SSH.", opts.hostname);
+    if let Some(ssh) = ssh {
+        push_worker_over_ssh(
+            &ssh,
+            opts.stage_bins_dir.as_deref(),
+            src.base_url.is_some(),
+            &resp.join_bundle,
+            &join_script,
+        )?;
+        println!("Worker `{hostname}` joined over SSH.");
     }
     Ok(())
+}
+
+fn push_worker_over_ssh(
+    ssh: &SshTarget,
+    stage_bins_dir: Option<&Path>,
+    has_binary_base_url: bool,
+    join_bundle: &ucloud_bundle::NodeJoinBundle,
+    join_script: &str,
+) -> Result<()> {
+    // When `--binary-base-url` is specified without explicit `--stage-bins`,
+    // always run the pull-join script so cross-architecture downloads are
+    // never silently overridden by a local workstation `clud` binary.
+    let use_local_bins = stage_bins_dir.is_some() || !has_binary_base_url;
+    if use_local_bins {
+        if let Ok(bins_dir) = resolve_stage_bins_dir(stage_bins_dir, &["clud"])
+        {
+            return run_stage2_worker(ssh, &bins_dir, join_bundle);
+        }
+    }
+    run_remote_script(
+        &ssh.target,
+        ssh.port,
+        ssh.ssh_key.as_deref(),
+        join_script,
+    )
+}
+
+fn manifest_wg_port(manifest: &GlobalManifest) -> u16 {
+    for peer in &manifest.bootstrap_cache.wireguard_peers {
+        if let Some(ep) = &peer.endpoint {
+            if let Some((_, raw_port)) = ep.rsplit_once(':') {
+                if let Ok(port) = raw_port.parse::<u16>() {
+                    return port;
+                }
+            }
+        }
+    }
+    51820
+}
+
+fn resolve_next_node_hostname(
+    role: NodeRole,
+    existing: &[NodeRecord],
+) -> String {
+    let used: BTreeSet<&str> =
+        existing.iter().map(|n| n.hostname.as_str()).collect();
+    match role {
+        NodeRole::Worker => {
+            for idx in 1u32.. {
+                let candidate = format!("worker-{idx}");
+                if !used.contains(candidate.as_str()) {
+                    return candidate;
+                }
+            }
+            "worker-1".to_string()
+        }
+        NodeRole::Controller => {
+            for idx in 2u32.. {
+                let candidate = format!("node{idx}");
+                if !used.contains(candidate.as_str()) {
+                    return candidate;
+                }
+            }
+            "node2".to_string()
+        }
+    }
+}
+
+fn resolve_worker_endpoint(
+    explicit: Option<&str>,
+    ssh_target: Option<&str>,
+    wg_port: u16,
+) -> Option<String> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(ensure_endpoint_port(trimmed, wg_port));
+    }
+    let ssh = ssh_target?;
+    let host = crate::ceremony::extract_ssh_host(ssh);
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    if host.is_empty() || is_loopback {
+        None
+    } else {
+        Some(ensure_endpoint_port(&host, wg_port))
+    }
+}
+
+fn ensure_endpoint_port(raw: &str, wg_port: u16) -> String {
+    if let Some(rest) = raw.strip_prefix('[') {
+        if rest.contains("]:") {
+            return raw.to_string();
+        }
+        return format!("{raw}:{wg_port}");
+    }
+    if raw.contains(':') {
+        raw.to_string()
+    } else {
+        format!("{raw}:{wg_port}")
+    }
 }
 
 pub async fn cmd_node_list(
@@ -2370,5 +2477,67 @@ mod tests {
         let err = apply_preseed_network_policy(partial, &mut cfg_partial)
             .unwrap_err();
         assert!(err.to_string().contains("partial CIDR configuration"));
+    }
+
+    #[test]
+    fn worker_add_infers_hostname_and_endpoint_from_ssh() {
+        assert_eq!(
+            resolve_worker_endpoint(None, Some("ubuntu@203.0.113.20"), 51820),
+            Some("203.0.113.20:51820".to_string())
+        );
+        assert_eq!(
+            resolve_worker_endpoint(None, Some("ubuntu@127.0.0.1"), 51820),
+            None
+        );
+        assert_eq!(
+            resolve_worker_endpoint(
+                Some("203.0.113.21"),
+                Some("ubuntu@127.0.0.1"),
+                51821
+            ),
+            Some("203.0.113.21:51821".to_string())
+        );
+        assert_eq!(
+            resolve_worker_endpoint(
+                Some("none"),
+                Some("ubuntu@203.0.113.20"),
+                51820
+            ),
+            None
+        );
+        assert_eq!(resolve_worker_endpoint(None, None, 51820), None);
+
+        let now = chrono::Utc::now();
+        let make = |name: &str, role: NodeRole| NodeRecord {
+            node_id: ucloud_core::NodeId::new(),
+            cluster_id: ucloud_core::ClusterId::new(),
+            hostname: name.to_string(),
+            role,
+            state: ucloud_core::NodeState::Ready,
+            wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_pubkey: String::new(),
+            endpoint: None,
+            capabilities: ucloud_core::NodeCapabilities::default(),
+            enrolled_at: now,
+            last_seen: now,
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
+        };
+        let nodes = vec![
+            make("node1", NodeRole::Controller),
+            make("worker-1", NodeRole::Worker),
+        ];
+        assert_eq!(
+            resolve_next_node_hostname(NodeRole::Worker, &nodes),
+            "worker-2"
+        );
+        assert_eq!(
+            resolve_next_node_hostname(NodeRole::Controller, &nodes),
+            "node2"
+        );
     }
 }
