@@ -476,6 +476,72 @@ async fn revoke_lease_with_fallback(
     }
 }
 
+/// Elevates privileges for the current terminal session (no extra subshell),
+/// caching the short-lived lease (`5m` default) in verified `tmpfs` bound to
+/// this TTY and session leader so subsequent `clu` and `clu sudo <cmd>`
+/// invocations run elevated without re-prompting until expiry or `clu sudo -k`.
+pub async fn cmd_sudo_elevate(opts: SudoOpts) -> Result<()> {
+    let requested_ttl = match &opts.ttl {
+        Some(raw) => Some(parse_duration_secs(raw)?),
+        None => None,
+    };
+    let ttl_secs = requested_ttl.unwrap_or(DEFAULT_ELEVATION_CMD_TTL_SECS);
+    let ctx = load_active_context(opts.org.as_deref())?;
+    let org_name = ctx.meta.org_name.clone();
+    let username = ctx.meta.username.clone();
+    let effective_ep = opts
+        .endpoint
+        .clone()
+        .or_else(|| ctx.meta.endpoint_override.clone());
+
+    let binding = SessionBinding::capture_current().ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot cache elevation lease without an interactive terminal; \
+             pass a command directly (e.g. `clu sudo -- <cmd>`)"
+        )
+    })?;
+    let cache_root =
+        verified_tmpfs_cache_root(binding.uid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot cache elevation lease without a verified tmpfs mount \
+                 (`$XDG_RUNTIME_DIR` or `/dev/shm`); pass a command directly \
+                 (e.g. `clu sudo -- <cmd>`)"
+            )
+        })?;
+
+    let standing_client =
+        CluClient::connect_standing(ctx, opts.endpoint.clone()).await?;
+    sweep_and_revoke_dead_sessions(&standing_client, &org_name).await;
+
+    let (slot, reused) = ensure_cached_session_slot(
+        &standing_client,
+        &opts,
+        &cache_root,
+        &binding,
+        &org_name,
+        &username,
+        effective_ep,
+        requested_ttl,
+        ttl_secs,
+    )
+    .await?;
+
+    let exp_hhmmss = slot.meta.expires_at.format("%H:%M:%S UTC");
+    if reused {
+        let rem = (slot.meta.expires_at - chrono::Utc::now())
+            .num_seconds()
+            .max(0);
+        println!(
+            "[clu sudo] Already elevated as `{}` until {exp_hhmmss} \
+             ({}m {:02}s remaining; run `clu sudo -k` to drop early).",
+            slot.meta.role,
+            rem / 60,
+            rem % 60
+        );
+    }
+    Ok(())
+}
+
 /// Runs a command under a short-lived elevated lease (`5m` default).
 ///
 /// For interactive terminal sessions with a verified `tmpfs` mount, caches the
@@ -614,6 +680,39 @@ async fn exec_with_session_cache(
     ttl_secs: u64,
     command: &[String],
 ) -> Result<i32> {
+    let (slot, _) = ensure_cached_session_slot(
+        standing_client,
+        opts,
+        cache_root,
+        binding,
+        org_name,
+        username,
+        effective_ep,
+        requested_ttl,
+        ttl_secs,
+    )
+    .await?;
+    run_cmd_with_cached_slot(
+        standing_client,
+        &slot,
+        opts.endpoint.as_deref(),
+        command,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_cached_session_slot(
+    standing_client: &CluClient,
+    opts: &SudoOpts,
+    cache_root: &Path,
+    binding: &SessionBinding,
+    org_name: &str,
+    username: &str,
+    effective_ep: Option<String>,
+    requested_ttl: Option<u64>,
+    ttl_secs: u64,
+) -> Result<(CachedLeaseSlot, bool)> {
     if let Some(slot) = load_matching_slot(
         cache_root,
         binding,
@@ -632,13 +731,7 @@ async fn exec_with_session_cache(
 
         if ttl_ok && role_ok && factor_ok {
             if verify_cached_slot_live(standing_client, &slot).await {
-                return run_cmd_with_cached_slot(
-                    standing_client,
-                    &slot,
-                    opts.endpoint.as_deref(),
-                    command,
-                )
-                .await;
+                return Ok((slot, true));
             }
             wipe_cache_slot_dir(&slot.dir);
         } else {
@@ -700,13 +793,7 @@ async fn exec_with_session_cache(
         );
     }
 
-    run_cmd_with_cached_slot(
-        standing_client,
-        &slot,
-        opts.endpoint.as_deref(),
-        command,
-    )
-    .await
+    Ok((slot, false))
 }
 
 async fn verify_cached_slot_live(

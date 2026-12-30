@@ -214,6 +214,15 @@ struct SudoArgs {
     #[arg(short = 'k', long = "drop")]
     drop_lease: bool,
 
+    /// Elevate/prime this terminal's short-lived `tmpfs` lease without
+    /// running a command or spawning a subshell (`clu sudo -v` or bare `clu sudo`).
+    #[arg(short = 'v', long = "validate")]
+    validate: bool,
+
+    /// Explicitly launch an isolated elevated subshell (`clu sudo -s` or `clu sudo shell`).
+    #[arg(short = 's', long = "shell")]
+    shell: bool,
+
     /// Target elevated role (`org-admin` or `cluster-admin`).
     #[arg(long, value_enum)]
     role: Option<CliElevationRole>,
@@ -819,8 +828,11 @@ async fn dispatch_sudo(
                 passphrase_fd: args.elevation_passphrase_fd,
                 no_cache: args.no_cache,
             };
-            if args.command.is_empty() {
+            if args.shell {
                 sudo::cmd_sudo_shell(opts).await
+            } else if args.validate || args.command.is_empty() {
+                sudo::cmd_sudo_elevate(opts).await?;
+                Ok(0)
             } else {
                 sudo::cmd_sudo_exec(opts, &args.command).await
             }

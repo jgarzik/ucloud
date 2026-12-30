@@ -14,6 +14,9 @@ pub struct CluClient {
     last_endpoint: std::sync::Mutex<Option<String>>,
     /// Optional ephemeral elevated cert/key override (`clu sudo`).
     elevation_creds: Option<(String, String)>,
+    /// Path of the `tmpfs` cache slot if `elevation_creds` came from the
+    /// per-terminal cache (auto-scrubbed if the server rejects it with 401).
+    cached_slot_dir: Option<std::path::PathBuf>,
 }
 
 impl Drop for CluClient {
@@ -31,14 +34,27 @@ impl CluClient {
         ctx: LoadedContext,
         endpoint_override: Option<String>,
     ) -> Result<Self> {
-        let elevation_creds = load_env_elevation_creds(&ctx.meta.org_name);
         let ep_override =
             endpoint_override.or_else(|| ctx.meta.endpoint_override.clone());
+        let (elevation_creds, cached_slot_dir) = if let Some(env_creds) =
+            load_env_elevation_creds(&ctx.meta.org_name)
+        {
+            (Some(env_creds), None)
+        } else if let Some((creds, dir)) = load_cached_elevation_creds(
+            &ctx.meta.org_name,
+            &ctx.meta.username,
+            ep_override.as_deref(),
+        ) {
+            (Some(creds), Some(dir))
+        } else {
+            (None, None)
+        };
         let mut client = Self {
             ctx,
             endpoint_override: ep_override,
             last_endpoint: std::sync::Mutex::new(None),
             elevation_creds,
+            cached_slot_dir,
         };
         if client.elevation_creds.is_none() && client.ctx.needs_auto_renewal()
         {
@@ -48,7 +64,8 @@ impl CluClient {
     }
 
     /// Connects strictly using the standing (non-elevated) mTLS identity,
-    /// ignoring any ambient `UCLOUD_ELEVATION_*` environment variables.
+    /// ignoring any ambient `UCLOUD_ELEVATION_*` environment variables and
+    /// per-terminal `clu sudo` cache slots.
     pub async fn connect_standing(
         ctx: LoadedContext,
         endpoint_override: Option<String>,
@@ -60,6 +77,7 @@ impl CluClient {
             endpoint_override: ep_override,
             last_endpoint: std::sync::Mutex::new(None),
             elevation_creds: None,
+            cached_slot_dir: None,
         };
         if client.ctx.needs_auto_renewal() {
             let _ = client.renew_self_cert().await;
@@ -153,6 +171,7 @@ impl CluClient {
                 self.last_successful_endpoint(),
             ),
             elevation_creds: Some((cert_chain_pem, key_pem)),
+            cached_slot_dir: None,
         }
     }
 
@@ -207,14 +226,39 @@ impl CluClient {
         &self,
         path: &str,
     ) -> Result<T> {
-        let http = self.http_client()?;
+        match self.get_json_with_http(&self.http_client()?, path).await {
+            Ok(val) => Ok(val),
+            Err((true, _)) if self.cached_slot_dir.is_some() => {
+                // Cached terminal lease was revoked or expired server-side:
+                // scrub the stale slot and transparently fall back to
+                // standing credentials for read-only GETs.
+                if let Some(dir) = &self.cached_slot_dir {
+                    crate::sudo_cache::wipe_cache_slot_dir(dir);
+                }
+                let standing_http = self.standing_http_client()?;
+                self.get_json_with_http(&standing_http, path)
+                    .await
+                    .map_err(|(_, e)| e)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    async fn get_json_with_http<T: DeserializeOwned>(
+        &self,
+        http: &reqwest::Client,
+        path: &str,
+    ) -> std::result::Result<T, (bool, anyhow::Error)> {
         let mut last_err = String::new();
         for ep in self.endpoints() {
             let url = format!("{ep}{path}");
             match http.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     self.record_endpoint(&ep);
-                    return Ok(resp.json::<T>().await?);
+                    return resp
+                        .json::<T>()
+                        .await
+                        .map_err(|e| (false, e.into()));
                 }
                 Ok(resp) if is_failover_status(resp.status()) => {
                     let status = resp.status();
@@ -223,15 +267,22 @@ impl CluClient {
                 }
                 Ok(resp) => {
                     let status = resp.status();
+                    let unauth = status == reqwest::StatusCode::UNAUTHORIZED;
                     let body = resp.text().await.unwrap_or_default();
-                    bail!("{url} returned {status}: {body}");
+                    return Err((
+                        unauth,
+                        anyhow::anyhow!("{url} returned {status}: {body}"),
+                    ));
                 }
                 Err(err) => {
                     last_err = format!("{url}: {err}");
                 }
             }
         }
-        bail!("all Cluster 0 endpoints unreachable: {last_err}");
+        Err((
+            false,
+            anyhow::anyhow!("all Cluster 0 endpoints unreachable: {last_err}"),
+        ))
     }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -255,6 +306,11 @@ impl CluClient {
                 }
                 Ok(resp) => {
                     let status = resp.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        if let Some(dir) = &self.cached_slot_dir {
+                            crate::sudo_cache::wipe_cache_slot_dir(dir);
+                        }
+                    }
                     let text = resp.text().await.unwrap_or_default();
                     bail!("{url} returned {status}: {text}");
                 }
@@ -326,6 +382,11 @@ impl CluClient {
                 }
                 Ok(resp) => {
                     let status = resp.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        if let Some(dir) = &self.cached_slot_dir {
+                            crate::sudo_cache::wipe_cache_slot_dir(dir);
+                        }
+                    }
                     let text = resp.text().await.unwrap_or_default();
                     bail!("{url} returned {status}: {text}");
                 }
@@ -349,6 +410,15 @@ impl CluClient {
         Ok(cert)
     }
 
+    fn standing_http_client(&self) -> Result<reqwest::Client> {
+        build_mtls_client(
+            &self.ctx.manifest.ca_bundle_pem(),
+            self.ctx.cert_chain_pem.as_str(),
+            self.ctx.key_pem.as_str(),
+        )
+        .map_err(Into::into)
+    }
+
     fn http_client(&self) -> Result<reqwest::Client> {
         let (cert, key) = match &self.elevation_creds {
             Some((c, k)) => (c.as_str(), k.as_str()),
@@ -366,6 +436,21 @@ fn load_env_elevation_creds(org_name: &str) -> Option<(String, String)> {
     let cert = std::fs::read_to_string(&env.cert_path).ok()?;
     let key = std::fs::read_to_string(&env.key_path).ok()?;
     Some((cert, key))
+}
+
+fn load_cached_elevation_creds(
+    org_name: &str,
+    username: &str,
+    endpoint: Option<&str>,
+) -> Option<((String, String), std::path::PathBuf)> {
+    let binding = crate::sudo_cache::SessionBinding::capture_current()?;
+    let root = crate::sudo_cache::verified_tmpfs_cache_root(binding.uid)?;
+    let slot = crate::sudo_cache::load_matching_slot(
+        &root, &binding, org_name, username, endpoint,
+    )?;
+    let cert = std::fs::read_to_string(&slot.cert_path).ok()?;
+    let key = std::fs::read_to_string(&slot.key_path).ok()?;
+    Some(((cert, key), slot.dir))
 }
 
 fn is_failover_status(status: reqwest::StatusCode) -> bool {

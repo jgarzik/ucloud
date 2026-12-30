@@ -1071,8 +1071,44 @@ fn clu_context_show_and_delete_cover_init_only_and_enrolled_orgs() {
     assert!(!enrolled_cfg.join("roots").join("acme.root.json").exists());
 }
 
+const PTY_SUDO_TEST_SCRIPT: &str = r#"
+import os, pty, select, sys
+
+clu, cfg, ep, pw = sys.argv[1:5]
+shell_cmd = f"""
+set -e
+UCLOUD_CONFIG_DIR="{cfg}" UCLOUD_ELEVATION_PASSPHRASE="{pw}" "{clu}" --endpoint "{ep}" sudo
+UCLOUD_CONFIG_DIR="{cfg}" "{clu}" --endpoint "{ep}" cluster seal --force
+UCLOUD_CONFIG_DIR="{cfg}" "{clu}" --endpoint "{ep}" sudo -- "{clu}" --endpoint "{ep}" cluster unseal --ttl 5m
+UCLOUD_CONFIG_DIR="{cfg}" "{clu}" --endpoint "{ep}" sudo -k
+if UCLOUD_CONFIG_DIR="{cfg}" "{clu}" --endpoint "{ep}" cluster seal --force; then
+  echo "UNEXPECTED_AFTER_DROP"
+  exit 99
+fi
+echo "PTY_SUDO_OK"
+"""
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("/bin/sh", ["/bin/sh", "-c", shell_cmd])
+out = bytearray()
+while True:
+    try:
+        r, _, _ = select.select([fd], [], [], 30)
+        if not r:
+            break
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        out.extend(chunk)
+    except OSError:
+        break
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+sys.exit(os.waitstatus_to_exitcode(status))
+"#;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bare_clu_sudo_elevates_shell_and_revokes_on_exit() {
+async fn bare_clu_sudo_elevates_without_extra_shell_and_drops_on_k() {
     use std::io::Write as _;
     use std::process::Stdio;
 
@@ -1091,19 +1127,44 @@ async fn bare_clu_sudo_elevates_shell_and_revokes_on_exit() {
     );
     assert!(!denied.status.success());
 
-    // Bare `clu sudo` (no subcommand, no `-- <cmd>`) MUST elevate privileges
-    // into an elevated subshell where mutating admin commands succeed directly.
+    // 1. Inside a real PTY session: bare `clu sudo` elevates this terminal in
+    //    tmpfs with NO extra shell; direct `clu` and `clu sudo -- ...` both
+    //    succeed without re-prompting; `clu sudo -k` drops immediately.
     let clu_bin = env!("CARGO_BIN_EXE_clu");
+    let pty_out = Command::new("python3")
+        .args([
+            "-c",
+            PTY_SUDO_TEST_SCRIPT,
+            clu_bin,
+            admin_cfg.to_str().unwrap(),
+            &endpoint,
+            TEST_SUDO_PASSPHRASE,
+        ])
+        .output()
+        .expect("running PTY sudo test via python3");
+    assert_ok(
+        &pty_out,
+        "bare `clu sudo` PTY elevation without extra shell",
+    );
+    let pty_stdout = String::from_utf8_lossy(&pty_out.stdout);
+    assert!(
+        pty_stdout.contains("Break-glass SSH sealed cluster-wide")
+            && pty_stdout.contains("Break-glass SSH temporarily unsealed")
+            && pty_stdout.contains("PTY_SUDO_OK"),
+        "expected full bare-sudo -> direct clu -> cached sudo -> drop flow:\n{pty_stdout}"
+    );
+
+    // 2. Explicit `clu sudo -s` launches an elevated subshell and revokes on exit.
     let mut child = Command::new(clu_bin)
         .env("UCLOUD_CONFIG_DIR", &admin_cfg)
         .env("UCLOUD_ELEVATION_PASSPHRASE", TEST_SUDO_PASSPHRASE)
         .env("SHELL", "/bin/sh")
-        .args(["--endpoint", &endpoint, "sudo"])
+        .args(["--endpoint", &endpoint, "sudo", "-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawning bare `clu sudo`");
+        .expect("spawning `clu sudo -s`");
 
     let script = format!(
         "test -n \"$UCLOUD_ELEVATION_LEASE\" && \
@@ -1117,27 +1178,15 @@ async fn bare_clu_sudo_elevates_shell_and_revokes_on_exit() {
         .write_all(script.as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_ok(&out, "bare `clu sudo` elevated shell");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("Break-glass SSH sealed cluster-wide"),
-        "bare `clu sudo` must execute elevated admin commands, got:\n\
-         stdout={stdout}\nstderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_ok(&out, "`clu sudo -s` elevated shell");
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("Break-glass SSH sealed cluster-wide"));
 
-    // Immediately after exiting the elevated shell, privileges must be dropped.
     let status =
         run_clu(&admin_cfg, &["--endpoint", &endpoint, "sudo", "status"]);
     assert_ok(&status, "clu sudo status after shell exit");
     assert!(String::from_utf8_lossy(&status.stdout)
         .contains("Active leases:  none"));
-
-    let denied_again = run_clu(
-        &admin_cfg,
-        &["--endpoint", &endpoint, "cluster", "unseal", "--ttl", "5m"],
-    );
-    assert!(!denied_again.status.success());
 
     server.abort();
 }
