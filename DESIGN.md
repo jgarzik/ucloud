@@ -259,7 +259,8 @@ legible at 1, 10, or 2,000 nodes:
   tiers (`clu sudo clu storage pool create`) for dedicated NVMe or 3-copy
   workloads without hand-editing Longhorn YAML.
 - **Longhorn V1 reconciliation and site confinement:** `ucloud-ctl` deploys
-  pinned Longhorn (`v1.11.3`) via k3s's built-in `helm.cattle.io/v1`
+  pinned Longhorn (`v1.13.1`, stepping existing `v1.11.x` clusters through
+  `v1.12.2` automatically) via k3s's built-in `helm.cattle.io/v1`
   `HelmChart`, tags Longhorn nodes (`site-<site>`) and disks
   (`media-<media>`), sets per-node `storageReserved`, and pins each sited
   `StorageClass` with `volumeBindingMode: WaitForFirstConsumer`,

@@ -20,7 +20,10 @@ use ucloud_core::{
     DEFAULT_NODE_SITE,
 };
 
-use crate::k8s::{apply_yaml, kubectl_bin};
+use crate::k8s::{
+    apply_yaml, kubectl_bin, parse_cert_manager_image_version,
+    probe_k8s_server_version,
+};
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -29,11 +32,14 @@ use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
     list_json, put_json,
 };
+use crate::upgrade::ACTIVE_UPGRADE_KEY;
 use crate::CtlError;
 
 pub const STORAGE_POOL_PREFIX: &str = "/ucloud/storage/pools/";
 pub const STORAGE_DEFAULT_POOL_KEY: &str = "/ucloud/storage/default_pool";
-pub const LONGHORN_CHART_VERSION: &str = "1.11.3";
+pub const LONGHORN_CHART_VERSION: &str = "1.13.1";
+pub const LONGHORN_STEP_1_12_VERSION: &str = "1.12.2";
+pub const LONGHORN_1_13_MIN_K8S_MINOR: u32 = 34;
 pub const LONGHORN_DATA_PATH: &str = "/var/lib/ucloud/storage";
 pub const LONGHORN_NAMESPACE: &str = "longhorn-system";
 pub const SCRATCH_POOL_NAME: &str = "scratch";
@@ -638,6 +644,48 @@ pub fn compute_pool_status(
 }
 
 /// Renders the k3s `HelmChart` manifest that installs and configures Longhorn.
+/// Selects the next safe Longhorn HelmChart version given the currently
+/// running `longhorn-manager` version (if installed) and live Kubernetes
+/// `(major, minor)` version.
+///
+/// Fresh installs on Kubernetes `>= 1.34` go directly to
+/// [`LONGHORN_CHART_VERSION`] (`1.13.1`). Existing `1.11.x` clusters step
+/// through `1.12.2` first (Longhorn forbids skipping minor versions), and
+/// clusters on Kubernetes `< 1.34` stay on `1.12.2` until `k3s` reaches
+/// `>= 1.34`.
+#[must_use]
+pub fn select_longhorn_chart_version(
+    installed_manager: Option<(u32, u32, u32)>,
+    k8s_ver: Option<(u32, u32)>,
+) -> &'static str {
+    let k8s_supports_1_13 = match k8s_ver {
+        Some((maj, min)) => {
+            maj > 1 || (maj == 1 && min >= LONGHORN_1_13_MIN_K8S_MINOR)
+        }
+        None => installed_manager.is_none(),
+    };
+    match installed_manager {
+        Some((1, m, _)) if m < 12 => LONGHORN_STEP_1_12_VERSION,
+        None | Some((1, 12, _)) => {
+            if k8s_supports_1_13 {
+                LONGHORN_CHART_VERSION
+            } else {
+                LONGHORN_STEP_1_12_VERSION
+            }
+        }
+        Some(_) => LONGHORN_CHART_VERSION,
+    }
+}
+
+/// Renders the k3s `helm.cattle.io/v1` `HelmChart` manifest deploying Longhorn
+/// at the default pinned release [`LONGHORN_CHART_VERSION`].
+#[must_use]
+pub fn render_longhorn_helmchart_yaml() -> String {
+    render_longhorn_helmchart_yaml_for_version(LONGHORN_CHART_VERSION)
+}
+
+/// Renders the k3s `helm.cattle.io/v1` `HelmChart` manifest deploying Longhorn
+/// at a specific chart `version`.
 ///
 /// Uses `failurePolicy: abort` with `deletingConfirmationFlag: false` so a
 /// failed or interrupted Longhorn chart upgrade can NEVER trigger an
@@ -646,7 +694,7 @@ pub fn compute_pool_status(
 /// reboots and drained upgrades are not deadlocked by 1-copy `scratch`
 /// volumes.
 #[must_use]
-pub fn render_longhorn_helmchart_yaml() -> String {
+pub fn render_longhorn_helmchart_yaml_for_version(version: &str) -> String {
     format!(
         "apiVersion: helm.cattle.io/v1\n\
          kind: HelmChart\n\
@@ -658,7 +706,7 @@ pub fn render_longhorn_helmchart_yaml() -> String {
          \x20 repo: https://charts.longhorn.io\n\
          \x20 targetNamespace: {LONGHORN_NAMESPACE}\n\
          \x20 createNamespace: true\n\
-         \x20 version: \"{LONGHORN_CHART_VERSION}\"\n\
+         \x20 version: \"{version}\"\n\
          \x20 failurePolicy: abort\n\
          \x20 valuesContent: |-\n\
          \x20   persistence:\n\
@@ -900,6 +948,79 @@ pub fn is_longhorn_enabled_for_fleet(
     enrolled >= min_nodes
 }
 
+async fn probe_longhorn_manager_version(
+    kc_path: &Path,
+) -> Option<(u32, u32, u32)> {
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            LONGHORN_NAMESPACE,
+            "get",
+            "daemonset",
+            "longhorn-manager",
+            "-o",
+            "jsonpath={.spec.template.spec.containers[0].image}",
+            "--request-timeout=5s",
+        ])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let image = String::from_utf8_lossy(&out.stdout);
+    parse_cert_manager_image_version(&image)
+}
+
+async fn reconcile_longhorn_chart_version(
+    state: &AppState,
+    kc_path: &Path,
+) -> Result<(), String> {
+    if state.longhorn_chart_applied_version().await.as_deref()
+        == Some(LONGHORN_CHART_VERSION)
+    {
+        return Ok(());
+    }
+    let installed_mgr = probe_longhorn_manager_version(kc_path).await;
+    // Never trigger a Day-2 Longhorn chart upgrade while a rolling k3s/etcd
+    // upgrade plan is in flight.
+    if installed_mgr.is_some() {
+        let upgrade_active = get_json::<ucloud_api::ClusterUpgradePlan>(
+            state.store(),
+            ACTIVE_UPGRADE_KEY,
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if upgrade_active {
+            return Ok(());
+        }
+    }
+    let k8s_ver = probe_k8s_server_version(Some(kc_path)).await;
+    let desired = select_longhorn_chart_version(installed_mgr, k8s_ver);
+    if let Some(cur) = installed_mgr {
+        let cur_str = format!("{}.{}.{}", cur.0, cur.1, cur.2);
+        if cur_str != desired && !probe_longhorn_ready(Some(kc_path)).await {
+            return Ok(());
+        }
+    }
+    if state.longhorn_chart_applied_version().await.as_deref() != Some(desired)
+    {
+        info!(
+            target_version = desired,
+            installed = ?installed_mgr,
+            k8s = ?k8s_ver,
+            "applying Longhorn HelmChart version"
+        );
+        let chart_yaml = render_longhorn_helmchart_yaml_for_version(desired);
+        apply_yaml(kc_path, &chart_yaml).await?;
+        state.mark_longhorn_chart_applied(desired).await;
+    }
+    Ok(())
+}
+
 /// Full single-flight storage reconciliation loop invoked on startup and
 /// periodic background timer (and asynchronously after mutations).
 pub async fn reconcile_cluster_storage(
@@ -919,17 +1040,10 @@ pub async fn reconcile_cluster_storage(
         return Ok(());
     }
 
-    // 1. Ensure the Longhorn HelmChart is applied in kube-system (skip
-    //    redundant re-applies once the current chart version has been applied).
-    if state.longhorn_chart_applied_version().await.as_deref()
-        != Some(LONGHORN_CHART_VERSION)
-    {
-        let chart_yaml = render_longhorn_helmchart_yaml();
-        apply_yaml(kc_path, &chart_yaml).await?;
-        state
-            .mark_longhorn_chart_applied(LONGHORN_CHART_VERSION)
-            .await;
-    }
+    // 1. Ensure the Longhorn HelmChart is applied in kube-system, stepping
+    //    one minor version at a time on existing clusters (`1.11 -> 1.12 ->
+    //    1.13`) and gating `1.13.1` on Kubernetes `>= 1.34`.
+    reconcile_longhorn_chart_version(state, kc_path).await?;
 
     // 2. Wait until Longhorn manager + CSI driver + instance-manager are ready
     //    before switching default StorageClass away from `local-path`.
@@ -2517,6 +2631,36 @@ mod tests {
         assert!(chart.contains("failurePolicy: abort"));
         assert!(chart.contains("deletingConfirmationFlag: false"));
         assert!(chart.contains("nodeDrainPolicy: allow-if-replica-is-stopped"));
+
+        // Stepped Longhorn version selection:
+        // - Fresh k8s >= 1.34 goes straight to 1.13.1.
+        assert_eq!(
+            select_longhorn_chart_version(None, Some((1, 37))),
+            LONGHORN_CHART_VERSION
+        );
+        // - Fresh k8s < 1.34 falls back to 1.12.2.
+        assert_eq!(
+            select_longhorn_chart_version(None, Some((1, 31))),
+            LONGHORN_STEP_1_12_VERSION
+        );
+        // - Existing 1.11.3 MUST step through 1.12.2 even on k8s 1.37.
+        assert_eq!(
+            select_longhorn_chart_version(Some((1, 11, 3)), Some((1, 37))),
+            LONGHORN_STEP_1_12_VERSION
+        );
+        // - Existing 1.12.2 holds on k8s < 1.34 and advances once k8s >= 1.34.
+        assert_eq!(
+            select_longhorn_chart_version(Some((1, 12, 2)), Some((1, 33))),
+            LONGHORN_STEP_1_12_VERSION
+        );
+        assert_eq!(
+            select_longhorn_chart_version(Some((1, 12, 2)), Some((1, 34))),
+            LONGHORN_CHART_VERSION
+        );
+        assert_eq!(
+            select_longhorn_chart_version(Some((1, 13, 1)), Some((1, 37))),
+            LONGHORN_CHART_VERSION
+        );
     }
 
     #[test]
