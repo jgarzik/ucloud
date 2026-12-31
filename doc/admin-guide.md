@@ -377,12 +377,12 @@ over `wg0` mTLS while `TCP 22` remains sealed:
 
 ```bash
 # Upgrade ucloud-node from a GitHub Release (verifies Keyless Sigstore + SHA-256)
-clu sudo --ttl 30m clu cluster upgrade --version v0.1.1 --repo <owner>/ucloud
+clu sudo --ttl 30m clu cluster upgrade --version v0.2.0 --repo <owner>/ucloud
 
 # Upgrade ucloud-node from a locally built .deb (zero SSH, staged over mTLS)
 python3 scripts/build-deb.py --bin-dir target/release --out-dir target/debian
 clu sudo --ttl 30m clu cluster upgrade \
-  --deb target/debian/ucloud-node_0.1.1_amd64.deb
+  --deb target/debian/ucloud-node_0.2.0_amd64.deb
 
 # Upgrade k3s and/or ucloud-etcd using pinned SHA-256 digests
 clu sudo --ttl 30m clu cluster upgrade \
