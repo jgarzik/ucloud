@@ -246,24 +246,7 @@ pub async fn create_upgrade_plan(
         )?;
     }
 
-    let _guard = state.maintenance_guard().lock().await;
-    if let Some(existing) =
-        get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
-            .await?
-    {
-        if matches!(
-            existing.state,
-            UpgradePlanState::Running
-                | UpgradePlanState::WaitingAddons
-                | UpgradePlanState::Paused
-        ) {
-            return Err(CtlError::Conflict(format!(
-                "upgrade plan `{}` is already {}; abort or wait for it to \
-                 complete before starting another",
-                existing.plan_id, existing.state
-            )));
-        }
-    }
+    let existing_rev = active_plan_revision_for_create(&state).await?;
 
     let all_nodes = state.load_merged_nodes().await?;
     let now = Utc::now();
@@ -276,6 +259,7 @@ pub async fn create_upgrade_plan(
             &all_nodes,
             caller.username,
             req.drain_nodes,
+            existing_rev,
             now,
         )
         .await;
@@ -325,7 +309,7 @@ pub async fn create_upgrade_plan(
         addon_wait_started_at: None,
         addon_wait_reason: None,
     };
-    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    insert_new_plan_cas(&state, existing_rev, &plan).await?;
     info!(
         plan_id = %plan.plan_id,
         nodes = plan.nodes.len(),
@@ -334,6 +318,53 @@ pub async fn create_upgrade_plan(
         "created zero-SSH rolling cluster upgrade plan"
     );
     Ok(Json(plan))
+}
+
+async fn active_plan_revision_for_create(
+    state: &AppState,
+) -> Result<i64, CtlError> {
+    let Some((existing, rev)) = get_json_with_rev::<ClusterUpgradePlan>(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+    )
+    .await?
+    else {
+        return Ok(0);
+    };
+    if matches!(
+        existing.state,
+        UpgradePlanState::Running
+            | UpgradePlanState::WaitingAddons
+            | UpgradePlanState::Paused
+    ) {
+        return Err(CtlError::Conflict(format!(
+            "upgrade plan `{}` is already {}; abort or wait for it to \
+             complete before starting another",
+            existing.plan_id, existing.state
+        )));
+    }
+    Ok(rev)
+}
+
+async fn insert_new_plan_cas(
+    state: &AppState,
+    existing_rev: i64,
+    plan: &ClusterUpgradePlan,
+) -> Result<(), CtlError> {
+    if !compare_and_put_json(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+        existing_rev,
+        plan,
+    )
+    .await?
+    {
+        return Err(CtlError::Conflict(
+            "another cluster upgrade plan was started concurrently; retry"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn empty_convergence_plan(
@@ -370,6 +401,7 @@ async fn create_platform_convergence_plan(
     all_nodes: &[ucloud_core::NodeRecord],
     created_by: String,
     drain_override: Option<bool>,
+    existing_rev: i64,
     now: DateTime<Utc>,
 ) -> Result<Json<ClusterUpgradePlan>, CtlError> {
     let server_k8s = probe_k8s_server_version(state.kubeconfig()).await;
@@ -402,9 +434,10 @@ async fn create_platform_convergence_plan(
                 1,
                 "add-on convergence",
             );
+            plan.drain_override = drain_override;
             plan.addon_wait_started_at = Some(now);
             plan.addon_wait_reason = Some(reason);
-            put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+            insert_new_plan_cas(state, existing_rev, &plan).await?;
             return Ok(Json(plan));
         }
         return Ok(Json(empty_convergence_plan(
@@ -464,7 +497,7 @@ async fn create_platform_convergence_plan(
         p.pending_phases = phases;
         p
     };
-    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    insert_new_plan_cas(state, existing_rev, &plan).await?;
     info!(
         plan_id = %plan.plan_id,
         total_phases = plan.total_phases,
@@ -503,31 +536,46 @@ pub async fn abort_upgrade_plan(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
 
-    let _guard = state.maintenance_guard().lock().await;
-    let mut plan: ClusterUpgradePlan =
-        get_json(state.store(), ACTIVE_UPGRADE_KEY)
-            .await?
-            .ok_or_else(|| {
-                CtlError::NotFound("no active upgrade plan".into())
-            })?;
+    let (mut plan, rev) = get_json_with_rev::<ClusterUpgradePlan>(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+    )
+    .await?
+    .ok_or_else(|| CtlError::NotFound("no active upgrade plan".into()))?;
 
-    if plan.drain_nodes && state.kubeconfig().is_some_and(Path::exists) {
-        for n in &plan.nodes {
-            if matches!(
-                n.phase,
-                NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
-            ) {
-                let _ =
-                    uncordon_k8s_node(state.kubeconfig(), &n.hostname).await;
-            }
-        }
-    }
+    let drain_hostnames: Vec<String> = if plan.drain_nodes {
+        plan.nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.phase,
+                    NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
+                )
+            })
+            .map(|n| n.hostname.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     plan.state = UpgradePlanState::Aborted;
     plan.pause_reason = Some(format!("aborted by {}", caller.username));
     plan.updated_at = Utc::now();
+    if !state
+        .store()
+        .compare_and_delete(ACTIVE_UPGRADE_KEY, rev)
+        .await?
+    {
+        return Err(CtlError::Conflict(
+            "upgrade plan changed concurrently during abort; retry".into(),
+        ));
+    }
     put_json(state.store(), LAST_UPGRADE_KEY, &plan).await?;
-    state.store().delete(ACTIVE_UPGRADE_KEY).await?;
+    if state.kubeconfig().is_some_and(Path::exists) {
+        for hostname in &drain_hostnames {
+            let _ = uncordon_k8s_node(state.kubeconfig(), hostname).await;
+        }
+    }
     info!(plan_id = %plan.plan_id, by = %caller.username, "aborted upgrade plan");
     Ok(Json(plan))
 }
@@ -541,13 +589,12 @@ pub async fn retry_upgrade_plan(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
 
-    let _guard = state.maintenance_guard().lock().await;
-    let mut plan: ClusterUpgradePlan =
-        get_json(state.store(), ACTIVE_UPGRADE_KEY)
-            .await?
-            .ok_or_else(|| {
-                CtlError::NotFound("no active upgrade plan".into())
-            })?;
+    let (mut plan, rev) = get_json_with_rev::<ClusterUpgradePlan>(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+    )
+    .await?
+    .ok_or_else(|| CtlError::NotFound("no active upgrade plan".into()))?;
     if plan.state != UpgradePlanState::Paused {
         return Err(CtlError::Conflict(format!(
             "upgrade plan `{}` is {}, not paused",
@@ -579,7 +626,13 @@ pub async fn retry_upgrade_plan(
         plan.pause_reason = None;
         plan.updated_at = Utc::now();
     }
-    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+    if !compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, &plan)
+        .await?
+    {
+        return Err(CtlError::Conflict(
+            "upgrade plan changed concurrently during retry; try again".into(),
+        ));
+    }
     info!(plan_id = %plan.plan_id, by = %caller.username, "resumed paused upgrade plan");
     Ok(Json(plan))
 }
@@ -613,13 +666,12 @@ pub async fn report_upgrade_result(
         },
     )?;
 
-    let _guard = state.maintenance_guard().lock().await;
-    let mut plan: ClusterUpgradePlan =
-        get_json(state.store(), ACTIVE_UPGRADE_KEY)
-            .await?
-            .ok_or_else(|| {
-                CtlError::NotFound("no active upgrade plan".into())
-            })?;
+    let (mut plan, rev) = get_json_with_rev::<ClusterUpgradePlan>(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+    )
+    .await?
+    .ok_or_else(|| CtlError::NotFound("no active upgrade plan".into()))?;
     if plan.state != UpgradePlanState::Running {
         return Err(CtlError::Conflict(format!(
             "upgrade plan `{}` is currently {}, not accepting node results",
@@ -661,7 +713,7 @@ pub async fn report_upgrade_result(
         plan.pause_reason = Some(format!(
             "circuit breaker tripped: `{hostname}` {status_word} during upgrade"
         ));
-        put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+        commit_plan_cas(&state, rev, &plan).await?;
         return Ok(Json(plan));
     }
 
@@ -670,16 +722,33 @@ pub async fn report_upgrade_result(
         .iter()
         .all(|n| n.phase == NodeUpgradePhase::Completed);
     if all_done {
-        advance_after_phase_completed(&state, &mut plan, now).await?;
+        advance_after_phase_completed(&state, &mut plan, rev, now).await?;
     } else {
-        put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await?;
+        commit_plan_cas(&state, rev, &plan).await?;
     }
     Ok(Json(plan))
+}
+
+async fn commit_plan_cas(
+    state: &AppState,
+    rev: i64,
+    plan: &ClusterUpgradePlan,
+) -> Result<(), CtlError> {
+    if !compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+        .await?
+    {
+        return Err(CtlError::Conflict(format!(
+            "upgrade plan `{}` was concurrently modified or aborted",
+            plan.plan_id
+        )));
+    }
+    Ok(())
 }
 
 async fn advance_after_phase_completed(
     state: &AppState,
     plan: &mut ClusterUpgradePlan,
+    rev: i64,
     now: DateTime<Utc>,
 ) -> Result<(), CtlError> {
     let all_nodes = state.load_merged_nodes().await?;
@@ -721,7 +790,7 @@ async fn advance_after_phase_completed(
                 next_phase.label
             ));
             plan.updated_at = now;
-            put_json(state.store(), ACTIVE_UPGRADE_KEY, plan).await?;
+            commit_plan_cas(state, rev, plan).await?;
             info!(
                 plan_id = %plan.plan_id,
                 next = %next_phase.label,
@@ -729,7 +798,7 @@ async fn advance_after_phase_completed(
             );
             return Ok(());
         }
-        launch_next_pending_phase(state, plan, &all_nodes, now).await?;
+        launch_next_pending_phase(state, plan, rev, &all_nodes, now).await?;
         return Ok(());
     }
 
@@ -744,17 +813,18 @@ async fn advance_after_phase_completed(
             plan.addon_wait_reason = Some(reason);
             plan.phase_label = Some("final add-on convergence".to_string());
             plan.updated_at = now;
-            put_json(state.store(), ACTIVE_UPGRADE_KEY, plan).await?;
+            commit_plan_cas(state, rev, plan).await?;
             return Ok(());
         }
     }
 
-    complete_upgrade_plan(state, plan, now).await
+    complete_upgrade_plan_cas(state, plan, rev, now).await
 }
 
 async fn launch_next_pending_phase(
     state: &AppState,
     plan: &mut ClusterUpgradePlan,
+    rev: i64,
     all_nodes: &[ucloud_core::NodeRecord],
     now: DateTime<Utc>,
 ) -> Result<(), CtlError> {
@@ -763,7 +833,7 @@ async fn launch_next_pending_phase(
         all_nodes,
         state.local_node_id(),
     ) else {
-        return complete_upgrade_plan(state, plan, now).await;
+        return complete_upgrade_plan_cas(state, plan, rev, now).await;
     };
     plan.phase_index = plan.phase_index.saturating_add(1);
     plan.targets = next.targets;
@@ -774,7 +844,7 @@ async fn launch_next_pending_phase(
     plan.addon_wait_started_at = None;
     plan.addon_wait_reason = None;
     plan.updated_at = now;
-    put_json(state.store(), ACTIVE_UPGRADE_KEY, plan).await?;
+    commit_plan_cas(state, rev, plan).await?;
     info!(
         plan_id = %plan.plan_id,
         phase = plan.phase_index,
@@ -786,30 +856,55 @@ async fn launch_next_pending_phase(
     Ok(())
 }
 
-async fn complete_upgrade_plan(
+async fn complete_upgrade_plan_cas(
     state: &AppState,
     plan: &mut ClusterUpgradePlan,
+    rev: i64,
     now: DateTime<Utc>,
 ) -> Result<(), CtlError> {
     plan.state = UpgradePlanState::Completed;
     plan.addon_wait_started_at = None;
     plan.addon_wait_reason = None;
     plan.updated_at = now;
-    put_json(state.store(), LAST_UPGRADE_KEY, plan).await?;
-    state.store().delete(ACTIVE_UPGRADE_KEY).await?;
+    commit_plan_cas(state, rev, plan).await?;
+    archive_and_clear_completed_plan(state, plan).await?;
     info!(plan_id = %plan.plan_id, "cluster zero-SSH upgrade plan completed");
+    Ok(())
+}
+
+async fn archive_and_clear_completed_plan(
+    state: &AppState,
+    plan: &ClusterUpgradePlan,
+) -> Result<(), CtlError> {
+    put_json(state.store(), LAST_UPGRADE_KEY, plan).await?;
+    if let Some((cur, cur_rev)) = get_json_with_rev::<ClusterUpgradePlan>(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+    )
+    .await?
+    {
+        if cur.plan_id == plan.plan_id
+            && cur.state == UpgradePlanState::Completed
+        {
+            let _ = state
+                .store()
+                .compare_and_delete(ACTIVE_UPGRADE_KEY, cur_rev)
+                .await?;
+        }
+    }
     Ok(())
 }
 
 /// Background tick that advances any plan currently in
 /// [`UpgradePlanState::WaitingAddons`] once `cert-manager` and `Longhorn` have
-/// converged, or trips the circuit breaker after 15 minutes.
+/// converged, trips the circuit breaker after 15 minutes, and finishes cleanup
+/// for any stranded [`UpgradePlanState::Completed`] active plan.
 ///
-/// Uses etcd compare-and-swap (`get_json_with_rev` + `compare_and_put_json`)
-/// so concurrent HA controllers can never double-advance a phase or resurrect
-/// an already-completed plan.
+/// Runs lock-free with etcd compare-and-swap (`get_json_with_rev` +
+/// `compare_and_put_json` / `compare_and_delete`) so `kubectl` add-on probes
+/// never stall node heartbeats or `clu upgrade abort`, and concurrent HA
+/// controllers can never double-advance or resurrect an aborted plan.
 pub async fn tick_upgrade_orchestrator(state: &AppState) {
-    let _guard = state.maintenance_guard().lock().await;
     let Ok(Some((mut plan, rev))) = get_json_with_rev::<ClusterUpgradePlan>(
         state.store(),
         ACTIVE_UPGRADE_KEY,
@@ -818,6 +913,10 @@ pub async fn tick_upgrade_orchestrator(state: &AppState) {
     else {
         return;
     };
+    if plan.state == UpgradePlanState::Completed {
+        let _ = archive_and_clear_completed_plan(state, &plan).await;
+        return;
+    }
     if plan.state != UpgradePlanState::WaitingAddons {
         return;
     }
@@ -847,16 +946,10 @@ async fn advance_waiting_plan_cas(
     now: DateTime<Utc>,
 ) {
     if plan.pending_phases.is_empty() {
-        plan.state = UpgradePlanState::Completed;
-        plan.addon_wait_started_at = None;
-        plan.addon_wait_reason = None;
-        plan.updated_at = now;
-        if compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+        if complete_upgrade_plan_cas(state, plan, rev, now)
             .await
-            .unwrap_or(false)
+            .is_ok()
         {
-            let _ = put_json(state.store(), LAST_UPGRADE_KEY, plan).await;
-            let _ = state.store().delete(ACTIVE_UPGRADE_KEY).await;
             info!(
                 plan_id = %plan.plan_id,
                 "cluster zero-SSH upgrade plan completed after add-on convergence"
@@ -869,21 +962,7 @@ async fn advance_waiting_plan_cas(
         all_nodes,
         state.local_node_id(),
     ) else {
-        plan.state = UpgradePlanState::Completed;
-        plan.addon_wait_started_at = None;
-        plan.addon_wait_reason = None;
-        plan.updated_at = now;
-        if compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
-            .await
-            .unwrap_or(false)
-        {
-            let _ = put_json(state.store(), LAST_UPGRADE_KEY, plan).await;
-            let _ = state.store().delete(ACTIVE_UPGRADE_KEY).await;
-            info!(
-                plan_id = %plan.plan_id,
-                "cluster zero-SSH upgrade plan completed after add-on convergence"
-            );
-        }
+        let _ = complete_upgrade_plan_cas(state, plan, rev, now).await;
         return;
     };
     plan.phase_index = plan.phase_index.saturating_add(1);
@@ -1368,10 +1447,15 @@ fn spawn_upgrade_drain(
             Ok(()) => drain_k8s_node(kc, &hostname, false, 120).await,
             Err(e) => Err(e),
         };
-        let _guard = state.maintenance_guard().lock().await;
-        let Ok(Some(mut plan)) =
-            get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
-                .await
+        if drain_res.is_err() {
+            let _ = uncordon_k8s_node(kc, &hostname).await;
+        }
+        let Ok(Some((mut plan, rev))) =
+            get_json_with_rev::<ClusterUpgradePlan>(
+                state.store(),
+                ACTIVE_UPGRADE_KEY,
+            )
+            .await
         else {
             return;
         };
@@ -1389,16 +1473,23 @@ fn spawn_upgrade_drain(
             Ok(()) => {
                 entry.phase = NodeUpgradePhase::Applying;
                 plan.updated_at = Utc::now();
-                let _ =
-                    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await;
-                info!(
-                    plan_id = %plan_id,
-                    node = %hostname,
-                    "drained node cleanly; ready for zero-SSH upgrade apply"
-                );
+                if compare_and_put_json(
+                    state.store(),
+                    ACTIVE_UPGRADE_KEY,
+                    rev,
+                    &plan,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    info!(
+                        plan_id = %plan_id,
+                        node = %hostname,
+                        "drained node cleanly; ready for zero-SSH upgrade apply"
+                    );
+                }
             }
             Err(err) => {
-                let _ = uncordon_k8s_node(kc, &hostname).await;
                 entry.phase = NodeUpgradePhase::Failed;
                 entry.error = Some(format!("pre-upgrade drain failed: {err}"));
                 entry.finished_at = Some(Utc::now());
@@ -1407,14 +1498,22 @@ fn spawn_upgrade_drain(
                     "pre-upgrade drain failed on `{hostname}`: {err}"
                 ));
                 plan.updated_at = Utc::now();
-                let _ =
-                    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await;
-                warn!(
-                    plan_id = %plan_id,
-                    node = %hostname,
-                    error = %err,
-                    "pre-upgrade drain failed; paused cluster upgrade plan"
-                );
+                if compare_and_put_json(
+                    state.store(),
+                    ACTIVE_UPGRADE_KEY,
+                    rev,
+                    &plan,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    warn!(
+                        plan_id = %plan_id,
+                        node = %hostname,
+                        error = %err,
+                        "pre-upgrade drain failed; paused cluster upgrade plan"
+                    );
+                }
             }
         }
     });
@@ -1944,5 +2043,144 @@ mod tests {
         let names135: Vec<&str> =
             q135.iter().map(|n| n.hostname.as_str()).collect();
         assert_eq!(names135, vec!["ctrl-new", "ctrl-old"]);
+    }
+
+    #[tokio::test]
+    async fn tick_cleans_up_stranded_completed_plan_without_maintenance_lock()
+    {
+        use std::sync::Arc;
+        use ucloud_bundle::init_organization;
+        use ucloud_core::ClusterConfig;
+
+        use crate::store::MemoryStore;
+
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let state = AppState::seed_from_bundle(
+            store.clone(),
+            &init.bootstrap_bundle,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let completed = empty_convergence_plan(
+            UpgradePlanState::Completed,
+            "alice".to_string(),
+            Utc::now(),
+            1,
+            1,
+            "done",
+        );
+        put_json(state.store(), ACTIVE_UPGRADE_KEY, &completed)
+            .await
+            .unwrap();
+
+        // Finding 12: holding `maintenance_guard` (as heartbeats/abort do) must
+        // NOT block `tick_upgrade_orchestrator`.
+        let _held = state.maintenance_guard().lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tick_upgrade_orchestrator(&state),
+        )
+        .await
+        .expect(
+            "tick_upgrade_orchestrator must not deadlock on maintenance_guard",
+        );
+
+        // Finding 11: stranded Completed active plan is archived & cleared.
+        assert!(
+            get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "stranded Completed plan must be removed from ACTIVE_UPGRADE_KEY"
+        );
+        let archived =
+            get_json::<ClusterUpgradePlan>(state.store(), LAST_UPGRADE_KEY)
+                .await
+                .unwrap()
+                .expect("completed plan must be archived to LAST_UPGRADE_KEY");
+        assert_eq!(archived.plan_id, completed.plan_id);
+    }
+
+    #[tokio::test]
+    async fn stale_rev_cannot_resurrect_aborted_plan_on_completion() {
+        use std::sync::Arc;
+        use ucloud_bundle::init_organization;
+        use ucloud_core::ClusterConfig;
+
+        use crate::store::MemoryStore;
+
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let state = AppState::seed_from_bundle(
+            store.clone(),
+            &init.bootstrap_bundle,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let running = empty_convergence_plan(
+            UpgradePlanState::Running,
+            "alice".to_string(),
+            Utc::now(),
+            1,
+            1,
+            "k3s v1.37.4+k3s1",
+        );
+        put_json(state.store(), ACTIVE_UPGRADE_KEY, &running)
+            .await
+            .unwrap();
+        let (mut controller_a_copy, stale_rev) =
+            get_json_with_rev::<ClusterUpgradePlan>(
+                state.store(),
+                ACTIVE_UPGRADE_KEY,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Simulate controller B handling `clu upgrade abort` concurrently.
+        let mut aborted = controller_a_copy.clone();
+        aborted.state = UpgradePlanState::Aborted;
+        assert!(state
+            .store()
+            .compare_and_delete(ACTIVE_UPGRADE_KEY, stale_rev)
+            .await
+            .unwrap());
+        put_json(state.store(), LAST_UPGRADE_KEY, &aborted)
+            .await
+            .unwrap();
+
+        // Controller A's delayed completion MUST fail with Conflict and MUST
+        // NOT resurrect ACTIVE_UPGRADE_KEY or overwrite LAST_UPGRADE_KEY!
+        let err = complete_upgrade_plan_cas(
+            &state,
+            &mut controller_a_copy,
+            stale_rev,
+            Utc::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CtlError::Conflict(_)));
+        assert!(get_json::<ClusterUpgradePlan>(
+            state.store(),
+            ACTIVE_UPGRADE_KEY
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let last =
+            get_json::<ClusterUpgradePlan>(state.store(), LAST_UPGRADE_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(last.state, UpgradePlanState::Aborted);
     }
 }

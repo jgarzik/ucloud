@@ -539,18 +539,16 @@ async fn watch_upgrade_until_terminal(
                 println!("  progress: {snap}");
                 last_snapshot = snap;
             }
-            if active.state == UpgradePlanState::Paused {
-                println!(
-                    "\nUpgrade plan `{plan_id}` PAUSED (circuit breaker):"
-                );
+            if let Some(outcome) = active_plan_terminal_outcome(&active) {
+                if active.state == UpgradePlanState::Paused {
+                    println!(
+                        "\nUpgrade plan `{plan_id}` PAUSED (circuit breaker):"
+                    );
+                } else {
+                    println!("\nUpgrade plan `{plan_id}` {}:", active.state);
+                }
                 print_upgrade_plan(&active);
-                bail!(
-                    "upgrade paused: {}",
-                    active
-                        .pause_reason
-                        .as_deref()
-                        .unwrap_or("node upgrade failed")
-                );
+                return outcome;
             }
             continue;
         }
@@ -563,6 +561,27 @@ async fn watch_upgrade_until_terminal(
             }
             bail!("upgrade plan `{plan_id}` ended with state {}", last.state);
         }
+    }
+}
+
+fn active_plan_terminal_outcome(
+    active: &ClusterUpgradePlan,
+) -> Option<Result<()>> {
+    match active.state {
+        UpgradePlanState::Completed => Some(Ok(())),
+        UpgradePlanState::Paused => Some(Err(anyhow::anyhow!(
+            "upgrade paused: {}",
+            active
+                .pause_reason
+                .as_deref()
+                .unwrap_or("node upgrade failed")
+        ))),
+        UpgradePlanState::Aborted => Some(Err(anyhow::anyhow!(
+            "upgrade plan `{}` ended with state {}",
+            active.plan_id,
+            active.state
+        ))),
+        UpgradePlanState::Running | UpgradePlanState::WaitingAddons => None,
     }
 }
 
@@ -1203,7 +1222,7 @@ mod tests {
         );
         assert_eq!(resolve_release_repo(None, None), "jgarzik/ucloud");
 
-        let plan = ClusterUpgradePlan {
+        let mut plan = ClusterUpgradePlan {
             plan_id: "upg_test".into(),
             state: UpgradePlanState::WaitingAddons,
             targets: Vec::new(),
@@ -1228,5 +1247,21 @@ mod tests {
         assert!(summary.contains("[phase 3/6 k3s v1.34.13+k3s1]"));
         assert!(summary.contains("waiting-addons:"));
         assert!(summary.contains("cert-manager"));
+        assert!(active_plan_terminal_outcome(&plan).is_none());
+
+        plan.state = UpgradePlanState::Completed;
+        assert!(active_plan_terminal_outcome(&plan)
+            .expect("completed active plan is terminal")
+            .is_ok());
+
+        plan.state = UpgradePlanState::Paused;
+        assert!(active_plan_terminal_outcome(&plan)
+            .expect("paused active plan is terminal")
+            .is_err());
+
+        plan.state = UpgradePlanState::Aborted;
+        assert!(active_plan_terminal_outcome(&plan)
+            .expect("aborted active plan is terminal")
+            .is_err());
     }
 }
