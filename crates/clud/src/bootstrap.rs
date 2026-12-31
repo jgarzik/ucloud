@@ -28,7 +28,7 @@ const K3S_SHA256_AMD64: &str =
     "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107";
 const K3S_SHA256_ARM64: &str =
     "01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0";
-const CERT_MANAGER_VERSION: &str = "v1.17.1";
+const CERT_MANAGER_VERSION: &str = "v1.22.0";
 
 /// Parameters for configuring `ucloud-etcd` (single-node or HA Raft member).
 pub struct EtcdUnitParams<'a> {

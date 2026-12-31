@@ -131,6 +131,238 @@ pub fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Pinned upstream `cert-manager` version deployed on bootstrap and targeted by
+/// the k8s-version-gated Day-2 reconciler (Go 1.27.5 with PQ TLS support).
+pub const CERT_MANAGER_VERSION: &str = "v1.22.0";
+
+/// Minimum Kubernetes minor version required by [`CERT_MANAGER_VERSION`]
+/// (`cert-manager v1.22` supports Kubernetes 1.34–1.37).
+pub const CERT_MANAGER_MIN_K8S_MINOR: u32 = 34;
+
+/// Parses a semver triple (e.g. `v1.22.0`, `1.17.1-rc.0`) into
+/// `(major, minor, patch)`.
+#[must_use]
+pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['+', '-']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Extracts the `cert-manager` semver from a container image reference such as
+/// `quay.io/jetstack/cert-manager-controller:v1.17.1` (with or without digest).
+#[must_use]
+pub fn parse_cert_manager_image_version(
+    image: &str,
+) -> Option<(u32, u32, u32)> {
+    let without_digest = image.trim().split('@').next()?;
+    let tag = without_digest.rsplit_once(':')?.1;
+    parse_semver_triple(tag)
+}
+
+/// Returns `true` when the cluster's Kubernetes version satisfies
+/// [`CERT_MANAGER_MIN_K8S_MINOR`] and the installed `cert-manager` is older
+/// than `target_version`.
+#[must_use]
+pub fn should_upgrade_cert_manager(
+    k8s_ver: (u32, u32),
+    installed_ver: (u32, u32, u32),
+    target_version: &str,
+) -> bool {
+    let Some(target) = parse_semver_triple(target_version) else {
+        return false;
+    };
+    (k8s_ver.0 > 1
+        || (k8s_ver.0 == 1 && k8s_ver.1 >= CERT_MANAGER_MIN_K8S_MINOR))
+        && installed_ver < target
+}
+
+/// Renders the strategic merge patch injecting our Org Root CA bundle into the
+/// `cert-manager` controller pod (`SSL_CERT_FILE`).
+#[must_use]
+pub fn render_cert_manager_ca_patch() -> String {
+    serde_json::json!({
+        "spec": {
+            "template": {
+                "spec": {
+                    "volumes": [{
+                        "name": "ucloud-root-ca",
+                        "configMap": { "name": "ucloud-root-ca" }
+                    }],
+                    "containers": [{
+                        "name": "cert-manager-controller",
+                        "env": [{
+                            "name": "SSL_CERT_FILE",
+                            "value": "/etc/ssl/ucloud/root-ca.crt"
+                        }],
+                        "volumeMounts": [{
+                            "name": "ucloud-root-ca",
+                            "mountPath": "/etc/ssl/ucloud",
+                            "readOnly": true
+                        }]
+                    }]
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+/// Probes the installed `cert-manager` deployment image version in the
+/// `cert-manager` namespace. Returns `None` when `cert-manager` is not
+/// installed or unreachable.
+pub async fn probe_cert_manager_version(
+    kubeconfig: Option<&Path>,
+) -> Option<(u32, u32, u32)> {
+    let kc_path = kubeconfig.filter(|p| p.exists())?;
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            "cert-manager",
+            "get",
+            "deployment",
+            "cert-manager",
+            "-o",
+            "jsonpath={.spec.template.spec.containers[0].image}",
+            "--request-timeout=5s",
+        ])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let image = String::from_utf8_lossy(&out.stdout);
+    parse_cert_manager_image_version(&image)
+}
+
+/// Day-2 k8s-version-gated `cert-manager` reconciler.
+///
+/// Upgrades an existing `cert-manager` installation to [`CERT_MANAGER_VERSION`]
+/// only once the live Kubernetes API server has reached at least
+/// `v1.34`, re-applying the `ucloud-root-ca` ConfigMap and `SSL_CERT_FILE`
+/// deployment patch afterward. Returns `Ok(Some(version))` once the cluster is
+/// confirmed on `>= CERT_MANAGER_VERSION`, or `Ok(None)` when deferred/absent.
+pub async fn reconcile_cert_manager(
+    kubeconfig: Option<&Path>,
+    ca_bundle_pem: &str,
+) -> Result<Option<String>, String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(None);
+    };
+    let Some(installed) = probe_cert_manager_version(Some(kc_path)).await
+    else {
+        return Ok(None);
+    };
+    let Some(target) = parse_semver_triple(CERT_MANAGER_VERSION) else {
+        return Ok(None);
+    };
+    if installed >= target {
+        return Ok(Some(CERT_MANAGER_VERSION.to_string()));
+    }
+    let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
+        return Ok(None);
+    };
+    if !should_upgrade_cert_manager(k8s_ver, installed, CERT_MANAGER_VERSION) {
+        return Ok(None);
+    }
+
+    info!(
+        from = format!("v{}.{}.{}", installed.0, installed.1, installed.2),
+        to = CERT_MANAGER_VERSION,
+        k8s = format!("v{}.{}", k8s_ver.0, k8s_ver.1),
+        "upgrading cert-manager to pinned release"
+    );
+    let manifest_url = format!(
+        "https://github.com/cert-manager/cert-manager/releases/download/\
+         {CERT_MANAGER_VERSION}/cert-manager.yaml"
+    );
+    run_kubectl(kc_path, &["apply", "-f", &manifest_url]).await?;
+    apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
+
+    for deploy in [
+        "deployment/cert-manager",
+        "deployment/cert-manager-cainjector",
+        "deployment/cert-manager-webhook",
+    ] {
+        run_kubectl(
+            kc_path,
+            &[
+                "-n",
+                "cert-manager",
+                "rollout",
+                "status",
+                deploy,
+                "--timeout=180s",
+            ],
+        )
+        .await?;
+    }
+    info!(
+        version = CERT_MANAGER_VERSION,
+        "cert-manager upgrade complete"
+    );
+    Ok(Some(CERT_MANAGER_VERSION.to_string()))
+}
+
+async fn apply_cert_manager_org_ca(
+    kc_path: &Path,
+    ca_bundle_pem: &str,
+) -> Result<(), String> {
+    let mut combined =
+        std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt")
+            .unwrap_or_default();
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(ca_bundle_pem);
+
+    let cm = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "ucloud-root-ca",
+            "namespace": "cert-manager"
+        },
+        "data": {
+            "root-ca.crt": combined
+        }
+    });
+    apply_yaml(kc_path, &cm.to_string()).await?;
+    let patch = render_cert_manager_ca_patch();
+    run_kubectl(
+        kc_path,
+        &[
+            "-n",
+            "cert-manager",
+            "patch",
+            "deployment",
+            "cert-manager",
+            "--type=strategic",
+            "-p",
+            &patch,
+        ],
+    )
+    .await
+}
+
+async fn run_kubectl(kc_path: &Path, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 /// Probes the live k3s API server version (`kubectl version -o json`) and
 /// returns `(major, minor)` when reachable.
 pub async fn probe_k8s_server_version(
@@ -1552,5 +1784,52 @@ mod tests {
         assert!(yaml.contains("- \"10.90.0.1\""));
         assert!(yaml.contains("- \"10.90.0.2\""));
         assert!(!yaml.contains("kind: Endpoints\n"));
+    }
+
+    #[test]
+    fn cert_manager_upgrade_gate_requires_k8s_1_34_and_older_version() {
+        assert_eq!(
+            parse_cert_manager_image_version(
+                "quay.io/jetstack/cert-manager-controller:v1.17.1"
+            ),
+            Some((1, 17, 1))
+        );
+        assert_eq!(
+            parse_cert_manager_image_version(
+                "quay.io/jetstack/cert-manager-controller:v1.22.0@sha256:abcd"
+            ),
+            Some((1, 22, 0))
+        );
+        // k8s 1.31..1.33 must NOT upgrade to cert-manager v1.22.0.
+        assert!(!should_upgrade_cert_manager(
+            (1, 31),
+            (1, 17, 1),
+            CERT_MANAGER_VERSION
+        ));
+        assert!(!should_upgrade_cert_manager(
+            (1, 33),
+            (1, 17, 1),
+            CERT_MANAGER_VERSION
+        ));
+        // k8s >= 1.34 upgrades v1.17.1 -> v1.22.0, and skips once on v1.22.0.
+        assert!(should_upgrade_cert_manager(
+            (1, 34),
+            (1, 17, 1),
+            CERT_MANAGER_VERSION
+        ));
+        assert!(should_upgrade_cert_manager(
+            (1, 37),
+            (1, 21, 4),
+            CERT_MANAGER_VERSION
+        ));
+        assert!(!should_upgrade_cert_manager(
+            (1, 37),
+            (1, 22, 0),
+            CERT_MANAGER_VERSION
+        ));
+
+        let patch = render_cert_manager_ca_patch();
+        assert!(patch.contains("SSL_CERT_FILE"));
+        assert!(patch.contains("ucloud-root-ca"));
     }
 }

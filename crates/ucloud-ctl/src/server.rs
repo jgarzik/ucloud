@@ -68,11 +68,12 @@ use crate::elevation::{
 };
 use crate::k8s::{
     delete_k8s_node, elevated_lease_k8s_name, issue_elevated_kubeconfig_token,
-    issue_user_kubeconfig_token, probe_k8s_health,
-    reconcile_acme_service_endpoints, reconcile_user_namespace,
-    render_kubeconfig_yaml, revoke_elevated_k8s_lease, revoke_user_k8s_access,
+    issue_user_kubeconfig_token, probe_cert_manager_version, probe_k8s_health,
+    reconcile_acme_service_endpoints, reconcile_cert_manager,
+    reconcile_user_namespace, render_kubeconfig_yaml,
+    revoke_elevated_k8s_lease, revoke_user_k8s_access,
     sweep_legacy_standing_admin_bindings, sweep_orphaned_k8s_elevation_leases,
-    uncordon_k8s_node, ELEVATION_K8S_NAMESPACE,
+    uncordon_k8s_node, CERT_MANAGER_VERSION, ELEVATION_K8S_NAMESPACE,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -97,7 +98,8 @@ use crate::store::{
 use crate::upgrade::{
     abort_upgrade_plan, create_upgrade_plan, download_upgrade_artifact,
     evaluate_upgrade_for_heartbeat, get_upgrade_status, report_upgrade_result,
-    retry_upgrade_plan, stage_upgrade_artifact, MAX_STAGE_ARTIFACT_BYTES,
+    retry_upgrade_plan, stage_upgrade_artifact, ACTIVE_UPGRADE_KEY,
+    MAX_STAGE_ARTIFACT_BYTES,
 };
 use crate::CtlError;
 
@@ -337,6 +339,79 @@ fn spawn_storage_reconcile_task(state: AppState) {
     });
 }
 
+fn spawn_cert_manager_reconcile_task(state: AppState) {
+    tokio::spawn(async move {
+        let mut endpoint_slice_synced = state.kubeconfig().is_none();
+        loop {
+            tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
+            if !endpoint_slice_synced
+                && probe_cert_manager_version(state.kubeconfig())
+                    .await
+                    .is_some()
+            {
+                let nodes: Vec<NodeRecord> =
+                    list_json(state.store(), "/ucloud/nodes/")
+                        .await
+                        .unwrap_or_default();
+                let ctrl_ips: Vec<std::net::Ipv4Addr> = nodes
+                    .iter()
+                    .filter(|n| {
+                        n.role == NodeRole::Controller
+                            && n.state != NodeState::Revoked
+                    })
+                    .map(|n| n.wireguard_ip)
+                    .collect();
+                if !ctrl_ips.is_empty() {
+                    reconcile_acme_service_endpoints(
+                        state.kubeconfig(),
+                        &ctrl_ips,
+                        state.config().network.api_port,
+                    )
+                    .await;
+                    endpoint_slice_synced = true;
+                }
+            }
+            if state.cert_manager_reconciled_version().await.as_deref()
+                == Some(CERT_MANAGER_VERSION)
+            {
+                continue;
+            }
+            // Never race a cert-manager rollout with an in-flight k3s upgrade.
+            let upgrade_active = get_json::<ucloud_api::ClusterUpgradePlan>(
+                state.store(),
+                ACTIVE_UPGRADE_KEY,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+            if upgrade_active {
+                continue;
+            }
+            let Ok(manifest) = state.current_manifest().await else {
+                continue;
+            };
+            match reconcile_cert_manager(
+                state.kubeconfig(),
+                &manifest.ca_bundle_pem(),
+            )
+            .await
+            {
+                Ok(Some(ver)) => {
+                    state.mark_cert_manager_reconciled(&ver).await;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "background cert-manager reconciliation failed; will retry"
+                    );
+                }
+            }
+        }
+    });
+}
+
 async fn reap_expired_elevation_leases(state: &AppState) {
     let Ok(leases) = list_json::<ElevationLeaseRecord>(
         state.store(),
@@ -432,6 +507,7 @@ pub async fn serve_tls(
     );
     spawn_lease_reaper_task(state.clone());
     spawn_storage_reconcile_task(state.clone());
+    spawn_cert_manager_reconcile_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
