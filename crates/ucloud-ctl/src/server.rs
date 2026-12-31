@@ -832,12 +832,21 @@ async fn get_status(
     let pools = load_storage_pools_readonly(&state, &nodes)
         .await
         .unwrap_or_default();
-    let storage_engine_ready = if is_longhorn_enabled_for_fleet(&state, &nodes)
-    {
-        crate::storage::probe_longhorn_ready_cached(&state).await
-    } else {
-        k3s_healthy
-    };
+    let (storage_engine, storage_engine_ready) =
+        if is_longhorn_enabled_for_fleet(&state, &nodes) {
+            (
+                Some(state.config().storage.distributed_block_engine.clone()),
+                crate::storage::probe_longhorn_ready_cached(&state).await,
+            )
+        } else if state.config().storage.distributed_block_engine == "longhorn"
+        {
+            (Some("local-path".to_string()), k3s_healthy)
+        } else {
+            (
+                Some(state.config().storage.distributed_block_engine.clone()),
+                k3s_healthy,
+            )
+        };
     let default_user_quota = Some(compute_auto_user_quotas(
         &nodes,
         &state.config().user_quotas,
@@ -868,6 +877,7 @@ async fn get_status(
         total_fs_bytes: cap.fs_bytes,
         available_fs_bytes: cap.available_fs_bytes,
         storage_pool_count: pools.len(),
+        storage_engine,
         storage_engine_ready,
         total_gpus: cap.gpus,
         default_user_quota,

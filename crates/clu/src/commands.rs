@@ -549,8 +549,9 @@ pub async fn cmd_status(
         }
     );
     if st.storage_pool_count > 0 {
+        let engine = st.storage_engine.as_deref().unwrap_or("longhorn");
         println!(
-            "Storage:      longhorn={}, {} pool(s) (run `clu df`)",
+            "Storage:      {engine}={}, {} pool(s) (run `clu df`)",
             if st.storage_engine_ready {
                 "ready"
             } else {
@@ -583,7 +584,14 @@ fn print_status_capacity_and_quota(st: &ClusterStatus) {
             let total = crate::format::format_bytes_binary(st.total_fs_bytes);
             let avail =
                 crate::format::format_bytes_binary(st.available_fs_bytes);
-            format!(", {total} fs ({avail} avail)")
+            if st.unclaimed_storage_bytes > 0 {
+                let free = crate::format::format_bytes_binary(
+                    st.unclaimed_storage_bytes,
+                );
+                format!(", {total} fs ({avail} avail) + {free} free")
+            } else {
+                format!(", {total} fs ({avail} avail)")
+            }
         } else if st.total_storage_bytes > 0 {
             let total =
                 crate::format::format_bytes_binary(st.total_storage_bytes);

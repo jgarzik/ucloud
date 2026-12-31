@@ -778,6 +778,8 @@ pub struct ClusterStatus {
     pub available_fs_bytes: u64,
     #[serde(default)]
     pub storage_pool_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_engine: Option<String>,
     #[serde(default)]
     pub storage_engine_ready: bool,
     #[serde(default)]

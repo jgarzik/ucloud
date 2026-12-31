@@ -51,9 +51,9 @@ max_concurrent_nodes = 1
 
 [storage]
 phase1_local_path = true
-distributed_block_engine = "longhorn" # activates on 1-node clusters (1 -> 2 auto-promote)
+distributed_block_engine = "longhorn" # activates once enrolled nodes >= min_nodes
 object_storage_engine = "garage"
-auto_enable_distributed_min_nodes = 2
+auto_enable_distributed_min_nodes = 1
 
 [user_quotas]
 mode = "unlimited" # "unlimited" (fair-share default), "auto", or "fixed"
