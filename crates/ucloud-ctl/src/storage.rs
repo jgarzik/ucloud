@@ -21,7 +21,7 @@ use ucloud_core::{
 };
 
 use crate::k8s::{
-    apply_yaml, kubectl_bin, parse_cert_manager_image_version,
+    apply_yaml, kubectl_bin, parse_image_semver, parse_semver_triple,
     probe_k8s_server_version,
 };
 use crate::server::{
@@ -648,32 +648,35 @@ pub fn compute_pool_status(
 /// running `longhorn-manager` version (if installed) and live Kubernetes
 /// `(major, minor)` version.
 ///
-/// Fresh installs on Kubernetes `>= 1.34` go directly to
-/// [`LONGHORN_CHART_VERSION`] (`1.13.1`). Existing `1.11.x` clusters step
-/// through `1.12.2` first (Longhorn forbids skipping minor versions), and
-/// clusters on Kubernetes `< 1.34` stay on `1.12.2` until `k3s` reaches
-/// `>= 1.34`.
+/// Returns `None` when the installed version is already at or newer than
+/// [`LONGHORN_CHART_VERSION`] (never downgrading). Fresh installs on
+/// Kubernetes `>= 1.34` go directly to [`LONGHORN_CHART_VERSION`] (`1.13.1`).
+/// Existing `1.11.x` clusters step through `1.12.2` first (Longhorn forbids
+/// skipping minor versions), and clusters on Kubernetes `< 1.34` stay on
+/// `1.12.2` until `k3s` reaches `>= 1.34`.
 #[must_use]
 pub fn select_longhorn_chart_version(
     installed_manager: Option<(u32, u32, u32)>,
-    k8s_ver: Option<(u32, u32)>,
-) -> &'static str {
-    let k8s_supports_1_13 = match k8s_ver {
-        Some((maj, min)) => {
-            maj > 1 || (maj == 1 && min >= LONGHORN_1_13_MIN_K8S_MINOR)
+    k8s_ver: (u32, u32),
+) -> Option<&'static str> {
+    let target = parse_semver_triple(LONGHORN_CHART_VERSION)?;
+    if let Some(installed) = installed_manager {
+        if installed >= target {
+            return None;
         }
-        None => installed_manager.is_none(),
-    };
+    }
+    let k8s_supports_1_13 = k8s_ver.0 > 1
+        || (k8s_ver.0 == 1 && k8s_ver.1 >= LONGHORN_1_13_MIN_K8S_MINOR);
     match installed_manager {
-        Some((1, m, _)) if m < 12 => LONGHORN_STEP_1_12_VERSION,
+        Some((1, m, _)) if m < 12 => Some(LONGHORN_STEP_1_12_VERSION),
         None | Some((1, 12, _)) => {
             if k8s_supports_1_13 {
-                LONGHORN_CHART_VERSION
+                Some(LONGHORN_CHART_VERSION)
             } else {
-                LONGHORN_STEP_1_12_VERSION
+                Some(LONGHORN_STEP_1_12_VERSION)
             }
         }
-        Some(_) => LONGHORN_CHART_VERSION,
+        Some(_) => Some(LONGHORN_CHART_VERSION),
     }
 }
 
@@ -948,9 +951,13 @@ pub fn is_longhorn_enabled_for_fleet(
     enrolled >= min_nodes
 }
 
+/// Probes the installed `longhorn-manager` DaemonSet image version.
+/// Distinguishes `NotFound` (`Ok(None)`) from transient `kubectl` failures
+/// (`Err`) so an API hiccup can never misclassify an existing cluster as a
+/// fresh install.
 async fn probe_longhorn_manager_version(
     kc_path: &Path,
-) -> Option<(u32, u32, u32)> {
+) -> Result<Option<(u32, u32, u32)>, String> {
     let out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -965,12 +972,102 @@ async fn probe_longhorn_manager_version(
         ])
         .output()
         .await
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("NotFound") || stderr.contains("not found") {
+            return Ok(None);
+        }
+        return Err(stderr.trim().to_string());
     }
     let image = String::from_utf8_lossy(&out.stdout);
-    parse_cert_manager_image_version(&image)
+    parse_image_semver(&image).map(Some).ok_or_else(|| {
+        format!("unparseable longhorn-manager image tag: `{}`", image.trim())
+    })
+}
+
+/// Checks that `longhorn-manager` DaemonSet rollout has fully converged across
+/// all scheduled nodes (preventing mid-rollout minor jumps like `1.12 -> 1.13`).
+async fn longhorn_manager_rollout_converged(kc_path: &Path) -> bool {
+    let Ok(out) = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            LONGHORN_NAMESPACE,
+            "get",
+            "daemonset",
+            "longhorn-manager",
+            "-o",
+            "json",
+            "--request-timeout=5s",
+        ])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    else {
+        return false;
+    };
+    let gen = val
+        .pointer("/metadata/generation")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let obs = val
+        .pointer("/status/observedGeneration")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(-1);
+    let desired = val
+        .pointer("/status/desiredNumberScheduled")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let updated = val
+        .pointer("/status/updatedNumberScheduled")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let ready = val
+        .pointer("/status/numberReady")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    gen > 0
+        && obs == gen
+        && desired > 0
+        && updated == desired
+        && ready == desired
+}
+
+/// Returns `true` when k3s's `helm-install-longhorn` Job is still actively
+/// running in `kube-system`.
+async fn longhorn_helm_job_active(kc_path: &Path) -> bool {
+    let Ok(out) = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            "kube-system",
+            "get",
+            "job",
+            "helm-install-longhorn",
+            "-o",
+            "jsonpath={.status.active}",
+            "--request-timeout=5s",
+        ])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(0)
+        > 0
 }
 
 async fn reconcile_longhorn_chart_version(
@@ -982,7 +1079,10 @@ async fn reconcile_longhorn_chart_version(
     {
         return Ok(());
     }
-    let installed_mgr = probe_longhorn_manager_version(kc_path).await;
+    let installed_mgr = probe_longhorn_manager_version(kc_path).await?;
+    let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
+        return Ok(());
+    };
     // Never trigger a Day-2 Longhorn chart upgrade while a rolling k3s/etcd
     // upgrade plan is in flight.
     if installed_mgr.is_some() {
@@ -998,11 +1098,20 @@ async fn reconcile_longhorn_chart_version(
             return Ok(());
         }
     }
-    let k8s_ver = probe_k8s_server_version(Some(kc_path)).await;
-    let desired = select_longhorn_chart_version(installed_mgr, k8s_ver);
+    let Some(desired) = select_longhorn_chart_version(installed_mgr, k8s_ver)
+    else {
+        state
+            .mark_longhorn_chart_applied(LONGHORN_CHART_VERSION)
+            .await;
+        return Ok(());
+    };
     if let Some(cur) = installed_mgr {
         let cur_str = format!("{}.{}.{}", cur.0, cur.1, cur.2);
-        if cur_str != desired && !probe_longhorn_ready(Some(kc_path)).await {
+        if cur_str != desired
+            && (!probe_longhorn_ready(Some(kc_path)).await
+                || !longhorn_manager_rollout_converged(kc_path).await
+                || longhorn_helm_job_active(kc_path).await)
+        {
             return Ok(());
         }
     }
@@ -2635,31 +2744,36 @@ mod tests {
         // Stepped Longhorn version selection:
         // - Fresh k8s >= 1.34 goes straight to 1.13.1.
         assert_eq!(
-            select_longhorn_chart_version(None, Some((1, 37))),
-            LONGHORN_CHART_VERSION
+            select_longhorn_chart_version(None, (1, 37)),
+            Some(LONGHORN_CHART_VERSION)
         );
         // - Fresh k8s < 1.34 falls back to 1.12.2.
         assert_eq!(
-            select_longhorn_chart_version(None, Some((1, 31))),
-            LONGHORN_STEP_1_12_VERSION
+            select_longhorn_chart_version(None, (1, 31)),
+            Some(LONGHORN_STEP_1_12_VERSION)
         );
         // - Existing 1.11.3 MUST step through 1.12.2 even on k8s 1.37.
         assert_eq!(
-            select_longhorn_chart_version(Some((1, 11, 3)), Some((1, 37))),
-            LONGHORN_STEP_1_12_VERSION
+            select_longhorn_chart_version(Some((1, 11, 3)), (1, 37)),
+            Some(LONGHORN_STEP_1_12_VERSION)
         );
         // - Existing 1.12.2 holds on k8s < 1.34 and advances once k8s >= 1.34.
         assert_eq!(
-            select_longhorn_chart_version(Some((1, 12, 2)), Some((1, 33))),
-            LONGHORN_STEP_1_12_VERSION
+            select_longhorn_chart_version(Some((1, 12, 2)), (1, 33)),
+            Some(LONGHORN_STEP_1_12_VERSION)
         );
         assert_eq!(
-            select_longhorn_chart_version(Some((1, 12, 2)), Some((1, 34))),
-            LONGHORN_CHART_VERSION
+            select_longhorn_chart_version(Some((1, 12, 2)), (1, 34)),
+            Some(LONGHORN_CHART_VERSION)
+        );
+        // - Already on 1.13.1 or newer never re-applies or downgrades.
+        assert_eq!(
+            select_longhorn_chart_version(Some((1, 13, 1)), (1, 37)),
+            None
         );
         assert_eq!(
-            select_longhorn_chart_version(Some((1, 13, 1)), Some((1, 37))),
-            LONGHORN_CHART_VERSION
+            select_longhorn_chart_version(Some((1, 13, 2)), (1, 37)),
+            None
         );
     }
 

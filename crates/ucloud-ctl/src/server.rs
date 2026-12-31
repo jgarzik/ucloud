@@ -339,6 +339,52 @@ fn spawn_storage_reconcile_task(state: AppState) {
     });
 }
 
+const CERT_MANAGER_LOCK_KEY: &str =
+    "/ucloud/platform/cert-manager-upgrade-lock";
+const CERT_MANAGER_LOCK_TTL_SECS: i64 = 300;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PlatformUpgradeLock {
+    holder: String,
+    expires_at: chrono::DateTime<Utc>,
+}
+
+async fn try_acquire_cert_manager_lock(state: &AppState) -> bool {
+    let holder = state
+        .local_node_id()
+        .map_or_else(|| "local-controller".to_string(), ToString::to_string);
+    let now = Utc::now();
+    let existing = get_json_with_rev::<PlatformUpgradeLock>(
+        state.store(),
+        CERT_MANAGER_LOCK_KEY,
+    )
+    .await
+    .ok()
+    .flatten();
+    let expected_rev = match existing {
+        Some((lock, rev)) => {
+            if lock.holder != holder && lock.expires_at > now {
+                return false;
+            }
+            rev
+        }
+        None => 0,
+    };
+    let next = PlatformUpgradeLock {
+        holder,
+        expires_at: now
+            + chrono::Duration::seconds(CERT_MANAGER_LOCK_TTL_SECS),
+    };
+    compare_and_put_json(
+        state.store(),
+        CERT_MANAGER_LOCK_KEY,
+        expected_rev,
+        &next,
+    )
+    .await
+    .unwrap_or(false)
+}
+
 fn spawn_cert_manager_reconcile_task(state: AppState) {
     tokio::spawn(async move {
         let mut endpoint_slice_synced = state.kubeconfig().is_none();
@@ -361,13 +407,14 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
                     })
                     .map(|n| n.wireguard_ip)
                     .collect();
-                if !ctrl_ips.is_empty() {
-                    reconcile_acme_service_endpoints(
+                if !ctrl_ips.is_empty()
+                    && reconcile_acme_service_endpoints(
                         state.kubeconfig(),
                         &ctrl_ips,
                         state.config().network.api_port,
                     )
-                    .await;
+                    .await
+                {
                     endpoint_slice_synced = true;
                 }
             }
@@ -388,15 +435,20 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
             if upgrade_active {
                 continue;
             }
+            if !try_acquire_cert_manager_lock(&state).await {
+                continue;
+            }
             let Ok(manifest) = state.current_manifest().await else {
+                let _ = state.store().delete(CERT_MANAGER_LOCK_KEY).await;
                 continue;
             };
-            match reconcile_cert_manager(
+            let res = reconcile_cert_manager(
                 state.kubeconfig(),
                 &manifest.ca_bundle_pem(),
             )
-            .await
-            {
+            .await;
+            let _ = state.store().delete(CERT_MANAGER_LOCK_KEY).await;
+            match res {
                 Ok(Some(ver)) => {
                     state.mark_cert_manager_reconciled(&ver).await;
                 }

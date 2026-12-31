@@ -569,6 +569,7 @@ pub fn ensure_k3s_server_tls_config_at(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Renders the `k3s.service` systemd unit for a primary (`--cluster-init`) or
 /// secondary HA (`--server <url>`) controller. Tokens are read strictly from
 /// `0600` `/etc/rancher/k3s/k3s.env`, never placed on command-line argv.
 pub fn render_k3s_server_unit(
@@ -818,7 +819,7 @@ pub fn write_k3s_custom_cas(cas: &K3sCaBundle, org_chain: &str) -> Result<()> {
 }
 
 /// Deploys `cert-manager`, injects our Org Root CA into `cert-manager`'s
-/// trust store (`SSL_CERT_FILE`), creates the HA `Service/Endpoints`
+/// trust store (`SSL_CERT_FILE`), creates the HA `Service/EndpointSlice`
 /// (`ucloud-ctl-acme`) and EAB secret strictly inside the `cert-manager`
 /// namespace, and configures the `ucloud-ca` ClusterIssuer.
 pub fn deploy_cert_manager_with_org_ca(

@@ -28,8 +28,8 @@ use ucloud_core::{authorize, Action, HaMode, NodeRole, NodeState, Role};
 use uuid::Uuid;
 
 use crate::k8s::{
-    cordon_k8s_node, drain_k8s_node, parse_k8s_major_minor,
-    probe_k8s_server_version, uncordon_k8s_node,
+    cordon_k8s_node, drain_k8s_node, parse_k3s_node_version,
+    parse_k8s_major_minor, probe_k8s_server_version, uncordon_k8s_node,
 };
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
@@ -842,9 +842,48 @@ pub fn validate_k3s_minor_step(
     Ok(())
 }
 
-/// Determines the lowest active Kubernetes `(major, minor)` across the live
-/// API server and enrolled nodes, then verifies any `K3s` upgrade target
-/// advances by at most one minor version.
+/// Validates a `k3s` upgrade target against every active Kubernetes
+/// `(major, minor)` version observed in the cluster (blocking both `> +1`
+/// minor skips on lagging nodes and minor downgrades on already-upgraded
+/// controllers/nodes).
+pub fn validate_k3s_upgrade_against_versions(
+    observed: &[(u32, u32)],
+    target_version: &str,
+) -> Result<(), String> {
+    for &ver in observed {
+        validate_k3s_minor_step(ver, target_version)?;
+    }
+    Ok(())
+}
+
+fn collect_observed_k3s_versions(
+    server_ver: Option<(u32, u32)>,
+    all_nodes: &[ucloud_core::NodeRecord],
+) -> Vec<(u32, u32)> {
+    let mut versions = Vec::new();
+    if let Some(v) = server_ver {
+        versions.push(v);
+    }
+    for node in all_nodes {
+        if node.state == NodeState::Revoked {
+            continue;
+        }
+        if let Some(v) = node
+            .capabilities
+            .k3s_version
+            .as_deref()
+            .and_then(parse_k3s_node_version)
+        {
+            if !versions.contains(&v) {
+                versions.push(v);
+            }
+        }
+    }
+    versions
+}
+
+/// Validates any `K3s` upgrade target against both the live Kubernetes API
+/// server version and all active enrolled nodes' reported `k3s` versions.
 async fn validate_k3s_upgrade_step_for_cluster(
     state: &AppState,
     all_nodes: &[ucloud_core::NodeRecord],
@@ -858,29 +897,10 @@ async fn validate_k3s_upgrade_step_for_cluster(
         return Ok(());
     }
 
-    let mut min_ver = probe_k8s_server_version(state.kubeconfig()).await;
-    for node in all_nodes {
-        if node.state == NodeState::Revoked {
-            continue;
-        }
-        if let Some(v) = node
-            .capabilities
-            .k3s_version
-            .as_deref()
-            .and_then(parse_k8s_major_minor)
-        {
-            min_ver = Some(match min_ver {
-                Some(cur) => cur.min(v),
-                None => v,
-            });
-        }
-    }
-
-    let Some(current) = min_ver else {
-        return Ok(());
-    };
+    let server_ver = probe_k8s_server_version(state.kubeconfig()).await;
+    let observed = collect_observed_k3s_versions(server_ver, all_nodes);
     for target in k3s_targets {
-        validate_k3s_minor_step(current, &target.version)
+        validate_k3s_upgrade_against_versions(&observed, &target.version)
             .map_err(CtlError::BadRequest)?;
     }
     Ok(())
@@ -937,5 +957,74 @@ mod tests {
         assert!(major_err.contains("major version"));
 
         assert!(validate_k3s_minor_step((1, 31), "bogus").is_err());
+    }
+
+    #[test]
+    fn k3s_guard_handles_real_node_lines_mixed_versions_and_revoked_nodes() {
+        use std::net::Ipv4Addr;
+        use ucloud_core::{ClusterId, NodeCapabilities, NodeId, NodeRecord};
+
+        let make_node = |name: &str, state: NodeState, ver: &str| NodeRecord {
+            node_id: NodeId::new(),
+            cluster_id: ClusterId::new(),
+            hostname: name.to_string(),
+            role: NodeRole::Worker,
+            state,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 10),
+            wireguard_pubkey: "pk".to_string(),
+            endpoint: None,
+            capabilities: NodeCapabilities {
+                k3s_version: Some(ver.to_string()),
+                ..NodeCapabilities::default()
+            },
+            enrolled_at: Utc::now(),
+            last_seen: Utc::now(),
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
+            site: "default".to_string(),
+        };
+
+        let nodes = vec![
+            make_node(
+                "ctrl1",
+                NodeState::Ready,
+                "k3s version v1.32.13+k3s1 (abcdef01)",
+            ),
+            make_node(
+                "worker1",
+                NodeState::Ready,
+                "k3s version v1.31.6+k3s1 (15f95273)",
+            ),
+            make_node(
+                "revoked-old",
+                NodeState::Revoked,
+                "k3s version v1.28.0+k3s1 (00000000)",
+            ),
+        ];
+
+        let observed = collect_observed_k3s_versions(Some((1, 32)), &nodes);
+        assert_eq!(observed, vec![(1, 32), (1, 31)]);
+        // Completing the 1.32 upgrade is allowed.
+        assert!(validate_k3s_upgrade_against_versions(
+            &observed,
+            "v1.32.13+k3s1"
+        )
+        .is_ok());
+        // Jumping to 1.33 is rejected because worker1 is still on 1.31.
+        assert!(validate_k3s_upgrade_against_versions(
+            &observed,
+            "v1.33.13+k3s2"
+        )
+        .is_err());
+        // Downgrading ctrl1 (1.32) back to 1.31 is rejected.
+        assert!(validate_k3s_upgrade_against_versions(
+            &observed,
+            "v1.31.6+k3s1"
+        )
+        .is_err());
     }
 }

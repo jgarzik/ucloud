@@ -118,8 +118,8 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
     (k3s_ok, cm_ok)
 }
 
-/// Parses a Kubernetes or k3s version string (e.g. `v1.31.6+k3s1`, `1.34`,
-/// `34+`) into `(major, minor)`.
+/// Parses a Kubernetes or k3s semver string (e.g. `v1.31.6+k3s1`, `1.34+`)
+/// into `(major, minor)`.
 #[must_use]
 pub fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
     let trimmed = raw.trim().trim_start_matches('v');
@@ -129,6 +129,20 @@ pub fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
     let minor_raw = parts.next()?.trim_end_matches('+');
     let minor = minor_raw.parse::<u32>().ok()?;
     Some((major, minor))
+}
+
+/// Parses a node-reported `k3s --version` line (e.g.
+/// `k3s version v1.31.6+k3s1 (15f95273)`) or bare version string into
+/// `(major, minor)`.
+#[must_use]
+pub fn parse_k3s_node_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let token = trimmed
+        .strip_prefix("k3s version ")
+        .unwrap_or(trimmed)
+        .split_whitespace()
+        .next()?;
+    parse_k8s_major_minor(token)
 }
 
 /// Pinned upstream `cert-manager` version deployed on bootstrap and targeted by
@@ -152,12 +166,10 @@ pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Extracts the `cert-manager` semver from a container image reference such as
+/// Extracts a semver triple from a container image reference such as
 /// `quay.io/jetstack/cert-manager-controller:v1.17.1` (with or without digest).
 #[must_use]
-pub fn parse_cert_manager_image_version(
-    image: &str,
-) -> Option<(u32, u32, u32)> {
+pub fn parse_image_semver(image: &str) -> Option<(u32, u32, u32)> {
     let without_digest = image.trim().split('@').next()?;
     let tag = without_digest.rsplit_once(':')?.1;
     parse_semver_triple(tag)
@@ -237,16 +249,62 @@ pub async fn probe_cert_manager_version(
         return None;
     }
     let image = String::from_utf8_lossy(&out.stdout);
-    parse_cert_manager_image_version(&image)
+    parse_image_semver(&image)
+}
+
+async fn cert_manager_has_org_ca_patch(kc_path: &Path) -> bool {
+    let Ok(out) = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            "cert-manager",
+            "get",
+            "deployment",
+            "cert-manager",
+            "-o",
+            "jsonpath={.spec.template.spec.containers[0].env[*].name}",
+            "--request-timeout=5s",
+        ])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|name| name == "SSL_CERT_FILE")
+}
+
+async fn wait_cert_manager_rollout(kc_path: &Path) -> Result<(), String> {
+    for deploy in [
+        "deployment/cert-manager",
+        "deployment/cert-manager-cainjector",
+        "deployment/cert-manager-webhook",
+    ] {
+        run_kubectl(
+            kc_path,
+            &[
+                "-n",
+                "cert-manager",
+                "rollout",
+                "status",
+                deploy,
+                "--timeout=180s",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Day-2 k8s-version-gated `cert-manager` reconciler.
 ///
 /// Upgrades an existing `cert-manager` installation to [`CERT_MANAGER_VERSION`]
-/// only once the live Kubernetes API server has reached at least
-/// `v1.34`, re-applying the `ucloud-root-ca` ConfigMap and `SSL_CERT_FILE`
-/// deployment patch afterward. Returns `Ok(Some(version))` once the cluster is
-/// confirmed on `>= CERT_MANAGER_VERSION`, or `Ok(None)` when deferred/absent.
+/// only once the live Kubernetes API server has reached at least `v1.34`,
+/// re-applying the `ucloud-root-ca` ConfigMap and `SSL_CERT_FILE` deployment
+/// patch afterward (and repairing a missing CA patch after any partial failure
+/// before reporting completion).
 pub async fn reconcile_cert_manager(
     kubeconfig: Option<&Path>,
     ca_bundle_pem: &str,
@@ -262,6 +320,10 @@ pub async fn reconcile_cert_manager(
         return Ok(None);
     };
     if installed >= target {
+        if !cert_manager_has_org_ca_patch(kc_path).await {
+            apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
+        }
+        wait_cert_manager_rollout(kc_path).await?;
         return Ok(Some(CERT_MANAGER_VERSION.to_string()));
     }
     let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
@@ -283,25 +345,7 @@ pub async fn reconcile_cert_manager(
     );
     run_kubectl(kc_path, &["apply", "-f", &manifest_url]).await?;
     apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
-
-    for deploy in [
-        "deployment/cert-manager",
-        "deployment/cert-manager-cainjector",
-        "deployment/cert-manager-webhook",
-    ] {
-        run_kubectl(
-            kc_path,
-            &[
-                "-n",
-                "cert-manager",
-                "rollout",
-                "status",
-                deploy,
-                "--timeout=180s",
-            ],
-        )
-        .await?;
-    }
+    wait_cert_manager_rollout(kc_path).await?;
     info!(
         version = CERT_MANAGER_VERSION,
         "cert-manager upgrade complete"
@@ -930,21 +974,22 @@ pub fn render_acme_endpoint_slice_yaml(
 /// Reconciles the HA `Service/ucloud-ctl-acme` and
 /// `EndpointSlice/ucloud-ctl-acme` inside the `cert-manager` namespace to point
 /// to all active controllers, removing any legacy `v1 Endpoints` object.
+/// Returns `true` when the `EndpointSlice` was successfully applied.
 pub async fn reconcile_acme_service_endpoints(
     kubeconfig: Option<&Path>,
     controller_ips: &[std::net::Ipv4Addr],
     api_port: u16,
-) {
+) -> bool {
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
-        return;
+        return false;
     };
     if controller_ips.is_empty() {
-        return;
+        return false;
     }
     let yaml = render_acme_endpoint_slice_yaml(controller_ips, api_port);
     if let Err(err) = apply_yaml(kc_path, &yaml).await {
         warn!(error = %err, "failed to reconcile ucloud-ctl-acme EndpointSlice");
-        return;
+        return false;
     }
     // Remove deprecated legacy core/v1 Endpoints object left by pre-v0.3
     // bootstraps only after EndpointSlice is safely applied.
@@ -963,6 +1008,7 @@ pub async fn reconcile_acme_service_endpoints(
         .stderr(Stdio::null())
         .status()
         .await;
+    true
 }
 
 /// Removes a revoked node object from Kubernetes (`kubectl delete node`).
@@ -1770,6 +1816,12 @@ mod tests {
         assert_eq!(parse_k8s_major_minor("v1.37.4+k3s1"), Some((1, 37)));
         assert_eq!(parse_k8s_major_minor("1.34+"), Some((1, 34)));
         assert_eq!(parse_k8s_major_minor("not-a-version"), None);
+        assert_eq!(
+            parse_k3s_node_version("k3s version v1.31.6+k3s1 (15f95273)"),
+            Some((1, 31))
+        );
+        assert_eq!(parse_k3s_node_version("v1.37.4+k3s1"), Some((1, 37)));
+        assert_eq!(parse_k3s_node_version("unknown"), None);
 
         let yaml = render_acme_endpoint_slice_yaml(
             &[
@@ -1789,13 +1841,13 @@ mod tests {
     #[test]
     fn cert_manager_upgrade_gate_requires_k8s_1_34_and_older_version() {
         assert_eq!(
-            parse_cert_manager_image_version(
+            parse_image_semver(
                 "quay.io/jetstack/cert-manager-controller:v1.17.1"
             ),
             Some((1, 17, 1))
         );
         assert_eq!(
-            parse_cert_manager_image_version(
+            parse_image_semver(
                 "quay.io/jetstack/cert-manager-controller:v1.22.0@sha256:abcd"
             ),
             Some((1, 22, 0))
