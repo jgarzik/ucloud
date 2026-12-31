@@ -1041,6 +1041,16 @@ pub fn render_node_capability_labels(
         format!("ucloud.io/storage-unclaimed-disks={unclaimed}"),
         format!("ucloud.io/gpu-count={gpu_count}"),
     ];
+    if let Some(root_media) = caps.root_media_type() {
+        let val = match root_media {
+            DiskMediaType::Nvme => "nvme",
+            DiskMediaType::Ssd => "ssd",
+            DiskMediaType::Hdd => "hdd",
+        };
+        labels.push(format!("ucloud.io/storage-root-media={val}"));
+    } else {
+        labels.push("ucloud.io/storage-root-media-".to_string());
+    }
     if let Some(first_gpu) = caps.gpus.first() {
         labels.push(format!("ucloud.io/gpu-vendor={}", first_gpu.vendor));
     } else if gpu_count == 0 {

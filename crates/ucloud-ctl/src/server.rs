@@ -87,8 +87,8 @@ use crate::state::{merge_node_status, AppState};
 use crate::storage::{
     create_storage_pool, delete_storage_pool, ensure_auto_storage_pools,
     get_storage_df, get_storage_pool, list_storage_pools,
-    probe_longhorn_ready, reconcile_cluster_storage, set_default_storage_pool,
-    set_node_site, update_storage_pool,
+    reconcile_cluster_storage, set_default_storage_pool, set_node_site,
+    update_storage_pool,
 };
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
@@ -319,6 +319,14 @@ fn spawn_lease_reaper_task(state: AppState) {
             }
             tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
             reap_expired_elevation_leases(&state).await;
+        }
+    });
+}
+
+fn spawn_storage_reconcile_task(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
             if let Err(err) = reconcile_cluster_storage(&state).await {
                 warn!(
                     error = %err,
@@ -423,6 +431,7 @@ pub async fn serve_tls(
         initial_serial,
     );
     spawn_lease_reaper_task(state.clone());
+    spawn_storage_reconcile_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -823,7 +832,7 @@ async fn get_status(
     let pools = ensure_auto_storage_pools(&state).await.unwrap_or_default();
     let storage_engine_ready =
         if state.config().storage.distributed_block_engine == "longhorn" {
-            probe_longhorn_ready(state.kubeconfig()).await
+            crate::storage::probe_longhorn_ready_cached(&state).await
         } else {
             k3s_healthy
         };
@@ -1038,6 +1047,10 @@ async fn register_controller(
     if let Some(ep) = &req.endpoint {
         validate_wg_endpoint(ep)?;
     }
+    if let Some(site) = &req.site {
+        ucloud_core::validate_site_name(site)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    }
 
     let (existing_nodes, manifest_rev) =
         validate_controller_registration(&state, &req).await?;
@@ -1055,10 +1068,6 @@ async fn register_controller(
         ));
     }
 
-    if let Some(site) = &req.site {
-        ucloud_core::validate_site_name(site)
-            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
-    }
     let new_ctrl = NodeRecord {
         node_id: req.node_id.clone(),
         cluster_id: state.cluster0_id().clone(),
@@ -7179,13 +7188,13 @@ mod tests {
             && p.pool.replicas == 1
             && p.pool.site == "*"));
 
-        // Move node1 to `us` and join workers in `us` (NVMe) and `sgp` (HDD).
+        // Move node1 to `east` and join workers in `east` (NVMe) and `west` (HDD).
         let node0_id = srv.init.bootstrap_bundle.node0_id.clone();
         let updated_node0: NodeRecord = srv
             .admin
             .put(format!("{}/v1/nodes/{node0_id}/site", srv.base))
             .json(&SetNodeSiteRequest {
-                site: "us".to_string(),
+                site: "east".to_string(),
             })
             .send()
             .await
@@ -7193,22 +7202,22 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(updated_node0.site, "us");
+        assert_eq!(updated_node0.site, "east");
 
-        let us2 = join_worker_with_caps(
+        let east2 = join_worker_with_caps(
             &srv,
-            "us2",
-            sample_fs_caps(1700, DiskMediaType::Nvme),
+            "east-2",
+            sample_fs_caps(1000, DiskMediaType::Nvme),
         )
         .await;
-        let sgp1 = join_worker_with_caps(
+        let west1 = join_worker_with_caps(
             &srv,
-            "sgp1",
-            sample_fs_caps(1800, DiskMediaType::Hdd),
+            "west-1",
+            sample_fs_caps(2000, DiskMediaType::Hdd),
         )
         .await;
         for (nid, site) in
-            [(&us2.node.node_id, "us"), (&sgp1.node.node_id, "sgp")]
+            [(&east2.node.node_id, "east"), (&west1.node.node_id, "west")]
         {
             let r = srv
                 .admin
@@ -7222,7 +7231,7 @@ mod tests {
             assert!(r.status().is_success());
         }
 
-        // `us` auto-becomes default (2 ready nodes -> effective 2); `sgp` -> 1.
+        // `east` auto-becomes default (2 ready nodes -> effective 2); `west` -> 1.
         let df1: StorageDfResponse = srv
             .standing_admin
             .get(format!("{}/v1/storage/df", srv.base))
@@ -7232,16 +7241,18 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let us_pool = df1.pools.iter().find(|p| p.pool.name == "us").unwrap();
-        assert!(us_pool.pool.is_default);
-        assert_eq!(us_pool.ready_nodes, 2);
-        assert_eq!(us_pool.effective_replicas, 2);
-        assert_eq!(us_pool.storage_class, "ucloud-us");
-        assert!(us_pool.usable_capacity_bytes > 0);
-        let sgp_pool =
-            df1.pools.iter().find(|p| p.pool.name == "sgp").unwrap();
-        assert_eq!(sgp_pool.ready_nodes, 1);
-        assert_eq!(sgp_pool.effective_replicas, 1);
+        let east_pool =
+            df1.pools.iter().find(|p| p.pool.name == "east").unwrap();
+        assert!(east_pool.pool.is_default);
+        assert_eq!(east_pool.ready_nodes, 2);
+        assert_eq!(east_pool.effective_replicas, 2);
+        assert_eq!(east_pool.storage_class, "ucloud-east");
+        assert!(east_pool.usable_capacity_bytes > 0);
+        assert!(east_pool.available_bytes <= east_pool.usable_capacity_bytes);
+        let west_pool =
+            df1.pools.iter().find(|p| p.pool.name == "west").unwrap();
+        assert_eq!(west_pool.ready_nodes, 1);
+        assert_eq!(west_pool.effective_replicas, 1);
     }
 
     #[tokio::test]

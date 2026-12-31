@@ -61,6 +61,63 @@ pub struct NodeStateFile {
     pub applied_allow_breakglass_ssh: Option<bool>,
 }
 
+#[derive(Default)]
+struct HostStartupTasks {
+    k3s_reservations_done: bool,
+    storage_prereqs_done: bool,
+    last_prereqs_attempt: Option<std::time::Instant>,
+}
+
+/// Runs post-heartbeat host startup tasks (k3s reservations drop-in and
+/// Longhorn OS prerequisites) after WireGuard, firewall, and upgrade commit
+/// have already succeeded. Any transient failure leaves the task unmarked so
+/// it automatically retries on subsequent heartbeats.
+async fn run_post_heartbeat_host_tasks(
+    driver: &dyn OsDriver,
+    role: NodeRole,
+    tasks: &mut HostStartupTasks,
+    retry_cooldown: Duration,
+    spawn_blocking_prereqs: bool,
+) {
+    if !tasks.k3s_reservations_done {
+        match driver.reconcile_k3s_reservations(role) {
+            Ok(_) => tasks.k3s_reservations_done = true,
+            Err(err) => warn!(
+                error = %err,
+                "failed to reconcile k3s reservations drop-in; will retry"
+            ),
+        }
+    }
+    let retry_due = tasks
+        .last_prereqs_attempt
+        .is_none_or(|t| t.elapsed() >= retry_cooldown);
+    if !tasks.storage_prereqs_done && retry_due {
+        tasks.last_prereqs_attempt = Some(std::time::Instant::now());
+        let res = if spawn_blocking_prereqs {
+            match tokio::task::spawn_blocking(|| {
+                UbuntuLtsDriver.ensure_storage_host_prereqs()
+            })
+            .await
+            {
+                Ok(inner) => inner,
+                Err(err) => Err(anyhow::anyhow!(
+                    "storage prerequisites worker panicked: {err}"
+                )),
+            }
+        } else {
+            driver.ensure_storage_host_prereqs()
+        };
+        match res {
+            Ok(()) => tasks.storage_prereqs_done = true,
+            Err(err) => warn!(
+                error = %err,
+                "failed to reconcile Longhorn host storage prerequisites; \
+                 will retry"
+            ),
+        }
+    }
+}
+
 /// Runs the continuous node reconciliation and heartbeat loop.
 pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     let driver = UbuntuLtsDriver;
@@ -76,6 +133,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     );
 
     let mut needs_startup_reconcile = true;
+    let mut startup_tasks = HostStartupTasks::default();
     loop {
         if let Err(err) = reconcile_local_ssh_policy(
             &driver,
@@ -97,6 +155,14 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             Ok(reconciled) => {
                 if reconciled {
                     needs_startup_reconcile = false;
+                    run_post_heartbeat_host_tasks(
+                        &driver,
+                        state.role,
+                        &mut startup_tasks,
+                        Duration::from_secs(60),
+                        true,
+                    )
+                    .await;
                 } else {
                     record_pending_upgrade_hb_failure(
                         state_dir,
@@ -729,21 +795,6 @@ fn apply_heartbeat_response(
         }
     }
 
-    if force_reconcile {
-        if let Err(err) = driver.reconcile_k3s_reservations(state.role) {
-            warn!(
-                error = %err,
-                "failed to reconcile k3s reservations drop-in on startup"
-            );
-        }
-        if let Err(err) = driver.ensure_storage_host_prereqs() {
-            warn!(
-                error = %err,
-                "failed to reconcile Longhorn host storage prerequisites"
-            );
-        }
-    }
-
     if force_reconcile || manifest_advanced || psks_changed {
         match driver.configure_wireguard(
             state.wireguard_ip,
@@ -811,6 +862,7 @@ mod tests {
         fw_calls: AtomicUsize,
         k3s_res_calls: AtomicUsize,
         storage_prereq_calls: AtomicUsize,
+        fail_storage_prereq_calls: AtomicUsize,
         last_ssh_allowed: std::sync::Mutex<Option<bool>>,
     }
 
@@ -822,6 +874,7 @@ mod tests {
                 fw_calls: AtomicUsize::new(0),
                 k3s_res_calls: AtomicUsize::new(0),
                 storage_prereq_calls: AtomicUsize::new(0),
+                fail_storage_prereq_calls: AtomicUsize::new(0),
                 last_ssh_allowed: std::sync::Mutex::new(None),
             }
         }
@@ -868,6 +921,11 @@ mod tests {
         }
         fn ensure_storage_host_prereqs(&self) -> Result<()> {
             self.storage_prereq_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_storage_prereq_calls.load(Ordering::SeqCst) > 0 {
+                self.fail_storage_prereq_calls
+                    .fetch_sub(1, Ordering::SeqCst);
+                anyhow::bail!("simulated apt lock contention");
+            }
             Ok(())
         }
         fn collect_capabilities(&self) -> NodeCapabilities {
@@ -1247,89 +1305,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn startup_reconcile_applies_k3s_reservations_on_upgraded_node() {
-        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
-        let init =
-            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
-        let tmp = std::env::temp_dir()
-            .join(format!("clud-k3s-res-startup-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let manifest_path = tmp.join("manifest.json");
-        let state_path = tmp.join("state.json");
-        std::fs::write(
-            &manifest_path,
-            init.manifest.to_pretty_json().unwrap(),
-        )
-        .unwrap();
-
-        let mut state = NodeStateFile {
-            node_id: init.bootstrap_bundle.node0_id.clone(),
-            hostname: "node1".into(),
-            role: NodeRole::Controller,
-            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
-            wireguard_prefix_len: 16,
-            wireguard_port: 51820,
-            wireguard_private_key: "PRIV".into(),
-            peer_psks: BTreeMap::new(),
-            applied_maintenance_policy: Some(cfg.maintenance.clone()),
-            api_port: 8443,
-            expose_api_port: None,
-            expose_public_ingress: false,
-            allow_breakglass_ssh: false,
-            applied_allow_breakglass_ssh: Some(false),
-        };
-
+    #[tokio::test]
+    async fn startup_reconcile_applies_and_retries_host_tasks_on_upgraded_node(
+    ) {
         let driver = CountingDriver::new(0);
-        let hb = || NodeHeartbeatResponse {
-            manifest: init.manifest.clone(),
-            wireguard_peers: Vec::new(),
-            peer_psks: BTreeMap::new(),
-            reboot_lease_granted: false,
-            reboot_lock_id: None,
-            maintenance_policy: Some(cfg.maintenance.clone()),
-            promotion: None,
-            upgrade: None,
-        };
+        driver.fail_storage_prereq_calls.store(1, Ordering::SeqCst);
+        let mut tasks = HostStartupTasks::default();
 
-        // Simulate first startup heartbeat of a newly upgraded N binary after
-        // N-1 clud installed the .deb (manifest unchanged, force_reconcile=true).
-        apply_heartbeat_response(
+        // First post-heartbeat tick: k3s reservations succeed, storage prereqs
+        // hit transient failure and stay eligible for retry.
+        run_post_heartbeat_host_tasks(
             &driver,
-            &manifest_path,
-            &state_path,
-            &init.manifest,
-            &mut state,
-            hb(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            driver.k3s_res_calls.load(Ordering::SeqCst),
-            1,
-            "startup reconcile must apply k3s reservations drop-in on upgraded nodes"
-        );
-        assert_eq!(
-            driver.storage_prereq_calls.load(Ordering::SeqCst),
-            1,
-            "startup reconcile must ensure Longhorn host storage prerequisites"
-        );
-
-        // Steady-state heartbeats (force_reconcile=false) must not re-run it.
-        apply_heartbeat_response(
-            &driver,
-            &manifest_path,
-            &state_path,
-            &init.manifest,
-            &mut state,
-            hb(),
+            NodeRole::Worker,
+            &mut tasks,
+            Duration::ZERO,
             false,
         )
-        .unwrap();
+        .await;
         assert_eq!(driver.k3s_res_calls.load(Ordering::SeqCst), 1);
         assert_eq!(driver.storage_prereq_calls.load(Ordering::SeqCst), 1);
+        assert!(tasks.k3s_reservations_done);
+        assert!(!tasks.storage_prereqs_done);
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        // Second tick: k3s reservations not re-run; storage prereqs retried and
+        // now succeed.
+        run_post_heartbeat_host_tasks(
+            &driver,
+            NodeRole::Worker,
+            &mut tasks,
+            Duration::ZERO,
+            false,
+        )
+        .await;
+        assert_eq!(driver.k3s_res_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.storage_prereq_calls.load(Ordering::SeqCst), 2);
+        assert!(tasks.storage_prereqs_done);
+
+        // Steady-state tick: neither task re-runs once completed.
+        run_post_heartbeat_host_tasks(
+            &driver,
+            NodeRole::Worker,
+            &mut tasks,
+            Duration::ZERO,
+            false,
+        )
+        .await;
+        assert_eq!(driver.k3s_res_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.storage_prereq_calls.load(Ordering::SeqCst), 2);
     }
 }

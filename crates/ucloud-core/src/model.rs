@@ -49,9 +49,23 @@ pub fn default_node_site() -> String {
     DEFAULT_NODE_SITE.to_string()
 }
 
-/// Validates a node/pool site label (lowercase DNS label, 1..=63 chars).
+/// Validates a node/pool site label (lowercase DNS label, 1..=48 chars,
+/// excluding the reserved built-in `scratch` pool name).
 pub fn validate_site_name(site: &str) -> Result<(), crate::CoreError> {
-    crate::validate_dns_label(site, "site")
+    crate::validate_dns_label(site, "site")?;
+    if site.len() > 48 {
+        return Err(crate::CoreError::InvalidConfig(format!(
+            "site `{site}` exceeds 48 characters"
+        )));
+    }
+    if site == "scratch" {
+        return Err(crate::CoreError::InvalidConfig(
+            "site name `scratch` is reserved for the built-in local scratch \
+             pool"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a storage pool name (lowercase DNS label, 1..=48 chars).
@@ -145,13 +159,15 @@ impl StorageMediaFilter {
     }
 
     /// Longhorn disk tag matching this filter (`None` when `Any`).
+    /// Uses hyphenated format (`media-nvme`) because Longhorn's admission
+    /// webhook forbids colons in node and disk tags.
     #[must_use]
     pub const fn longhorn_disk_tag(self) -> Option<&'static str> {
         match self {
             Self::Any => None,
-            Self::Nvme => Some("media:nvme"),
-            Self::Ssd => Some("media:ssd"),
-            Self::Hdd => Some("media:hdd"),
+            Self::Nvme => Some("media-nvme"),
+            Self::Ssd => Some("media-ssd"),
+            Self::Hdd => Some("media-hdd"),
         }
     }
 }
@@ -375,7 +391,8 @@ impl NodeCapabilities {
     }
 
     /// Returns the media type backing the node's root (`/`) filesystem,
-    /// preferring `root_fs.media_type` and falling back to OS-disk metadata.
+    /// preferring `root_fs.media_type`, then the disk mounted at `/`, and
+    /// finally OS-disk metadata.
     #[must_use]
     pub fn root_media_type(&self) -> Option<DiskMediaType> {
         if let Some(m) = self.root_fs.as_ref().and_then(|fs| fs.media_type) {
@@ -383,7 +400,8 @@ impl NodeCapabilities {
         }
         self.disks
             .iter()
-            .find(|d| d.os_disk)
+            .find(|d| d.mountpoints.iter().any(|m| m == "/"))
+            .or_else(|| self.disks.iter().find(|d| d.os_disk))
             .or_else(|| self.disks.first())
             .map(DiskDevice::effective_media_type)
     }
@@ -921,20 +939,17 @@ mod tests {
         assert_eq!(compute_storage_reserve_bytes(20 * GIB), 4 * GIB);
         // 60 GiB node hits 15 GiB floor (15% would be 9 GiB).
         assert_eq!(compute_storage_reserve_bytes(60 * GIB), 15 * GIB);
-        // 466 GiB NVMe node gets 15% (~69.9 GiB).
-        assert_eq!(
-            compute_storage_reserve_bytes(466 * GIB),
-            (466 * GIB * 15) / 100
-        );
-        // 7.2 TiB node hits 100 GiB cap instead of wasting ~1.1 TiB.
-        assert_eq!(compute_storage_reserve_bytes(7372 * GIB), 100 * GIB);
+        // 500 GiB NVMe node gets 15% (75 GiB).
+        assert_eq!(compute_storage_reserve_bytes(500 * GIB), 75 * GIB);
+        // 8000 GiB node hits 100 GiB cap instead of wasting >1 TiB.
+        assert_eq!(compute_storage_reserve_bytes(8000 * GIB), 100 * GIB);
     }
 
     #[test]
     fn storage_pool_matching_and_naming_handle_sites_media_and_revoked() {
-        let mut us_nvme = fake_node("us1", NodeState::Ready, 12, 32);
-        us_nvme.site = "us".to_string();
-        us_nvme.capabilities.root_fs = Some(RootFilesystemStats {
+        let mut east_nvme = fake_node("east-1", NodeState::Ready, 8, 32);
+        east_nvme.site = "east".to_string();
+        east_nvme.capabilities.root_fs = Some(RootFilesystemStats {
             mountpoint: "/".to_string(),
             total_bytes: 500_000_000_000,
             used_bytes: 10_000_000_000,
@@ -943,30 +958,30 @@ mod tests {
             media_type: Some(DiskMediaType::Nvme),
         });
 
-        let mut us_hdd = fake_node("us5", NodeState::Ready, 32, 128);
-        us_hdd.site = "us".to_string();
-        us_hdd.capabilities.root_fs = Some(RootFilesystemStats {
+        let mut east_hdd = fake_node("east-2", NodeState::Ready, 16, 64);
+        east_hdd.site = "east".to_string();
+        east_hdd.capabilities.root_fs = Some(RootFilesystemStats {
             mountpoint: "/".to_string(),
-            total_bytes: 7_800_000_000_000,
+            total_bytes: 4_000_000_000_000,
             used_bytes: 20_000_000_000,
-            available_bytes: 7_780_000_000_000,
+            available_bytes: 3_980_000_000_000,
             reserved_bytes: 107_374_182_400,
             media_type: Some(DiskMediaType::Hdd),
         });
 
-        let mut sgp_hdd = fake_node("sgp1", NodeState::Ready, 8, 32);
-        sgp_hdd.site = "sgp".to_string();
-        sgp_hdd.capabilities.root_fs = Some(RootFilesystemStats {
+        let mut west_hdd = fake_node("west-1", NodeState::Ready, 8, 32);
+        west_hdd.site = "west".to_string();
+        west_hdd.capabilities.root_fs = Some(RootFilesystemStats {
             mountpoint: "/".to_string(),
-            total_bytes: 1_900_000_000_000,
+            total_bytes: 2_000_000_000_000,
             used_bytes: 10_000_000_000,
-            available_bytes: 1_890_000_000_000,
+            available_bytes: 1_990_000_000_000,
             reserved_bytes: 107_374_182_400,
             media_type: Some(DiskMediaType::Hdd),
         });
 
         let mut rev = fake_node("old", NodeState::Revoked, 8, 32);
-        rev.site = "us".to_string();
+        rev.site = "east".to_string();
 
         let default_pool = StoragePoolRecord {
             name: "default".to_string(),
@@ -979,32 +994,32 @@ mod tests {
         };
         assert_eq!(default_pool.storage_class_name(), "ucloud");
 
-        let us_any = StoragePoolRecord {
-            name: "us".to_string(),
-            site: "us".to_string(),
+        let east_any = StoragePoolRecord {
+            name: "east".to_string(),
+            site: "east".to_string(),
             media: StorageMediaFilter::Any,
             replicas: 2,
             is_default: true,
             auto_managed: true,
             created_at: Utc::now(),
         };
-        assert_eq!(us_any.storage_class_name(), "ucloud-us");
-        assert!(us_any.matches_node(&us_nvme));
-        assert!(us_any.matches_node(&us_hdd));
-        assert!(!us_any.matches_node(&sgp_hdd));
-        assert!(!us_any.matches_node(&rev));
+        assert_eq!(east_any.storage_class_name(), "ucloud-east");
+        assert!(east_any.matches_node(&east_nvme));
+        assert!(east_any.matches_node(&east_hdd));
+        assert!(!east_any.matches_node(&west_hdd));
+        assert!(!east_any.matches_node(&rev));
 
-        let us_fast = StoragePoolRecord {
+        let east_fast = StoragePoolRecord {
             name: "fast".to_string(),
-            site: "us".to_string(),
+            site: "east".to_string(),
             media: StorageMediaFilter::Nvme,
             replicas: 2,
             is_default: false,
             auto_managed: false,
             created_at: Utc::now(),
         };
-        assert!(us_fast.matches_node(&us_nvme));
-        assert!(!us_fast.matches_node(&us_hdd));
+        assert!(east_fast.matches_node(&east_nvme));
+        assert!(!east_fast.matches_node(&east_hdd));
 
         let scratch = StoragePoolRecord {
             name: "scratch".to_string(),
@@ -1015,14 +1030,48 @@ mod tests {
             auto_managed: true,
             created_at: Utc::now(),
         };
-        assert!(scratch.matches_node(&us_nvme));
-        assert!(scratch.matches_node(&sgp_hdd));
+        assert!(scratch.matches_node(&east_nvme));
+        assert!(scratch.matches_node(&west_hdd));
         assert!(!scratch.matches_node(&rev));
 
-        assert!(validate_site_name("us").is_ok());
+        assert!(validate_site_name("east").is_ok());
         assert!(validate_site_name("eu-west-1").is_ok());
         assert!(validate_site_name("*").is_err());
+        assert!(validate_site_name("scratch").is_err());
+        assert!(validate_site_name(&"a".repeat(49)).is_err());
         assert!(validate_pool_name("fast-nvme").is_ok());
         assert!(validate_pool_name("BAD_NAME").is_err());
+    }
+
+    #[test]
+    fn root_media_type_prefers_root_mountpoint_over_boot_disk() {
+        let caps = NodeCapabilities {
+            disks: vec![
+                DiskDevice {
+                    path: "/dev/sda".to_string(),
+                    size_bytes: 100_000_000_000,
+                    rotational: true,
+                    mounted: true,
+                    media_type: Some(DiskMediaType::Hdd),
+                    model: None,
+                    mountpoints: vec!["/boot".to_string()],
+                    os_disk: true,
+                    has_data: true,
+                },
+                DiskDevice {
+                    path: "/dev/nvme0n1".to_string(),
+                    size_bytes: 500_000_000_000,
+                    rotational: false,
+                    mounted: true,
+                    media_type: Some(DiskMediaType::Nvme),
+                    model: None,
+                    mountpoints: vec!["/".to_string()],
+                    os_disk: true,
+                    has_data: true,
+                },
+            ],
+            ..NodeCapabilities::default()
+        };
+        assert_eq!(caps.root_media_type(), Some(DiskMediaType::Nvme));
     }
 }

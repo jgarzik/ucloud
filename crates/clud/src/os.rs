@@ -248,9 +248,9 @@ impl OsDriver for UbuntuLtsDriver {
                 &["-o", "DPkg::Lock::Timeout=180", "update", "-qq"],
                 std::time::Duration::from_secs(120),
             );
-            let out = Command::new("apt-get")
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .args([
+            run_cmd_with_env_timeout(
+                "apt-get",
+                &[
                     "-o",
                     "DPkg::Lock::Timeout=180",
                     "install",
@@ -258,15 +258,11 @@ impl OsDriver for UbuntuLtsDriver {
                     "-qq",
                     "open-iscsi",
                     "nfs-common",
-                ])
-                .output()
-                .context("installing open-iscsi and nfs-common")?;
-            if !out.status.success() {
-                bail!(
-                    "apt-get install open-iscsi nfs-common failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
+                ],
+                &[("DEBIAN_FRONTEND", "noninteractive")],
+                std::time::Duration::from_secs(240),
+            )
+            .context("installing open-iscsi and nfs-common")?;
         }
         let _ = run_cmd("modprobe", &["iscsi_tcp"]);
         let _ = run_cmd("systemctl", &["enable", "--now", "iscsid"]);
@@ -288,7 +284,8 @@ impl OsDriver for UbuntuLtsDriver {
         let disks = discover_disks();
         let root_media = disks
             .iter()
-            .find(|d| d.os_disk)
+            .find(|d| d.mountpoints.iter().any(|m| m == "/"))
+            .or_else(|| disks.iter().find(|d| d.os_disk))
             .or_else(|| disks.first())
             .map(DiskDevice::effective_media_type);
         let root_fs = discover_root_fs(root_media);
@@ -787,6 +784,11 @@ fn discover_root_fs(
 }
 
 /// Parses `stat -f -c '%S %b %f %a' /` output into [`RootFilesystemStats`].
+///
+/// Note: GNU `stat` prints a negative signed integer for `%a` (`f_bavail`)
+/// when an ext4 filesystem fills past the 5% root-reserved threshold; clamp
+/// negative block counts to `0` so full disks report `0` available bytes
+/// rather than failing to parse.
 pub fn parse_stat_fs_output(
     raw: &str,
     media_type: Option<DiskMediaType>,
@@ -794,11 +796,13 @@ pub fn parse_stat_fs_output(
     let mut parts = raw.split_whitespace();
     let block_size: u64 = parts.next()?.parse().ok()?;
     let total_blocks: u64 = parts.next()?.parse().ok()?;
-    let free_blocks: u64 = parts.next()?.parse().ok()?;
-    let avail_blocks: u64 = parts.next()?.parse().ok()?;
+    let free_blocks_signed: i64 = parts.next()?.parse().ok()?;
+    let avail_blocks_signed: i64 = parts.next()?.parse().ok()?;
     if block_size == 0 || total_blocks == 0 {
         return None;
     }
+    let free_blocks = u64::try_from(free_blocks_signed.max(0)).unwrap_or(0);
+    let avail_blocks = u64::try_from(avail_blocks_signed.max(0)).unwrap_or(0);
     let total_bytes = block_size.saturating_mul(total_blocks);
     let used_bytes =
         block_size.saturating_mul(total_blocks.saturating_sub(free_blocks));
@@ -1146,6 +1150,73 @@ fn discover_gpus() -> Vec<GpuDevice> {
         let _ = GPU_CACHE.set(std::sync::Mutex::new((now, fresh.clone())));
     }
     fresh
+}
+
+/// Runs a command with custom environment variables and a hard wall-clock
+/// timeout, killing and reaping the child process if it stalls.
+fn run_cmd_with_env_timeout(
+    bin: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Result<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child =
+        cmd.spawn().with_context(|| format!("spawning `{bin}`"))?;
+    let mut stdout_pipe =
+        child.stdout.take().context("capturing child stdout pipe")?;
+    let mut stderr_pipe =
+        child.stderr.take().context("capturing child stderr pipe")?;
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_reader.join().unwrap_or_default();
+                let stderr = err_reader.join().unwrap_or_default();
+                if status.success() {
+                    return Ok(stdout);
+                }
+                bail!("`{bin}` exited with {}: {}", status, stderr.trim());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    bail!("`{bin}` timed out after {}s", timeout.as_secs());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(err.into());
+            }
+        }
+    }
 }
 
 /// Runs a host probe command with a hard wall-clock timeout, killing and
@@ -1716,6 +1787,17 @@ mod tests {
         assert!(fs.pool_available_bytes() < fs.available_bytes);
         assert!(parse_stat_fs_output("", None).is_none());
         assert!(parse_stat_fs_output("0 100 50 50", None).is_none());
+
+        // Full ext4 (>95%) emits negative `f_bavail`; must clamp to 0 instead
+        // of returning None and falling back to 100% free.
+        let full = parse_stat_fs_output(
+            "4096 1000000 10000 -5000\n",
+            Some(DiskMediaType::Hdd),
+        )
+        .unwrap();
+        assert_eq!(full.available_bytes, 0);
+        assert_eq!(full.pool_available_bytes(), 0);
+        assert_eq!(full.used_bytes, 4096 * 990_000);
     }
 
     #[test]

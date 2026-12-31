@@ -21,9 +21,13 @@ use ucloud_core::{
 };
 
 use crate::k8s::{apply_yaml, kubectl_bin};
-use crate::server::{authenticate_caller, PeerClientCert};
+use crate::server::{
+    authenticate_caller, effective_node_state, PeerClientCert,
+};
 use crate::state::AppState;
-use crate::store::{get_json, list_json, put_json};
+use crate::store::{
+    compare_and_put_json, get_json, get_json_with_rev, list_json, put_json,
+};
 use crate::CtlError;
 
 pub const STORAGE_POOL_PREFIX: &str = "/ucloud/storage/pools/";
@@ -37,8 +41,16 @@ fn pool_key(name: &str) -> String {
 }
 
 /// Ensures auto-managed site pools and the cluster-wide 1-copy `scratch` pool
-/// exist in `ucloud-etcd`, and guarantees a valid default pool is selected.
+/// exist in `ucloud-etcd`, and guarantees exactly one valid default pool is
+/// selected.
 pub async fn ensure_auto_storage_pools(
+    state: &AppState,
+) -> Result<Vec<StoragePoolRecord>, CtlError> {
+    let _pool_guard = state.lock_storage_pool().await;
+    ensure_auto_storage_pools_locked(state).await
+}
+
+async fn ensure_auto_storage_pools_locked(
     state: &AppState,
 ) -> Result<Vec<StoragePoolRecord>, CtlError> {
     let nodes = state.load_merged_nodes().await?;
@@ -94,9 +106,11 @@ pub async fn ensure_auto_storage_pools(
         pools.push(scratch);
     }
 
-    // Ensure a live default pool exists. If an auto-managed default pool now
-    // has zero active nodes (e.g. nodes migrated from `default` to `us`/`sgp`),
-    // automatically transfer default to the primary controller's site pool.
+    // Ensure exactly one live default pool exists. If an auto-managed default
+    // pool has zero active nodes (e.g. nodes migrated away from `default`),
+    // transfer default to the primary controller's site pool. Also heal any
+    // duplicate default flags.
+    let default_count = pools.iter().filter(|p| p.is_default).count();
     let current_default_idx = pools.iter().position(|p| p.is_default);
     let default_is_empty_auto = current_default_idx.is_some_and(|idx| {
         let p = &pools[idx];
@@ -105,8 +119,15 @@ pub async fn ensure_auto_storage_pools(
             && !active_sites.contains(&p.site)
             && pools.iter().any(|q| q.name == primary_site)
     });
-    if current_default_idx.is_none() || default_is_empty_auto {
-        let target_name = if pools.iter().any(|p| p.name == primary_site) {
+    if default_count != 1 || default_is_empty_auto {
+        let target_name = if default_count > 1 {
+            // Prefer an explicit custom default over auto-managed defaults.
+            pools
+                .iter()
+                .find(|p| p.is_default && !p.auto_managed)
+                .or_else(|| pools.iter().find(|p| p.name == primary_site))
+                .map_or_else(|| pools[0].name.clone(), |p| p.name.clone())
+        } else if pools.iter().any(|p| p.name == primary_site) {
             primary_site
         } else {
             pools[0].name.clone()
@@ -160,25 +181,32 @@ pub fn compute_pool_status(
     let effective_replicas = effective_replicas_for_pool(pool, ready_nodes);
 
     let mut raw_capacity_bytes = 0u64;
-    let mut used_bytes = 0u64;
-    let mut available_bytes = 0u64;
+    let mut raw_available_bytes = 0u64;
     for node in &matched {
         if let Some(fs) = &node.capabilities.root_fs {
             raw_capacity_bytes =
                 raw_capacity_bytes.saturating_add(fs.pool_capacity_bytes());
-            used_bytes = used_bytes.saturating_add(fs.used_bytes);
-            available_bytes =
-                available_bytes.saturating_add(fs.pool_available_bytes());
+            raw_available_bytes =
+                raw_available_bytes.saturating_add(fs.pool_available_bytes());
         } else {
-            let fallback: u64 =
-                node.capabilities.disks.iter().map(|d| d.size_bytes).sum();
+            let fallback: u64 = node
+                .capabilities
+                .disks
+                .iter()
+                .map(|d| d.size_bytes)
+                .fold(0u64, u64::saturating_add);
             let reserve = compute_storage_reserve_bytes(fallback);
-            raw_capacity_bytes = raw_capacity_bytes
-                .saturating_add(fallback.saturating_sub(reserve));
+            let pool_cap = fallback.saturating_sub(reserve);
+            raw_capacity_bytes = raw_capacity_bytes.saturating_add(pool_cap);
+            raw_available_bytes = raw_available_bytes.saturating_add(pool_cap);
         }
     }
     let div = u64::from(effective_replicas.max(1));
+    let raw_used_bytes =
+        raw_capacity_bytes.saturating_sub(raw_available_bytes);
     let usable_capacity_bytes = raw_capacity_bytes / div;
+    let used_bytes = raw_used_bytes / div;
+    let available_bytes = raw_available_bytes / div;
     let sc = pool.storage_class_name();
     let volume_count =
         volumes.iter().filter(|v| v.storage_class == sc).count();
@@ -226,6 +254,11 @@ pub fn render_longhorn_helmchart_yaml() -> String {
          \x20     storageOverProvisioningPercentage: 100\n\
          \x20     storageMinimalAvailablePercentage: 5\n\
          \x20     deletingConfirmationFlag: true\n\
+         \x20   csi:\n\
+         \x20     attacherReplicaCount: 1\n\
+         \x20     provisionerReplicaCount: 1\n\
+         \x20     resizerReplicaCount: 1\n\
+         \x20     snapshotterReplicaCount: 1\n\
          \x20   longhornUI:\n\
          \x20     replicas: 1\n"
     )
@@ -254,24 +287,20 @@ pub fn render_pool_storage_class_yaml(
          \x20 fromBackup: \"\"\n"
     );
     if pool.site != "*" {
-        let _ = writeln!(params, "  nodeSelector: \"site:{}\"", pool.site);
+        let _ = writeln!(params, "  nodeSelector: \"site-{}\"", pool.site);
     }
     if let Some(tag) = pool.media.longhorn_disk_tag() {
         let _ = writeln!(params, "  diskSelector: \"{tag}\"");
     }
-    let topo = if pool.site == "*" {
-        String::new()
-    } else {
-        format!(
-            "allowedTopologies:\n\
-             \x20 - matchLabelExpressions:\n\
-             \x20     - key: ucloud.io/site\n\
-             \x20       values:\n\
-             \x20         - \"{}\"\n",
-            pool.site
-        )
-    };
 
+    // Longhorn enforces site/media confinement natively on initial placement
+    // and rebuilds via `nodeSelector` (`site-<site>`) and `diskSelector`
+    // (`media-<media>`). Do not emit `allowedTopologies` with custom node
+    // labels (`ucloud.io/site`), because `driver.longhorn.io` only registers
+    // `kubernetes.io/hostname` in `CSINode.spec.drivers[].topologyKeys` and
+    // `csi-provisioner` rejects any `allowedTopologies` key absent from
+    // `CSINode` (while pinning `kubernetes.io/hostname` would lock PVs to the
+    // initial node list and block future failover).
     format!(
         "apiVersion: storage.k8s.io/v1\n\
          kind: StorageClass\n\
@@ -285,58 +314,133 @@ pub fn render_pool_storage_class_yaml(
          reclaimPolicy: Delete\n\
          volumeBindingMode: WaitForFirstConsumer\n\
          parameters:\n\
-         {params}\
-         {topo}",
+         {params}",
         pool.name
     )
 }
 
-/// Probes whether Longhorn's CSI driver and node CRDs are ready in k3s.
-pub async fn probe_longhorn_ready(kubeconfig: Option<&Path>) -> bool {
-    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
-        return false;
-    };
-    let out = Command::new(kubectl_bin())
+async fn k8s_workload_ready_count(
+    kc_path: &Path,
+    kind: &str,
+    name: &str,
+    field: &str,
+) -> u32 {
+    let jsonpath = format!("jsonpath={{.status.{field}}}");
+    let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
             "-n",
             LONGHORN_NAMESPACE,
             "get",
-            "daemonset",
-            "longhorn-manager",
+            kind,
+            name,
             "-o",
-            "jsonpath={.status.numberReady}",
+            &jsonpath,
             "--request-timeout=3s",
         ])
         .output()
-        .await;
-    let Ok(out) = out else {
-        return false;
+        .await
+    else {
+        return 0;
     };
     if !out.status.success() {
-        return false;
+        return 0;
     }
-    let mgr_ready = String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u32>()
         .unwrap_or(0)
-        >= 1;
-    if !mgr_ready {
-        return false;
-    }
-    Command::new(kubectl_bin())
+}
+
+async fn k8s_label_pod_ready(kc_path: &Path, label_selector: &str) -> bool {
+    let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
+            "-n",
+            LONGHORN_NAMESPACE,
             "get",
-            "csidriver",
-            "driver.longhorn.io",
+            "pods",
+            "-l",
+            label_selector,
+            "-o",
+            "jsonpath={.items[*].status.conditions[?(@.type=='Ready')].status}",
             "--request-timeout=3s",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .output()
         .await
-        .is_ok_and(|s| s.success())
+    else {
+        return false;
+    };
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|s| s == "True")
+}
+
+/// Probes whether Longhorn's manager, CSI plugin, provisioner, attacher, and
+/// at least one instance-manager are all ready in k3s so we never switch the
+/// default StorageClass before Longhorn can actually provision, attach, and
+/// mount volumes.
+pub async fn probe_longhorn_ready(kubeconfig: Option<&Path>) -> bool {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return false;
+    };
+    let mgr = k8s_workload_ready_count(
+        kc_path,
+        "daemonset",
+        "longhorn-manager",
+        "numberReady",
+    )
+    .await;
+    if mgr == 0 {
+        return false;
+    }
+    let (csi_plugin, csi_prov, csi_att, inst_mgr_ready) = tokio::join!(
+        k8s_workload_ready_count(
+            kc_path,
+            "daemonset",
+            "longhorn-csi-plugin",
+            "numberReady",
+        ),
+        k8s_workload_ready_count(
+            kc_path,
+            "deployment",
+            "csi-provisioner",
+            "readyReplicas",
+        ),
+        k8s_workload_ready_count(
+            kc_path,
+            "deployment",
+            "csi-attacher",
+            "readyReplicas",
+        ),
+        k8s_label_pod_ready(kc_path, "longhorn.io/component=instance-manager"),
+    );
+    csi_plugin >= 1 && csi_prov >= 1 && csi_att >= 1 && inst_mgr_ready
+}
+
+/// Returns Longhorn readiness with a short 5s TTL cache so status/df endpoints
+/// do not spawn repeated `kubectl` probes under burst reads.
+pub async fn probe_longhorn_ready_cached(state: &AppState) -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    if let Some(cached) = state.cached_storage_engine_ready(TTL).await {
+        return cached;
+    }
+    let ready = probe_longhorn_ready(state.kubeconfig()).await;
+    state.set_storage_engine_ready(ready).await;
+    ready
+}
+
+async fn load_effective_nodes(
+    state: &AppState,
+) -> Result<Vec<NodeRecord>, CtlError> {
+    let mut nodes = state.load_merged_nodes().await?;
+    let now = Utc::now();
+    let self_id = state.local_node_id();
+    for n in &mut nodes {
+        n.state = effective_node_state(n, now, self_id);
+    }
+    Ok(nodes)
 }
 
 /// Full single-flight storage reconciliation loop invoked on startup, periodic
@@ -344,31 +448,49 @@ pub async fn probe_longhorn_ready(kubeconfig: Option<&Path>) -> bool {
 pub async fn reconcile_cluster_storage(
     state: &AppState,
 ) -> Result<(), String> {
-    let pools = ensure_auto_storage_pools(state)
-        .await
-        .map_err(|e| e.to_string())?;
     let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) else {
+        let _ = ensure_auto_storage_pools(state)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(());
     };
     if state.config().storage.distributed_block_engine != "longhorn" {
+        let _ = ensure_auto_storage_pools(state)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
     let _guard = state.lock_storage_reconcile().await;
+    let pools = ensure_auto_storage_pools(state)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    // 1. Ensure the Longhorn HelmChart is applied in kube-system.
-    let chart_yaml = render_longhorn_helmchart_yaml();
-    apply_yaml(kc_path, &chart_yaml).await?;
+    // 1. Ensure the Longhorn HelmChart is applied in kube-system (skip
+    //    redundant re-applies once the current chart version has been applied).
+    if state.longhorn_chart_applied_version().await.as_deref()
+        != Some(LONGHORN_CHART_VERSION)
+    {
+        let chart_yaml = render_longhorn_helmchart_yaml();
+        apply_yaml(kc_path, &chart_yaml).await?;
+        state
+            .mark_longhorn_chart_applied(LONGHORN_CHART_VERSION)
+            .await;
+    }
 
     // 2. Wait until Longhorn manager + CSI driver are ready before switching
     //    default StorageClass away from `local-path` or patching Longhorn CRs.
-    if !probe_longhorn_ready(Some(kc_path)).await {
+    let lh_ready = probe_longhorn_ready(Some(kc_path)).await;
+    state.set_storage_engine_ready(lh_ready).await;
+    if !lh_ready {
         return Ok(());
     }
 
-    let nodes = state.load_merged_nodes().await.map_err(|e| e.to_string())?;
+    let nodes = load_effective_nodes(state)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    // 3. Reconcile Longhorn node tags (`site:<site>`), disk tags
-    //    (`media:<media>`), and clamped reserves on every active node.
+    // 3. Reconcile Longhorn node tags (`site-<site>`), default disk tags
+    //    (`media-<media>`), and clamped reserves on every active node.
     for node in nodes.iter().filter(|n| n.state != NodeState::Revoked) {
         if let Err(err) = reconcile_longhorn_node(kc_path, node).await {
             warn!(
@@ -379,19 +501,36 @@ pub async fn reconcile_cluster_storage(
         }
     }
 
-    // 4. Reconcile each StoragePool 1:1 into its Kubernetes StorageClass and
-    //    unmark legacy `local-path` / `longhorn` classes as default.
-    unmark_builtin_default_classes(kc_path).await;
+    // 4. Reconcile each StoragePool 1:1 into its Kubernetes StorageClass FIRST
+    //    (using joined members so node reboots do not thrash StorageClasses),
+    //    then unmark legacy `local-path` / `longhorn` as default once our
+    //    default pool class is confirmed applied.
+    let mut default_class_applied = false;
     for pool in &pools {
+        let joined = nodes
+            .iter()
+            .filter(|n| {
+                !matches!(n.state, NodeState::Revoked | NodeState::Pending)
+                    && pool.matches_node(n)
+            })
+            .count();
         let ready = nodes
             .iter()
             .filter(|n| n.state == NodeState::Ready && pool.matches_node(n))
             .count();
-        let eff = effective_replicas_for_pool(pool, ready);
-        reconcile_pool_storage_class(kc_path, pool, eff).await?;
-        if pool.replicas >= 2 && eff >= 2 {
-            auto_promote_pool_volumes(kc_path, pool, eff).await;
+        let sc_eff = effective_replicas_for_pool(pool, joined);
+        reconcile_pool_storage_class(kc_path, pool, sc_eff).await?;
+        if pool.is_default {
+            default_class_applied = true;
         }
+        let promote_eff = effective_replicas_for_pool(pool, ready);
+        if pool.replicas >= 2 && promote_eff >= 2 {
+            auto_promote_pool_volumes(kc_path, pool, promote_eff).await;
+        }
+    }
+    if default_class_applied && !state.builtin_defaults_unmarked() {
+        unmark_builtin_default_classes(kc_path).await;
+        state.mark_builtin_defaults_unmarked();
     }
     Ok(())
 }
@@ -453,6 +592,15 @@ async fn reconcile_pool_storage_class(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 let want_replicas = effective_replicas.max(1).to_string();
+                let cur_locality = val
+                    .pointer("/parameters/dataLocality")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let want_locality = if pool.replicas == 1 {
+                    "strict-local"
+                } else {
+                    "best-effort"
+                };
                 let cur_disk = val
                     .pointer("/parameters/diskSelector")
                     .and_then(serde_json::Value::as_str);
@@ -461,24 +609,26 @@ async fn reconcile_pool_storage_class(
                     .pointer("/parameters/nodeSelector")
                     .and_then(serde_json::Value::as_str);
                 let want_node =
-                    (pool.site != "*").then(|| format!("site:{}", pool.site));
+                    (pool.site != "*").then(|| format!("site-{}", pool.site));
+                let has_legacy_topo = val
+                    .get("allowedTopologies")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
                 let cur_def = val
                     .pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("false");
                 let want_def = if pool.is_default { "true" } else { "false" };
 
-                if cur_replicas == want_replicas
-                    && cur_disk == want_disk
-                    && cur_node == want_node.as_deref()
-                    && cur_def == want_def
-                {
-                    return Ok(());
-                }
-                if cur_replicas != want_replicas
+                let immutable_drift = cur_replicas != want_replicas
+                    || cur_locality != want_locality
                     || cur_disk != want_disk
                     || cur_node != want_node.as_deref()
-                {
+                    || has_legacy_topo;
+                if !immutable_drift && cur_def == want_def {
+                    return Ok(());
+                }
+                if immutable_drift {
                     let _ = Command::new(kubectl_bin())
                         .env("KUBECONFIG", kc_path)
                         .args([
@@ -500,82 +650,125 @@ async fn reconcile_pool_storage_class(
     apply_yaml(kc_path, &desired_yaml).await
 }
 
-fn update_longhorn_node_spec(
-    spec: &mut serde_json::Map<String, serde_json::Value>,
-    node: &NodeRecord,
-    desired_reserve: u64,
-) -> bool {
-    let desired_node_tags =
-        vec![serde_json::json!(format!("site:{}", node.site))];
-    let desired_disk_tags: Vec<serde_json::Value> =
-        match node.capabilities.root_media_type() {
-            Some(DiskMediaType::Nvme) => vec![serde_json::json!("media:nvme")],
-            Some(DiskMediaType::Ssd) => vec![serde_json::json!("media:ssd")],
-            Some(DiskMediaType::Hdd) => vec![serde_json::json!("media:hdd")],
-            None => Vec::new(),
-        };
+fn merge_managed_tag(
+    existing: Option<&serde_json::Value>,
+    prefix: &str,
+    desired_tag: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let mut tags: Vec<String> = existing
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|t| !t.starts_with(prefix))
+        .map(ToString::to_string)
+        .collect();
+    if let Some(tag) = desired_tag {
+        tags.push(tag.to_string());
+    }
+    tags.sort();
+    tags.dedup();
+    tags.into_iter().map(serde_json::Value::String).collect()
+}
 
-    let mut changed = false;
-    if spec
-        .get("allowScheduling")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        spec.insert("allowScheduling".to_string(), serde_json::json!(true));
-        changed = true;
-    }
+/// Computes a minimal JSON merge patch for `nodes.longhorn.io/<hostname>`,
+/// preserving user-defined tags, `allowScheduling` (for cordoned/evicted
+/// nodes), and any custom disks outside `LONGHORN_DATA_PATH`.
+fn build_longhorn_node_patch(
+    lh_node: &serde_json::Value,
+    node: &NodeRecord,
+    desired_reserve: Option<u64>,
+) -> Option<serde_json::Value> {
+    let spec = lh_node.get("spec").and_then(serde_json::Value::as_object)?;
+    let mut spec_patch = serde_json::Map::new();
+
+    let want_site_tag = format!("site-{}", node.site);
+    let merged_node_tags =
+        merge_managed_tag(spec.get("tags"), "site-", Some(&want_site_tag));
     if spec.get("tags").and_then(serde_json::Value::as_array)
-        != Some(&desired_node_tags)
+        != Some(&merged_node_tags)
     {
-        spec.insert(
+        spec_patch.insert(
             "tags".to_string(),
-            serde_json::Value::Array(desired_node_tags),
+            serde_json::Value::Array(merged_node_tags),
         );
-        changed = true;
     }
-    if let Some(disks) = spec
-        .get_mut("disks")
-        .and_then(serde_json::Value::as_object_mut)
+
+    let want_media_tag = match node.capabilities.root_media_type() {
+        Some(DiskMediaType::Nvme) => Some("media-nvme"),
+        Some(DiskMediaType::Ssd) => Some("media-ssd"),
+        Some(DiskMediaType::Hdd) => Some("media-hdd"),
+        None => None,
+    };
+
+    if let Some(disks) =
+        spec.get("disks").and_then(serde_json::Value::as_object)
     {
-        for disk_val in disks.values_mut() {
-            let Some(disk_obj) = disk_val.as_object_mut() else {
+        let mut disks_patch = serde_json::Map::new();
+        for (disk_key, disk_val) in disks {
+            let Some(disk_obj) = disk_val.as_object() else {
                 continue;
             };
-            if disk_obj
-                .get("allowScheduling")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
+            if disk_obj.get("path").and_then(serde_json::Value::as_str)
+                != Some(LONGHORN_DATA_PATH)
             {
-                disk_obj.insert(
-                    "allowScheduling".to_string(),
-                    serde_json::json!(true),
-                );
-                changed = true;
+                continue;
             }
-            if desired_reserve > 0
-                && disk_obj
+            let mut one_disk_patch = serde_json::Map::new();
+            if let Some(mut reserve) = desired_reserve.filter(|&r| r > 0) {
+                let max_bytes = lh_node
+                    .pointer(&format!(
+                        "/status/diskStatus/{disk_key}/storageMaximum"
+                    ))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if max_bytes > 1 {
+                    reserve = reserve.min(max_bytes.saturating_sub(1));
+                }
+                if disk_obj
                     .get("storageReserved")
                     .and_then(serde_json::Value::as_u64)
-                    != Some(desired_reserve)
-            {
-                disk_obj.insert(
-                    "storageReserved".to_string(),
-                    serde_json::json!(desired_reserve),
-                );
-                changed = true;
+                    != Some(reserve)
+                {
+                    one_disk_patch.insert(
+                        "storageReserved".to_string(),
+                        serde_json::json!(reserve),
+                    );
+                }
             }
+            let merged_disk_tags = merge_managed_tag(
+                disk_obj.get("tags"),
+                "media-",
+                want_media_tag,
+            );
             if disk_obj.get("tags").and_then(serde_json::Value::as_array)
-                != Some(&desired_disk_tags)
+                != Some(&merged_disk_tags)
             {
-                disk_obj.insert(
+                one_disk_patch.insert(
                     "tags".to_string(),
-                    serde_json::Value::Array(desired_disk_tags.clone()),
+                    serde_json::Value::Array(merged_disk_tags),
                 );
-                changed = true;
+            }
+            if !one_disk_patch.is_empty() {
+                disks_patch.insert(
+                    disk_key.clone(),
+                    serde_json::Value::Object(one_disk_patch),
+                );
             }
         }
+        if !disks_patch.is_empty() {
+            spec_patch.insert(
+                "disks".to_string(),
+                serde_json::Value::Object(disks_patch),
+            );
+        }
     }
-    changed
+
+    if spec_patch.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({ "spec": spec_patch }))
+    }
 }
 
 async fn reconcile_longhorn_node(
@@ -600,27 +793,22 @@ async fn reconcile_longhorn_node(
     if !out.status.success() {
         return Ok(());
     }
-    let mut lh_node: serde_json::Value =
+    let lh_node: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let desired_reserve = node.capabilities.root_fs.as_ref().map_or_else(
-        || {
-            let sum: u64 =
-                node.capabilities.disks.iter().map(|d| d.size_bytes).sum();
-            compute_storage_reserve_bytes(sum)
-        },
-        |fs| fs.reserved_bytes,
-    );
-    let Some(spec) = lh_node
-        .get_mut("spec")
-        .and_then(serde_json::Value::as_object_mut)
+    // Only set storageReserved once the node has reported honest `root_fs`
+    // telemetry so N-1 nodes with extra data disks are never over-reserved.
+    let desired_reserve = node
+        .capabilities
+        .root_fs
+        .as_ref()
+        .map(|fs| fs.reserved_bytes);
+    let Some(patch_val) =
+        build_longhorn_node_patch(&lh_node, node, desired_reserve)
     else {
         return Ok(());
     };
-    if !update_longhorn_node_spec(spec, node, desired_reserve) {
-        return Ok(());
-    }
 
-    let patch_body = serde_json::json!({ "spec": spec }).to_string();
+    let patch_body = patch_val.to_string();
     let patch_out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -645,7 +833,7 @@ async fn reconcile_longhorn_node(
     info!(
         node = %node.hostname,
         site = %node.site,
-        reserved_bytes = desired_reserve,
+        reserved_bytes = desired_reserve.unwrap_or(0),
         "reconciled Longhorn node tags and storage reserve"
     );
     Ok(())
@@ -696,6 +884,66 @@ async fn find_pool_longhorn_handles(
         }
     }
     handles
+}
+
+async fn patch_longhorn_volume_replicas(
+    kc_path: &Path,
+    pool_name: &str,
+    name: &str,
+    cur: u64,
+    target_replicas: u8,
+    cur_locality: &str,
+) {
+    let patch = if cur_locality == "strict-local" {
+        format!(
+            "{{\"spec\":{{\"numberOfReplicas\":{target_replicas},\
+             \"dataLocality\":\"best-effort\"}}}}"
+        )
+    } else {
+        format!("{{\"spec\":{{\"numberOfReplicas\":{target_replicas}}}}}")
+    };
+    let res = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            LONGHORN_NAMESPACE,
+            "patch",
+            "volumes.longhorn.io",
+            name,
+            "--type=merge",
+            "-p",
+            &patch,
+            "--request-timeout=5s",
+        ])
+        .output()
+        .await;
+    match res {
+        Ok(r) if r.status.success() => {
+            info!(
+                volume = name,
+                pool = pool_name,
+                from = cur,
+                to = target_replicas,
+                "auto-promoted Longhorn volume replicas after pool expansion"
+            );
+        }
+        Ok(r) => {
+            warn!(
+                volume = name,
+                pool = pool_name,
+                error = %String::from_utf8_lossy(&r.stderr).trim(),
+                "failed to auto-promote Longhorn volume replicas"
+            );
+        }
+        Err(err) => {
+            warn!(
+                volume = name,
+                pool = pool_name,
+                error = %err,
+                "failed to invoke kubectl while auto-promoting volume"
+            );
+        }
+    }
 }
 
 /// Automatically promotes existing 1-copy volumes belonging to a 2+-copy pool
@@ -755,35 +1003,19 @@ async fn auto_promote_pool_volumes(
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
         if cur > 0 && cur < u64::from(target_replicas) {
-            let patch = format!(
-                "{{\"spec\":{{\"numberOfReplicas\":{target_replicas}}}}}"
-            );
-            let res = Command::new(kubectl_bin())
-                .env("KUBECONFIG", kc_path)
-                .args([
-                    "-n",
-                    LONGHORN_NAMESPACE,
-                    "patch",
-                    "volumes.longhorn.io",
-                    name,
-                    "--type=merge",
-                    "-p",
-                    &patch,
-                    "--request-timeout=5s",
-                ])
-                .output()
-                .await;
-            if let Ok(r) = res {
-                if r.status.success() {
-                    info!(
-                        volume = name,
-                        pool = %pool.name,
-                        from = cur,
-                        to = target_replicas,
-                        "auto-promoted Longhorn volume replicas after pool expansion"
-                    );
-                }
-            }
+            let cur_locality = vol
+                .pointer("/spec/dataLocality")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            patch_longhorn_volume_replicas(
+                kc_path,
+                &pool.name,
+                name,
+                cur,
+                target_replicas,
+                cur_locality,
+            )
+            .await;
         }
     }
 }
@@ -1046,22 +1278,24 @@ pub async fn get_storage_df(
     authorize(&caller, &Action::ReadStatus)?;
 
     let pools = ensure_auto_storage_pools(&state).await?;
-    let nodes = state.load_merged_nodes().await?;
-    let ns_filter = if caller.role >= Role::Operator
-        || caller.elevation_lease_id.is_some()
-    {
-        None
-    } else {
-        Some(format!("u-{}", caller.username))
-    };
-    let volumes =
-        inspect_k8s_volumes(state.kubeconfig(), &pools, ns_filter.as_deref())
-            .await;
-
+    let nodes = load_effective_nodes(&state).await?;
+    let all_volumes =
+        inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
     let pool_statuses: Vec<StoragePoolStatus> = pools
         .iter()
-        .map(|p| compute_pool_status(p, &nodes, &volumes))
+        .map(|p| compute_pool_status(p, &nodes, &all_volumes))
         .collect();
+    let volumes = if caller.role >= Role::Operator
+        || caller.elevation_lease_id.is_some()
+    {
+        all_volumes
+    } else {
+        let user_ns = format!("u-{}", caller.username);
+        all_volumes
+            .into_iter()
+            .filter(|v| v.namespace == user_ns)
+            .collect()
+    };
 
     let node_summaries: Vec<NodeStorageSummary> = nodes
         .iter()
@@ -1072,22 +1306,25 @@ pub async fn get_storage_df(
                 .filter(|p| p.matches_node(n))
                 .map(|p| p.name.clone())
                 .collect();
-            let (total, used, avail, reserved, pool_avail) = if let Some(fs) =
-                &n.capabilities.root_fs
-            {
-                (
-                    fs.total_bytes,
-                    fs.used_bytes,
-                    fs.available_bytes,
-                    fs.reserved_bytes,
-                    fs.pool_available_bytes(),
-                )
-            } else {
-                let sum: u64 =
-                    n.capabilities.disks.iter().map(|d| d.size_bytes).sum();
-                let res = compute_storage_reserve_bytes(sum);
-                (sum, 0, sum, res, sum.saturating_sub(res))
-            };
+            let (total, used, avail, reserved, pool_avail) =
+                if let Some(fs) = &n.capabilities.root_fs {
+                    (
+                        fs.total_bytes,
+                        fs.used_bytes,
+                        fs.available_bytes,
+                        fs.reserved_bytes,
+                        fs.pool_available_bytes(),
+                    )
+                } else {
+                    let sum: u64 = n
+                        .capabilities
+                        .disks
+                        .iter()
+                        .map(|d| d.size_bytes)
+                        .fold(0u64, u64::saturating_add);
+                    let res = compute_storage_reserve_bytes(sum);
+                    (sum, 0, sum, res, sum.saturating_sub(res))
+                };
             NodeStorageSummary {
                 node_id: n.node_id.clone(),
                 hostname: n.hostname.clone(),
@@ -1107,7 +1344,7 @@ pub async fn get_storage_df(
 
     let engine = state.config().storage.distributed_block_engine.clone();
     let engine_ready = if engine == "longhorn" {
-        probe_longhorn_ready(state.kubeconfig()).await
+        probe_longhorn_ready_cached(&state).await
     } else {
         true
     };
@@ -1129,7 +1366,7 @@ pub async fn list_storage_pools(
     authorize(&caller, &Action::ReadStatus)?;
 
     let pools = ensure_auto_storage_pools(&state).await?;
-    let nodes = state.load_merged_nodes().await?;
+    let nodes = load_effective_nodes(&state).await?;
     let volumes = inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
     Ok(Json(
         pools
@@ -1152,7 +1389,7 @@ pub async fn get_storage_pool(
         .iter()
         .find(|p| p.name == name)
         .ok_or_else(|| CtlError::NotFound(format!("storage pool `{name}`")))?;
-    let nodes = state.load_merged_nodes().await?;
+    let nodes = load_effective_nodes(&state).await?;
     let volumes = inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
     Ok(Json(compute_pool_status(pool, &nodes, &volumes)))
 }
@@ -1182,30 +1419,33 @@ pub async fn create_storage_pool(
             "storage pool `replicas` must be 1, 2, or 3".to_string(),
         ));
     }
-    let _ = ensure_auto_storage_pools(&state).await?;
-    if get_json::<StoragePoolRecord>(state.store(), &pool_key(&req.name))
-        .await?
-        .is_some()
-    {
-        return Err(CtlError::Conflict(format!(
-            "storage pool `{}` already exists",
-            req.name
-        )));
-    }
-
-    if req.set_default {
-        clear_default_flag(&state).await?;
-    }
-    let rec = StoragePoolRecord {
-        name: req.name,
-        site: req.site,
-        media: req.media,
-        replicas: req.replicas,
-        is_default: req.set_default,
-        auto_managed: false,
-        created_at: Utc::now(),
+    let rec = {
+        let _pool_guard = state.lock_storage_pool().await;
+        let _ = ensure_auto_storage_pools_locked(&state).await?;
+        if get_json::<StoragePoolRecord>(state.store(), &pool_key(&req.name))
+            .await?
+            .is_some()
+        {
+            return Err(CtlError::Conflict(format!(
+                "storage pool `{}` already exists",
+                req.name
+            )));
+        }
+        if req.set_default {
+            clear_default_flag(&state).await?;
+        }
+        let rec = StoragePoolRecord {
+            name: req.name,
+            site: req.site,
+            media: req.media,
+            replicas: req.replicas,
+            is_default: req.set_default,
+            auto_managed: false,
+            created_at: Utc::now(),
+        };
+        put_json(state.store(), &pool_key(&rec.name), &rec).await?;
+        rec
     };
-    put_json(state.store(), &pool_key(&rec.name), &rec).await?;
 
     let (k8s_applied, k8s_error) =
         match reconcile_cluster_storage(&state).await {
@@ -1229,34 +1469,42 @@ pub async fn update_storage_pool(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageStorage)?;
 
-    let _ = ensure_auto_storage_pools(&state).await?;
-    let mut rec: StoragePoolRecord = get_json(state.store(), &pool_key(&name))
-        .await?
-        .ok_or_else(|| CtlError::NotFound(format!("storage pool `{name}`")))?;
+    let rec = {
+        let _pool_guard = state.lock_storage_pool().await;
+        let _ = ensure_auto_storage_pools_locked(&state).await?;
+        let mut rec: StoragePoolRecord =
+            get_json(state.store(), &pool_key(&name))
+                .await?
+                .ok_or_else(|| {
+                    CtlError::NotFound(format!("storage pool `{name}`"))
+                })?;
 
-    if let Some(media) = req.media {
-        rec.media = media;
-    }
-    if let Some(replicas) = req.replicas {
-        if !(1..=3).contains(&replicas) {
-            return Err(CtlError::BadRequest(
-                "storage pool `replicas` must be 1, 2, or 3".to_string(),
-            ));
+        if let Some(media) = req.media {
+            rec.media = media;
         }
-        if rec.site == "*" && replicas != 1 {
-            return Err(CtlError::BadRequest(
-                "site-agnostic pools (`site = \"*\"`) must use `replicas = 1`"
-                    .to_string(),
-            ));
+        if let Some(replicas) = req.replicas {
+            if !(1..=3).contains(&replicas) {
+                return Err(CtlError::BadRequest(
+                    "storage pool `replicas` must be 1, 2, or 3".to_string(),
+                ));
+            }
+            if rec.site == "*" && replicas != 1 {
+                return Err(CtlError::BadRequest(
+                    "site-agnostic pools (`site = \"*\"`) must use \
+                     `replicas = 1`"
+                        .to_string(),
+                ));
+            }
+            rec.replicas = replicas;
         }
-        rec.replicas = replicas;
-    }
-    if req.set_default == Some(true) {
-        clear_default_flag(&state).await?;
-        rec.is_default = true;
-    }
-    rec.auto_managed = false;
-    put_json(state.store(), &pool_key(&rec.name), &rec).await?;
+        if req.set_default == Some(true) {
+            clear_default_flag(&state).await?;
+            rec.is_default = true;
+        }
+        rec.auto_managed = false;
+        put_json(state.store(), &pool_key(&rec.name), &rec).await?;
+        rec
+    };
 
     let (k8s_applied, k8s_error) =
         match reconcile_cluster_storage(&state).await {
@@ -1279,13 +1527,20 @@ pub async fn set_default_storage_pool(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageStorage)?;
 
-    let _ = ensure_auto_storage_pools(&state).await?;
-    let mut rec: StoragePoolRecord = get_json(state.store(), &pool_key(&name))
-        .await?
-        .ok_or_else(|| CtlError::NotFound(format!("storage pool `{name}`")))?;
-    clear_default_flag(&state).await?;
-    rec.is_default = true;
-    put_json(state.store(), &pool_key(&rec.name), &rec).await?;
+    let rec = {
+        let _pool_guard = state.lock_storage_pool().await;
+        let _ = ensure_auto_storage_pools_locked(&state).await?;
+        let mut rec: StoragePoolRecord =
+            get_json(state.store(), &pool_key(&name))
+                .await?
+                .ok_or_else(|| {
+                    CtlError::NotFound(format!("storage pool `{name}`"))
+                })?;
+        clear_default_flag(&state).await?;
+        rec.is_default = true;
+        put_json(state.store(), &pool_key(&rec.name), &rec).await?;
+        rec
+    };
 
     let (k8s_applied, k8s_error) =
         match reconcile_cluster_storage(&state).await {
@@ -1308,27 +1563,64 @@ pub async fn delete_storage_pool(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ManageStorage)?;
 
-    let _ = ensure_auto_storage_pools(&state).await?;
-    let rec: StoragePoolRecord = get_json(state.store(), &pool_key(&name))
-        .await?
-        .ok_or_else(|| CtlError::NotFound(format!("storage pool `{name}`")))?;
-    if rec.is_default {
-        return Err(CtlError::BadRequest(format!(
-            "cannot delete default storage pool `{name}`; set another pool as \
-             default first (`clu sudo clu storage pool set-default <pool>`)"
-        )));
-    }
-    if rec.name == SCRATCH_POOL_NAME {
-        return Err(CtlError::BadRequest(
-            "cannot delete built-in `scratch` pool".to_string(),
-        ));
-    }
+    // Acquire reconcile lock outer, pool lock inner so an in-flight background
+    // reconcile can never resurrect a deleted StorageClass.
+    let _reconcile_guard = state.lock_storage_reconcile().await;
+    let sc_name = {
+        let _pool_guard = state.lock_storage_pool().await;
+        let pools = ensure_auto_storage_pools_locked(&state).await?;
+        let rec: StoragePoolRecord = get_json(state.store(), &pool_key(&name))
+            .await?
+            .ok_or_else(|| {
+                CtlError::NotFound(format!("storage pool `{name}`"))
+            })?;
+        if rec.is_default {
+            return Err(CtlError::BadRequest(format!(
+                "cannot delete default storage pool `{name}`; set another \
+                 pool as default first (`clu sudo clu storage pool \
+                 set-default <pool>`)"
+            )));
+        }
+        if rec.name == SCRATCH_POOL_NAME {
+            return Err(CtlError::BadRequest(
+                "cannot delete built-in `scratch` pool".to_string(),
+            ));
+        }
+        if rec.auto_managed && rec.site != "*" {
+            let nodes = state.load_merged_nodes().await?;
+            let active_in_site = nodes
+                .iter()
+                .filter(|n| {
+                    n.state != NodeState::Revoked && n.site == rec.site
+                })
+                .count();
+            if active_in_site > 0 {
+                return Err(CtlError::BadRequest(format!(
+                    "cannot delete auto-managed site pool `{name}` while \
+                     {active_in_site} active node(s) remain in site `{}`; \
+                     move or revoke those nodes first (`clu sudo clu node \
+                     set-site <node> <site>`)",
+                    rec.site
+                )));
+            }
+        }
+        let sc = rec.storage_class_name();
+        let vols = inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
+        let in_use = vols.iter().filter(|v| v.storage_class == sc).count();
+        if in_use > 0 {
+            return Err(CtlError::Conflict(format!(
+                "cannot delete storage pool `{name}`: {in_use} PVC(s) still \
+                 reference StorageClass `{sc}`"
+            )));
+        }
+        state.store().delete(&pool_key(&name)).await?;
+        sc
+    };
 
-    let sc_name = rec.storage_class_name();
-    state.store().delete(&pool_key(&name)).await?;
-
-    if let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) {
-        let _ = Command::new(kubectl_bin())
+    let (k8s_applied, k8s_error) = if let Some(kc_path) =
+        state.kubeconfig().filter(|p| p.exists())
+    {
+        match Command::new(kubectl_bin())
             .env("KUBECONFIG", kc_path)
             .args([
                 "delete",
@@ -1337,15 +1629,25 @@ pub async fn delete_storage_pool(
                 "--ignore-not-found",
                 "--request-timeout=5s",
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => (true, None),
+            Ok(out) => (
+                false,
+                Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            ),
+            Err(err) => (false, Some(err.to_string())),
+        }
+    } else {
+        (true, None)
+    };
 
     Ok(Json(serde_json::json!({
         "deleted": name,
         "storage_class": sc_name,
+        "k8s_applied": k8s_applied,
+        "k8s_error": k8s_error,
     })))
 }
 
@@ -1363,25 +1665,41 @@ pub async fn set_node_site(
     let node_id = NodeId::parse(&node_id_str)
         .map_err(|e| CtlError::BadRequest(e.to_string()))?;
     let key = format!("/ucloud/nodes/{node_id}");
-    let mut node: NodeRecord = get_json(state.store(), &key)
-        .await?
-        .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
-    if node.state == NodeState::Revoked {
-        return Err(CtlError::BadRequest(format!(
-            "cannot update site of revoked node `{}`",
-            node.hostname
-        )));
-    }
-    node.site = req.site;
-    put_json(state.store(), &key, &node).await?;
 
-    // Sync Kubernetes `ucloud.io/site` label and Longhorn pool topology.
+    let mut updated_node = None;
+    for _ in 0..8 {
+        let Some((mut node, rev)) =
+            get_json_with_rev::<NodeRecord>(state.store(), &key).await?
+        else {
+            return Err(CtlError::NotFound(format!("node `{node_id}`")));
+        };
+        if node.state == NodeState::Revoked {
+            return Err(CtlError::BadRequest(format!(
+                "cannot update site of revoked node `{}`",
+                node.hostname
+            )));
+        }
+        node.site.clone_from(&req.site);
+        if compare_and_put_json(state.store(), &key, rev, &node).await? {
+            updated_node = Some(node);
+            break;
+        }
+    }
+    let node = updated_node.ok_or_else(|| {
+        CtlError::Conflict(
+            "node record was modified concurrently; retry".to_string(),
+        )
+    })?;
+
+    // Sync Kubernetes `ucloud.io/site` label immediately (bypassing heartbeat
+    // retry backoff) and reconcile Longhorn pool topology.
     let merged = state
         .load_merged_nodes()
         .await?
         .into_iter()
         .find(|n| n.node_id == node_id)
         .unwrap_or_else(|| node.clone());
+    state.clear_node_label_backoff(&node_id).await;
     state
         .maybe_reconcile_node_labels(
             &merged.node_id,
@@ -1390,7 +1708,15 @@ pub async fn set_node_site(
             &merged.capabilities,
         )
         .await;
-    let _ = reconcile_cluster_storage(&state).await;
+    if let Err(err) = reconcile_cluster_storage(&state).await {
+        warn!(
+            node = %merged.hostname,
+            site = %merged.site,
+            error = %err,
+            "storage reconciliation after node set-site failed; background \
+             reconciler will retry"
+        );
+    }
 
     Ok(Json(merged))
 }
@@ -1429,10 +1755,9 @@ mod tests {
         ));
         assert!(yaml.contains("numberOfReplicas: \"2\""));
         assert!(yaml.contains("dataLocality: \"best-effort\""));
-        assert!(yaml.contains("nodeSelector: \"site:us\""));
+        assert!(yaml.contains("nodeSelector: \"site-us\""));
         assert!(!yaml.contains("diskSelector:"));
-        assert!(yaml.contains("key: ucloud.io/site"));
-        assert!(yaml.contains("- \"us\""));
+        assert!(!yaml.contains("allowedTopologies:"));
         assert!(yaml.contains("volumeBindingMode: WaitForFirstConsumer"));
 
         let fast_nvme = StoragePoolRecord {
@@ -1446,7 +1771,7 @@ mod tests {
         };
         let fast_yaml = render_pool_storage_class_yaml(&fast_nvme, 2, false);
         assert!(fast_yaml.contains("name: ucloud-fast\n"));
-        assert!(fast_yaml.contains("diskSelector: \"media:nvme\""));
+        assert!(fast_yaml.contains("diskSelector: \"media-nvme\""));
 
         let scratch = StoragePoolRecord {
             name: "scratch".to_string(),
@@ -1464,10 +1789,193 @@ mod tests {
         assert!(!sc_yaml.contains("nodeSelector:"));
         assert!(!sc_yaml.contains("allowedTopologies:"));
 
+        let local_nvme = StoragePoolRecord {
+            name: "local-nvme".to_string(),
+            site: "*".to_string(),
+            media: StorageMediaFilter::Nvme,
+            replicas: 1,
+            is_default: false,
+            auto_managed: false,
+            created_at: Utc::now(),
+        };
+        let ln_yaml = render_pool_storage_class_yaml(&local_nvme, 1, false);
+        assert!(ln_yaml.contains("dataLocality: \"strict-local\""));
+        assert!(ln_yaml.contains("diskSelector: \"media-nvme\""));
+        assert!(!ln_yaml.contains("allowedTopologies:"));
+
         let chart = render_longhorn_helmchart_yaml();
         assert!(chart.contains("kind: HelmChart"));
         assert!(chart.contains(LONGHORN_CHART_VERSION));
         assert!(chart.contains("defaultDataPath: /var/lib/ucloud/storage"));
         assert!(chart.contains("defaultClass: false"));
+    }
+
+    #[test]
+    fn compute_pool_status_keeps_usable_used_and_avail_consistent() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let make_node = |name: &str, with_fs: bool| {
+            let mut n = NodeRecord {
+                node_id: NodeId::new(),
+                cluster_id: ucloud_core::ClusterId::new(),
+                hostname: name.to_string(),
+                role: ucloud_core::NodeRole::Worker,
+                state: NodeState::Ready,
+                site: "east".to_string(),
+                wireguard_ip: std::net::Ipv4Addr::new(10, 80, 0, 2),
+                wireguard_pubkey: "pub".to_string(),
+                endpoint: None,
+                capabilities: ucloud_core::NodeCapabilities {
+                    root_fs: with_fs.then(|| {
+                        ucloud_core::RootFilesystemStats {
+                            mountpoint: "/".to_string(),
+                            total_bytes: 100 * GIB,
+                            used_bytes: 10 * GIB,
+                            available_bytes: 90 * GIB,
+                            reserved_bytes: 15 * GIB,
+                            media_type: Some(DiskMediaType::Nvme),
+                        }
+                    }),
+                    disks: vec![ucloud_core::DiskDevice {
+                        path: "/dev/nvme0n1".to_string(),
+                        size_bytes: 100 * GIB,
+                        rotational: false,
+                        mounted: true,
+                        media_type: Some(DiskMediaType::Nvme),
+                        model: None,
+                        mountpoints: vec!["/".to_string()],
+                        os_disk: true,
+                        has_data: true,
+                    }],
+                    ..ucloud_core::NodeCapabilities::default()
+                },
+                enrolled_at: Utc::now(),
+                last_seen: Utc::now(),
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+                cordoned: false,
+                reboot_requested_at: None,
+                reboot_force: false,
+            };
+            n.site = "east".to_string();
+            n
+        };
+
+        let pool = StoragePoolRecord {
+            name: "east".to_string(),
+            site: "east".to_string(),
+            media: StorageMediaFilter::Any,
+            replicas: 2,
+            is_default: true,
+            auto_managed: true,
+            created_at: Utc::now(),
+        };
+        let st = compute_pool_status(
+            &pool,
+            &[make_node("east-1", true), make_node("east-2", true)],
+            &[],
+        );
+        assert_eq!(st.raw_capacity_bytes, 170 * GIB);
+        assert_eq!(st.usable_capacity_bytes, 85 * GIB);
+        assert_eq!(st.available_bytes, 75 * GIB);
+        assert_eq!(st.used_bytes, 10 * GIB);
+        assert!(st.available_bytes <= st.usable_capacity_bytes);
+        assert!(st.used_bytes <= st.usable_capacity_bytes);
+
+        // N-1 fallback (root_fs == None) must populate available_bytes too.
+        let fb =
+            compute_pool_status(&pool, &[make_node("east-1", false)], &[]);
+        assert_eq!(fb.usable_capacity_bytes, 85 * GIB);
+        assert_eq!(fb.available_bytes, 85 * GIB);
+        assert_eq!(fb.used_bytes, 0);
+    }
+
+    #[test]
+    fn build_longhorn_node_patch_is_surgical_and_preserves_custom_state() {
+        let mut node = NodeRecord {
+            node_id: NodeId::new(),
+            cluster_id: ucloud_core::ClusterId::new(),
+            hostname: "east-1".to_string(),
+            role: ucloud_core::NodeRole::Worker,
+            state: NodeState::Ready,
+            site: "east".to_string(),
+            wireguard_ip: std::net::Ipv4Addr::new(10, 80, 0, 2),
+            wireguard_pubkey: "pub".to_string(),
+            endpoint: None,
+            capabilities: ucloud_core::NodeCapabilities {
+                root_fs: Some(ucloud_core::RootFilesystemStats {
+                    mountpoint: "/".to_string(),
+                    total_bytes: 500_000_000_000,
+                    used_bytes: 20_000_000_000,
+                    available_bytes: 480_000_000_000,
+                    reserved_bytes: 75_000_000_000,
+                    media_type: Some(DiskMediaType::Nvme),
+                }),
+                ..ucloud_core::NodeCapabilities::default()
+            },
+            enrolled_at: Utc::now(),
+            last_seen: Utc::now(),
+            boot_id: None,
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: true,
+            reboot_requested_at: None,
+            reboot_force: false,
+        };
+
+        let lh = serde_json::json!({
+            "spec": {
+                "allowScheduling": false,
+                "tags": ["custom-rack-a", "site-old"],
+                "disks": {
+                    "default-disk": {
+                        "path": LONGHORN_DATA_PATH,
+                        "allowScheduling": false,
+                        "storageReserved": 0,
+                        "tags": ["custom-tier", "media-hdd"]
+                    },
+                    "extra-disk": {
+                        "path": "/mnt/extra",
+                        "allowScheduling": false,
+                        "storageReserved": 1024,
+                        "tags": ["extra-only"]
+                    }
+                }
+            },
+            "status": {
+                "diskStatus": {
+                    "default-disk": { "storageMaximum": 50_000_000_000u64 }
+                }
+            }
+        });
+
+        let patch =
+            build_longhorn_node_patch(&lh, &node, Some(75_000_000_000))
+                .expect("should emit patch");
+        // Must NOT touch allowScheduling or extra-disk.
+        assert!(patch.pointer("/spec/allowScheduling").is_none());
+        assert!(patch.pointer("/spec/disks/extra-disk").is_none());
+        // Preserves custom tags while replacing site-* / media-*.
+        assert_eq!(
+            patch.pointer("/spec/tags"),
+            Some(&serde_json::json!(["custom-rack-a", "site-east"]))
+        );
+        assert_eq!(
+            patch.pointer("/spec/disks/default-disk/tags"),
+            Some(&serde_json::json!(["custom-tier", "media-nvme"]))
+        );
+        // Clamps reserve to storageMaximum - 1.
+        assert_eq!(
+            patch.pointer("/spec/disks/default-disk/storageReserved"),
+            Some(&serde_json::json!(49_999_999_999u64))
+        );
+
+        // When root_fs is None (N-1 node), storageReserved is left untouched.
+        node.capabilities.root_fs = None;
+        let patch_n1 =
+            build_longhorn_node_patch(&lh, &node, None).expect("tags patch");
+        assert!(patch_n1
+            .pointer("/spec/disks/default-disk/storageReserved")
+            .is_none());
     }
 }

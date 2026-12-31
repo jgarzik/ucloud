@@ -664,6 +664,7 @@ impl ClusterConfig {
         validate_domain_name(&self.org_domain, "org_domain")?;
         validate_dns_label(&self.admin_username, "admin_username")?;
         validate_dns_label(&self.node0.hostname, "node0.hostname")?;
+        crate::model::validate_site_name(&self.node0.site)?;
         validate_endpoint(&self.node0.endpoint)?;
         validate_cidrs(&self.network)?;
         validate_pki_policy(&self.pki)?;
@@ -1082,6 +1083,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(bad_section.to_string().contains("netwrok"));
+
+        assert!(ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n\
+             [node0]\nsite = \"scratch\"\n",
+        )
+        .is_err());
+        assert!(ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n\
+             [node0]\nsite = \"bad\\nsite\"\n",
+        )
+        .is_err());
     }
 
     #[test]
