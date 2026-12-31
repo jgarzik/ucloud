@@ -267,14 +267,11 @@ async fn run_explicit_upgrade(
     // `--ucloud-only` is passed.
     let converge_platform =
         opts.debs.is_empty() && !explicit_components && !opts.ucloud_only;
-    let legacy_ctrl = if converge_platform {
-        client
+    let legacy_ctrl = converge_platform
+        && client
             .try_get_json_standing::<ClusterBomResponse>("/v1/upgrades/bom")
             .await?
-            .is_none()
-    } else {
-        false
-    };
+            .is_none();
 
     let plan: ClusterUpgradePlan = client
         .post_json(
