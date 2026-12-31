@@ -60,6 +60,34 @@ pub struct SigstoreTrustedRoot {
     pub tlogs: Vec<TrustedTlog>,
 }
 
+/// Trusted time validity window (`validFor`) in Sigstore `trusted_root.json`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidForRange {
+    /// Optional start of validity window (RFC 3339).
+    #[serde(default)]
+    pub start: Option<DateTime<Utc>>,
+    /// Optional end of validity window (RFC 3339).
+    #[serde(default)]
+    pub end: Option<DateTime<Utc>>,
+}
+
+impl ValidForRange {
+    fn contains(&self, ts: DateTime<Utc>) -> bool {
+        if let Some(start) = self.start {
+            if ts < start {
+                return false;
+            }
+        }
+        if let Some(end) = self.end {
+            if ts > end {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// One Fulcio certificate authority entry in `trusted_root.json`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +97,9 @@ pub struct TrustedCa {
     pub uri: String,
     /// DER certificate chain (intermediate-first, root-last).
     pub cert_chain: CertChain,
+    /// Optional trust validity window from `trusted_root.json`.
+    #[serde(default)]
+    pub valid_for: Option<ValidForRange>,
 }
 
 /// DER certificate chain container.
@@ -116,6 +147,9 @@ pub struct TlogPublicKey {
     pub raw_bytes: String,
     /// Key algorithm descriptor (`PKIX_ECDSA_P256_SHA_256` or `PKIX_ED25519`).
     pub key_details: String,
+    /// Optional trust validity window from `trusted_root.json`.
+    #[serde(default)]
+    pub valid_for: Option<ValidForRange>,
 }
 
 /// Parsed Sigstore bundle (`Release.json.sigstore.json`).
@@ -283,7 +317,17 @@ pub fn verify_sigstore_bundle(
             ))
         })?;
 
-    verify_leaf_chains_to_fulcio(&leaf_cert, trusted_root)?;
+    let (log_index, integrated_time) = verify_tlog_entry(
+        &bundle.verification_material.tlog_entries,
+        trusted_root,
+        &actual_digest,
+        &msg_sig.signature,
+        &leaf_der,
+        &leaf_cert,
+    )?;
+
+    verify_leaf_cert_constraints(&leaf_cert)?;
+    verify_leaf_chains_to_fulcio(&leaf_cert, trusted_root, integrated_time)?;
 
     let sig_bytes = decode_b64(&msg_sig.signature, "messageSignature")?;
     verify_payload_signature(&leaf_cert, payload, &sig_bytes)?;
@@ -295,21 +339,45 @@ pub fn verify_sigstore_bundle(
         expected_git_ref,
     )?;
 
-    let (log_index, integrated_time) = verify_tlog_entry(
-        &bundle.verification_material.tlog_entries,
-        trusted_root,
-        &actual_digest,
-        &msg_sig.signature,
-        &leaf_der,
-        &leaf_cert,
-    )?;
-
     Ok(VerifiedSigstoreIdentity {
         issuer,
         workflow_uri,
         integrated_time,
         log_index,
     })
+}
+
+fn verify_leaf_cert_constraints(
+    leaf: &X509Certificate<'_>,
+) -> Result<(), DistroError> {
+    if leaf
+        .basic_constraints()
+        .ok()
+        .flatten()
+        .is_some_and(|bc| bc.value.ca)
+    {
+        return Err(DistroError::SignatureVerification(
+            "Fulcio leaf certificate must not have BasicConstraints CA=true"
+                .into(),
+        ));
+    }
+    if let Ok(Some(ku)) = leaf.key_usage() {
+        if !ku.value.digital_signature() {
+            return Err(DistroError::SignatureVerification(
+                "Fulcio leaf certificate lacks digitalSignature KeyUsage"
+                    .into(),
+            ));
+        }
+    }
+    if let Ok(Some(eku)) = leaf.extended_key_usage() {
+        if !eku.value.code_signing {
+            return Err(DistroError::SignatureVerification(
+                "Fulcio leaf certificate lacks codeSigning ExtendedKeyUsage"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn extract_leaf_cert_der(
@@ -337,8 +405,17 @@ fn extract_leaf_cert_der(
 fn verify_leaf_chains_to_fulcio(
     leaf: &X509Certificate<'_>,
     trusted_root: &SigstoreTrustedRoot,
+    signing_time: DateTime<Utc>,
 ) -> Result<(), DistroError> {
+    let signing_secs = signing_time.timestamp();
     for ca in &trusted_root.certificate_authorities {
+        if ca
+            .valid_for
+            .as_ref()
+            .is_some_and(|vf| !vf.contains(signing_time))
+        {
+            continue;
+        }
         let mut parsed_chain =
             Vec::with_capacity(ca.cert_chain.certificates.len());
         let mut raw_ders =
@@ -361,19 +438,20 @@ fn verify_leaf_chains_to_fulcio(
             continue;
         }
         if verify_cert_issued_by(leaf, issuer).is_ok()
-            && verify_ca_chain_integrity(&parsed_chain).is_ok()
+            && verify_ca_chain_integrity(&parsed_chain, signing_secs).is_ok()
         {
             return Ok(());
         }
     }
     Err(DistroError::SignatureVerification(
-        "Fulcio leaf certificate did not chain to any trusted Sigstore CA"
+        "Fulcio leaf certificate did not chain to any valid trusted Sigstore CA"
             .into(),
     ))
 }
 
 fn verify_ca_chain_integrity(
     chain: &[X509Certificate<'_>],
+    signing_secs: i64,
 ) -> Result<(), DistroError> {
     for (idx, cert) in chain.iter().enumerate() {
         let is_ca = cert
@@ -386,7 +464,20 @@ fn verify_ca_chain_integrity(
                 "trusted Fulcio CA lacks BasicConstraints CA=true".into(),
             ));
         }
+        if signing_secs < cert.validity().not_before.timestamp()
+            || signing_secs > cert.validity().not_after.timestamp()
+        {
+            return Err(DistroError::SignatureVerification(
+                "trusted Fulcio CA certificate was not valid at signing time"
+                    .into(),
+            ));
+        }
         if let Some(parent) = chain.get(idx + 1) {
+            if cert.issuer() != parent.subject() {
+                return Err(DistroError::SignatureVerification(
+                    "Fulcio CA chain issuer/subject mismatch".into(),
+                ));
+            }
             verify_cert_issued_by(cert, parent)?;
         }
     }
@@ -649,7 +740,7 @@ fn verify_single_tlog_entry(
     let (tlog_alg, tlog_pubkey) = parse_tlog_spki(&tlog.public_key)?;
     let log_id_bytes = decode_b64(&entry.log_id.key_id, "tlog.logId")?;
 
-    let mut verified_proof = false;
+    let mut authenticated_time: Option<i64> = None;
 
     if let Some(promise) = &entry.inclusion_promise {
         let integrated = entry.integrated_time.ok_or_else(|| {
@@ -678,7 +769,7 @@ fn verify_single_tlog_entry(
                         .into(),
                 )
             })?;
-        verified_proof = true;
+        authenticated_time = Some(integrated);
     }
 
     if let Some(proof) = &entry.inclusion_proof {
@@ -689,19 +780,12 @@ fn verify_single_tlog_entry(
             tlog_alg,
             &tlog_pubkey,
         )?;
-        verified_proof = true;
     }
 
-    if !verified_proof {
-        return Err(DistroError::SignatureVerification(
-            "tlog entry has neither inclusionPromise nor inclusionProof"
-                .into(),
-        ));
-    }
-
-    let integrated_secs = entry.integrated_time.ok_or_else(|| {
+    let integrated_secs = authenticated_time.ok_or_else(|| {
         DistroError::SignatureVerification(
-            "tlog entry missing integratedTime to validate Fulcio cert window"
+            "tlog entry lacks cryptographically authenticated signing time \
+             (missing Rekor Signed Entry Timestamp)"
                 .into(),
         )
     })?;
@@ -713,6 +797,18 @@ fn verify_single_tlog_entry(
                 "invalid Rekor integratedTime timestamp".into(),
             )
         })?;
+
+    if tlog
+        .public_key
+        .valid_for
+        .as_ref()
+        .is_some_and(|vf| !vf.contains(integrated_dt))
+    {
+        return Err(DistroError::SignatureVerification(
+            "Rekor transparency log key was not valid at integratedTime"
+                .into(),
+        ));
+    }
 
     let not_before = leaf_cert.validity().not_before.timestamp();
     let not_after = leaf_cert.validity().not_after.timestamp();
@@ -745,6 +841,16 @@ fn verify_rekord_body_binds_artifact(
         )));
     }
 
+    let hash_alg = val
+        .pointer("/spec/data/hash/algorithm")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if hash_alg != "sha256" {
+        return Err(DistroError::SignatureVerification(format!(
+            "unsupported Rekor entry hash algorithm '{hash_alg}' \
+             (expected 'sha256')"
+        )));
+    }
     let expected_hex = hex::encode(artifact_sha256);
     let body_hash = val
         .pointer("/spec/data/hash/value")
@@ -848,44 +954,33 @@ fn compute_rfc6962_root(
     leaf_data: &[u8],
     siblings: &[Vec<u8>],
 ) -> Result<[u8; 32], DistroError> {
-    let mut hash = hash_leaf(leaf_data);
-    let mut idx = index;
-    let mut last = tree_size - 1;
-    let mut sibling_iter = siblings.iter();
-
-    while last > 0 {
-        if (idx & 1) == 1 || idx == last {
-            let sib = sibling_iter.next().ok_or_else(|| {
-                DistroError::SignatureVerification(
-                    "Merkle inclusion proof missing required sibling hash"
-                        .into(),
-                )
-            })?;
-            hash = if (idx & 1) == 1 {
-                hash_children(sib, &hash)
-            } else {
-                hash_children(&hash, sib)
-            };
-            while (idx & 1) == 0 && idx > 0 {
-                idx >>= 1;
-                last >>= 1;
-            }
-        } else {
-            let sib = sibling_iter.next().ok_or_else(|| {
-                DistroError::SignatureVerification(
-                    "Merkle inclusion proof missing right sibling hash".into(),
-                )
-            })?;
-            hash = hash_children(&hash, sib);
-        }
-        idx >>= 1;
-        last >>= 1;
+    // Exact RFC 6962 / Trillian RootFromInclusionProof decomposition:
+    //   inner  = bit_length(index ^ (tree_size - 1))
+    //   border = popcount(index >> inner)
+    let inner_u32 = 64 - (index ^ (tree_size - 1)).leading_zeros();
+    let inner = usize::try_from(inner_u32).expect("bit length <= 64");
+    let border = usize::try_from(
+        index.checked_shr(inner_u32).unwrap_or(0).count_ones(),
+    )
+    .expect("popcount <= 64");
+    if siblings.len() != inner + border {
+        return Err(DistroError::SignatureVerification(format!(
+            "Merkle inclusion proof length {} != expected {}",
+            siblings.len(),
+            inner + border
+        )));
     }
 
-    if sibling_iter.next().is_some() {
-        return Err(DistroError::SignatureVerification(
-            "Merkle inclusion proof has trailing unused hashes".into(),
-        ));
+    let mut hash = hash_leaf(leaf_data);
+    for (bit, sib) in siblings[..inner].iter().enumerate() {
+        hash = if ((index >> bit) & 1) == 0 {
+            hash_children(&hash, sib)
+        } else {
+            hash_children(sib, &hash)
+        };
+    }
+    for sib in &siblings[inner..] {
+        hash = hash_children(sib, &hash);
     }
     Ok(hash)
 }
@@ -1153,6 +1248,7 @@ mod tests {
                         raw_bytes: B64.encode(ca_cert.der().as_ref()),
                     }],
                 },
+                valid_for: None,
             }],
             tlogs: vec![tlog],
         };
@@ -1200,6 +1296,14 @@ mod tests {
             "{note_body}\n\n\u{2014} rekor.test {}\n",
             B64.encode(hinted)
         );
+        let now_secs = Utc::now().timestamp();
+        let body_b64 = B64.encode(&body_bytes);
+        let canonical_set = format!(
+            "{{\"body\":\"{body_b64}\",\"integratedTime\":{now_secs},\
+             \"logID\":\"{}\",\"logIndex\":0}}",
+            hex::encode(log_id_bytes)
+        );
+        let set_sig = tlog_key.sign(canonical_set.as_bytes());
         let tlog = TrustedTlog {
             base_url: "https://rekor.test".into(),
             log_id: LogId {
@@ -1208,13 +1312,16 @@ mod tests {
             public_key: TlogPublicKey {
                 raw_bytes: B64.encode(tlog_spki),
                 key_details: "PKIX_ED25519".into(),
+                valid_for: None,
             },
         };
         let entry = TlogEntry {
             log_index: 0,
             log_id: LogId { key_id: log_id_b64 },
-            integrated_time: Some(Utc::now().timestamp()),
-            inclusion_promise: None,
+            integrated_time: Some(now_secs),
+            inclusion_promise: Some(InclusionPromise {
+                signed_entry_timestamp: B64.encode(set_sig.as_ref()),
+            }),
             inclusion_proof: Some(InclusionProof {
                 log_index: 0,
                 root_hash: root_b64,
@@ -1222,7 +1329,7 @@ mod tests {
                 hashes: Vec::new(),
                 checkpoint: Checkpoint { envelope },
             }),
-            canonicalized_body: B64.encode(&body_bytes),
+            canonicalized_body: body_b64,
         };
         (tlog, entry)
     }
@@ -1264,5 +1371,33 @@ mod tests {
             "refs/heads/main",
         )
         .is_err());
+    }
+
+    #[test]
+    fn rfc6962_merkle_inclusion_proof_matches_five_leaf_tree() {
+        let leaves: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d", b"e"];
+        let h: Vec<[u8; 32]> = leaves.iter().map(|d| hash_leaf(d)).collect();
+        let h01 = hash_children(&h[0], &h[1]);
+        let h23 = hash_children(&h[2], &h[3]);
+        let h0123 = hash_children(&h01, &h23);
+        let root = hash_children(&h0123, &h[4]);
+
+        let cases: Vec<(u64, Vec<Vec<u8>>)> = vec![
+            (0, vec![h[1].to_vec(), h23.to_vec(), h[4].to_vec()]),
+            (1, vec![h[0].to_vec(), h23.to_vec(), h[4].to_vec()]),
+            (2, vec![h[3].to_vec(), h01.to_vec(), h[4].to_vec()]),
+            (3, vec![h[2].to_vec(), h01.to_vec(), h[4].to_vec()]),
+            (4, vec![h0123.to_vec()]),
+        ];
+        for (idx, proof) in cases {
+            let computed = compute_rfc6962_root(
+                idx,
+                5,
+                leaves[usize::try_from(idx).unwrap()],
+                &proof,
+            )
+            .expect("valid inclusion proof");
+            assert_eq!(computed, root, "leaf index {idx}");
+        }
     }
 }

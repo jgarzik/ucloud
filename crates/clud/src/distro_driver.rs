@@ -28,6 +28,12 @@ use crate::upgrade::{
 };
 
 const PENDING_REBOOT_FILE: &str = "distro-reboot-pending.json";
+const MAX_NODE_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Returns `true` when a coordinated distro reboot commit marker is present.
+pub fn has_pending_distro_reboot(state_dir: &Path) -> bool {
+    state_dir.join(PENDING_REBOOT_FILE).is_file()
+}
 
 /// Persisted across a coordinated `NodeReboot` phase so `clud` verifies
 /// `boot_id` changed after reboot and commits the phase.
@@ -56,6 +62,20 @@ pub async fn post_distro_phase_result(
         let url = format!("{ep}/v1/nodes/{node_id}/distro/result");
         match client.post(&url).json(req).send().await {
             Ok(r) if r.status().is_success() => return true,
+            // 404 (no active tx) or 409 (stale phase_token) are terminal:
+            // treat as acknowledged so local pending/reboot markers clear.
+            Ok(r)
+                if r.status() == reqwest::StatusCode::NOT_FOUND
+                    || r.status() == reqwest::StatusCode::CONFLICT =>
+            {
+                warn!(
+                    url = %url,
+                    status = %r.status(),
+                    "distro phase result rejected as stale/absent; clearing \
+                     local pending marker"
+                );
+                return true;
+            }
             Ok(r) => {
                 warn!(
                     url = %url,
@@ -133,11 +153,14 @@ pub async fn apply_distro_directive(
     let mut applied_versions = BTreeMap::new();
 
     match directive.driver {
-        PackageDriver::OsApt => apply_os_apt_directive(
-            directive,
-            &backup_dir,
-            &mut applied_versions,
-        ),
+        PackageDriver::OsApt => {
+            apply_os_apt_directive(
+                directive,
+                &backup_dir,
+                &mut applied_versions,
+            )
+            .await
+        }
         PackageDriver::HostDeb => {
             apply_host_deb_directive(
                 ep,
@@ -178,22 +201,28 @@ pub async fn apply_distro_directive(
     }
 }
 
-fn apply_os_apt_directive(
+async fn apply_os_apt_directive(
     directive: &HeartbeatDistroDirective,
     backup_dir: &Path,
     applied_versions: &mut BTreeMap<String, String>,
 ) -> std::result::Result<UpgradeApplyOutcome, UpgradeFailure> {
-    let os_spec =
-        directive.os_spec.as_ref().ok_or_else(|| UpgradeFailure {
-            message: "OsApt directive missing os_spec".into(),
-            rolled_back: false,
-        })?;
-    apply_os_apt_phase(os_spec, directive.upgrade_os_packages).map_err(
-        |e| UpgradeFailure {
-            message: format!("OsApt phase failed: {e}"),
-            rolled_back: false,
-        },
-    )?;
+    let os_spec = directive.os_spec.clone().ok_or_else(|| UpgradeFailure {
+        message: "OsApt directive missing os_spec".into(),
+        rolled_back: false,
+    })?;
+    let upgrade_os = directive.upgrade_os_packages;
+    tokio::task::spawn_blocking(move || {
+        apply_os_apt_phase(&os_spec, upgrade_os)
+    })
+    .await
+    .map_err(|e| UpgradeFailure {
+        message: format!("OsApt task join failed: {e}"),
+        rolled_back: false,
+    })?
+    .map_err(|e| UpgradeFailure {
+        message: format!("OsApt phase failed: {e}"),
+        rolled_back: false,
+    })?;
     if let Some(v) = &directive.target_version {
         applied_versions.insert(directive.package.clone(), v.clone());
     }
@@ -340,9 +369,15 @@ fn apply_os_apt_phase(
     upgrade_os_packages: bool,
 ) -> Result<()> {
     validate_host_os_release(spec)?;
+    if let Some(min_k) = &spec.min_kernel {
+        validate_min_kernel(min_k)?;
+    }
     let _ = run_cmd("apt-mark", &["hold", "ucloud-node"]);
     run_apt_with_retry(&["update", "-qq"])?;
     if !spec.required_apt_packages.is_empty() {
+        for pkg in &spec.required_apt_packages {
+            validate_apt_or_module_token(pkg, "APT package")?;
+        }
         let mut args = vec![
             "install",
             "-y",
@@ -351,6 +386,7 @@ fn apply_os_apt_phase(
             "Dpkg::Options::=--force-confdef",
             "-o",
             "Dpkg::Options::=--force-confold",
+            "--",
         ];
         for pkg in &spec.required_apt_packages {
             args.push(pkg.as_str());
@@ -368,7 +404,38 @@ fn apply_os_apt_phase(
         ])?;
     }
     for module in &spec.kernel_modules {
-        let _ = run_cmd("modprobe", &[module.as_str()]);
+        validate_apt_or_module_token(module, "kernel module")?;
+        let _ = run_cmd("modprobe", &["--", module.as_str()]);
+    }
+    Ok(())
+}
+
+fn validate_apt_or_module_token(val: &str, label: &str) -> Result<()> {
+    if val.is_empty()
+        || val.len() > 128
+        || val.starts_with('-')
+        || !val.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')
+        })
+    {
+        bail!("invalid {label} identifier '{val}'");
+    }
+    Ok(())
+}
+
+fn validate_min_kernel(min_kernel: &str) -> Result<()> {
+    let out = Command::new("uname")
+        .arg("-r")
+        .output()
+        .context("running uname -r")?;
+    let running = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ucloud_distro::compare_versions(&running, min_kernel)
+        == std::cmp::Ordering::Less
+    {
+        bail!(
+            "running kernel '{running}' is older than required minimum \
+             '{min_kernel}'"
+        );
     }
     Ok(())
 }
@@ -474,12 +541,20 @@ async fn fetch_verified_distro_artifact(
         }
     }
 
+    let max_bytes = usize::try_from(
+        art.size
+            .unwrap_or(
+                u64::try_from(MAX_NODE_ARTIFACT_BYTES).unwrap_or(u64::MAX),
+            )
+            .min(u64::try_from(MAX_NODE_ARTIFACT_BYTES).unwrap_or(u64::MAX)),
+    )
+    .unwrap_or(MAX_NODE_ARTIFACT_BYTES);
+
     for ep in endpoints {
         let url = format!("{ep}/v1/distro/artifacts/{}", art.sha256);
         if let Ok(resp) = mtls.get(&url).send().await {
             if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    let v = bytes.to_vec();
+                if let Ok(v) = read_bounded_response(resp, max_bytes).await {
                     if verify_exact_artifact(&v, art).is_ok() {
                         return Ok(v);
                     }
@@ -488,18 +563,18 @@ async fn fetch_verified_distro_artifact(
         }
     }
 
-    // Fallback: direct canonical/mirror URLs with strict SHA-256 + size check.
-    let allow_http = art.urls.iter().any(|u| {
-        u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
-    });
-    let public =
-        build_public_https_client(!allow_http, Duration::from_secs(180))
-            .context("building HTTPS fallback client")?;
+    // Fallback: direct canonical/mirror HTTPS URLs with strict size + SHA-256.
+    let public = build_public_https_client(true, Duration::from_secs(180))
+        .context("building HTTPS fallback client")?;
     let mut last_err = String::from("no artifact URLs available");
     for url in &art.urls {
+        if !url.starts_with("https://") {
+            last_err = format!("{url}: refusing non-HTTPS URL");
+            continue;
+        }
         match public.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await?.to_vec();
+                let bytes = read_bounded_response(resp, max_bytes).await?;
                 verify_exact_artifact(&bytes, art)?;
                 return Ok(bytes);
             }
@@ -515,6 +590,25 @@ async fn fetch_verified_distro_artifact(
         "failed downloading verified artifact {}: {last_err}",
         art.sha256
     )
+}
+
+async fn read_bounded_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+            bail!("artifact size {len} exceeds limit {max_bytes}");
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("streamed artifact exceeds limit {max_bytes}");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn verify_exact_artifact(bytes: &[u8], art: &ArtifactRef) -> Result<()> {

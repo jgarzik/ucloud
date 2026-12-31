@@ -30,10 +30,10 @@ use ucloud_core::{
 };
 use ucloud_distro::{
     compare_versions, default_official_source, merge_sources, solve_plan,
-    verify_release_and_index, ArtifactRef, Channel, ClusterPackageState,
-    DistroRelease, DistroSource, DistroSourceState, InstalledPackageInfo,
-    MergedPackageEntry, PackageIndex, PhasedPolicy, ReleaseSignature,
-    SigstoreBundle, SolveMode, TrustPolicy, VerifyOptions,
+    verify_release_and_index, verify_release_only, ArtifactRef, Channel,
+    ClusterPackageState, DistroRelease, DistroSource, DistroSourceState,
+    InstalledPackageInfo, MergedPackageEntry, PackageIndex, PhasedPolicy,
+    ReleaseSignature, SigstoreBundle, SolveMode, TrustPolicy, VerifyOptions,
 };
 use ucloud_pki::DualCmsSignature;
 
@@ -194,6 +194,14 @@ fn org_refresh_jitter_secs(org_id: &str) -> u64 {
     raw % REFRESH_MAX_JITTER_SECS
 }
 
+fn source_state_key(source: &DistroSource) -> String {
+    format!(
+        "{DISTRO_SOURCE_STATE_PREFIX}{}/{}",
+        source.name,
+        source.channel.as_str()
+    )
+}
+
 /// Loads configured sources, seeding the default official `jgarzik/dist-ucloud`
 /// `stable` source on first access (including `v0.2.2 -> v0.3.0` upgrades).
 pub async fn ensure_sources(
@@ -233,7 +241,7 @@ pub async fn load_active_catalog(
         if !src.enabled {
             continue;
         }
-        let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{}", src.name);
+        let st_key = source_state_key(src);
         if let Some(st) =
             get_json::<DistroSourceState>(state.store(), &st_key).await?
         {
@@ -296,7 +304,7 @@ pub async fn refresh_all_sources(
             Ok(()) => updated.push(src.name.clone()),
             Err(err) => {
                 let msg = err.to_string();
-                record_source_error(state, &src.name, &msg).await?;
+                record_source_error(state, src, &msg).await?;
                 warnings.push(format!("source '{}': {msg}", src.name));
             }
         }
@@ -309,14 +317,14 @@ async fn refresh_single_source(
     source: &DistroSource,
     allow_insecure_local_test: bool,
 ) -> Result<(), CtlError> {
-    let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{}", source.name);
+    let st_key = source_state_key(source);
     let mut src_state: DistroSourceState =
         get_json(state.store(), &st_key).await?.unwrap_or_default();
     let now = Utc::now();
     src_state.last_checked_at = Some(now);
 
-    let https_only =
-        !matches!(source.trust, TrustPolicy::InsecureLocalTest { .. });
+    let https_only = !(allow_insecure_local_test
+        && matches!(source.trust, TrustPolicy::InsecureLocalTest { .. }));
     let client =
         build_public_https_client(https_only, Duration::from_secs(30))
             .map_err(|e| CtlError::Internal(e.to_string()))?;
@@ -365,13 +373,16 @@ async fn refresh_single_source(
         None => None,
     };
 
-    // Parse release only to obtain packages_index_path; full verification
-    // happens immediately below before persisting anything.
-    let preview_rel: DistroRelease = serde_json::from_slice(&release_bytes)
-        .map_err(|e| {
-            CtlError::BadRequest(format!("invalid Release.json: {e}"))
-        })?;
-    let idx_url = source.packages_index_url(&preview_rel);
+    // Verify Release.json cryptographic signature and TUF header BEFORE
+    // trusting packages_index_path or fetching packages.json.
+    let verified_rel = preverify_release_header(
+        source,
+        &src_state,
+        &release_bytes,
+        sig_bytes.as_deref(),
+        allow_insecure_local_test,
+    )?;
+    let idx_url = source.packages_index_url(&verified_rel);
     let idx_resp =
         client.get(&idx_url).send().await.map_err(|e| {
             CtlError::Internal(format!("fetching {idx_url}: {e}"))
@@ -397,6 +408,70 @@ async fn refresh_single_source(
     .await
 }
 
+fn preverify_release_header(
+    source: &DistroSource,
+    src_state: &DistroSourceState,
+    release_bytes: &[u8],
+    sig_bytes: Option<&[u8]>,
+    allow_insecure_local_test: bool,
+) -> Result<DistroRelease, CtlError> {
+    let mut opts =
+        VerifyOptions::strict(Utc::now(), src_state.last_seen_serial);
+    opts.allow_insecure_local_test = allow_insecure_local_test;
+    let parsed_sig = parse_source_signature(&source.trust, sig_bytes)?;
+    let (rel, _) =
+        verify_release_only(source, release_bytes, parsed_sig.as_ref(), &opts)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    Ok(rel)
+}
+
+enum OwnedSignature {
+    Sigstore(SigstoreBundle),
+    UcloudDual(DualCmsSignature),
+    None,
+}
+
+impl OwnedSignature {
+    fn as_ref(&self) -> ReleaseSignature<'_> {
+        match self {
+            Self::Sigstore(b) => ReleaseSignature::Sigstore(b),
+            Self::UcloudDual(s) => ReleaseSignature::UcloudDual(s),
+            Self::None => ReleaseSignature::None,
+        }
+    }
+}
+
+fn parse_source_signature(
+    trust: &TrustPolicy,
+    sig_bytes: Option<&[u8]>,
+) -> Result<OwnedSignature, CtlError> {
+    match trust {
+        TrustPolicy::SigstoreOidc { .. } => {
+            let raw = sig_bytes.ok_or_else(|| {
+                CtlError::BadRequest(
+                    "missing Release.json.sigstore.json signature".into(),
+                )
+            })?;
+            let bundle = serde_json::from_slice(raw).map_err(|e| {
+                CtlError::BadRequest(format!("invalid Sigstore bundle: {e}"))
+            })?;
+            Ok(OwnedSignature::Sigstore(bundle))
+        }
+        TrustPolicy::UcloudDualKey { .. } => {
+            let raw = sig_bytes.ok_or_else(|| {
+                CtlError::BadRequest(
+                    "missing Release.json.ucloud-sig.json signature".into(),
+                )
+            })?;
+            let sig = serde_json::from_slice(raw).map_err(|e| {
+                CtlError::BadRequest(format!("invalid dual signature: {e}"))
+            })?;
+            Ok(OwnedSignature::UcloudDual(sig))
+        }
+        TrustPolicy::InsecureLocalTest { .. } => Ok(OwnedSignature::None),
+    }
+}
+
 /// Verifies and ingests an offline signed archive bundle (`clu update --from`).
 pub async fn ingest_offline_bundle(
     state: &AppState,
@@ -413,7 +488,7 @@ pub async fn ingest_offline_bundle(
                 bundle.source_name
             ))
         })?;
-    let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{}", source.name);
+    let st_key = source_state_key(source);
     let mut src_state: DistroSourceState =
         get_json(state.store(), &st_key).await?.unwrap_or_default();
 
@@ -443,48 +518,13 @@ async fn verify_and_persist_archive(
 ) -> Result<(), CtlError> {
     let now = Utc::now();
     let mut opts = VerifyOptions::strict(now, src_state.last_seen_serial);
-    opts.allow_insecure_local_test = allow_insecure_local_test
-        || matches!(source.trust, TrustPolicy::InsecureLocalTest { .. });
+    opts.allow_insecure_local_test = allow_insecure_local_test;
 
-    let sigstore_parsed: Option<SigstoreBundle>;
-    let dual_parsed: Option<DualCmsSignature>;
-    let sig_ref = match &source.trust {
-        TrustPolicy::SigstoreOidc { .. } => {
-            let raw = sig_bytes.ok_or_else(|| {
-                CtlError::BadRequest(
-                    "missing Release.json.sigstore.json signature".into(),
-                )
-            })?;
-            sigstore_parsed =
-                Some(serde_json::from_slice(raw).map_err(|e| {
-                    CtlError::BadRequest(format!(
-                        "invalid Sigstore bundle: {e}"
-                    ))
-                })?);
-            ReleaseSignature::Sigstore(
-                sigstore_parsed.as_ref().expect("just assigned"),
-            )
-        }
-        TrustPolicy::UcloudDualKey { .. } => {
-            let raw = sig_bytes.ok_or_else(|| {
-                CtlError::BadRequest(
-                    "missing Release.json.ucloud-sig.json signature".into(),
-                )
-            })?;
-            dual_parsed = Some(serde_json::from_slice(raw).map_err(|e| {
-                CtlError::BadRequest(format!("invalid dual signature: {e}"))
-            })?);
-            ReleaseSignature::UcloudDual(
-                dual_parsed.as_ref().expect("just assigned"),
-            )
-        }
-        TrustPolicy::InsecureLocalTest { .. } => ReleaseSignature::None,
-    };
-
+    let parsed_sig = parse_source_signature(&source.trust, sig_bytes)?;
     let verified = verify_release_and_index(
         source,
         release_bytes,
-        sig_ref,
+        parsed_sig.as_ref(),
         idx_bytes,
         &opts,
     )
@@ -508,7 +548,7 @@ async fn verify_and_persist_archive(
     src_state.last_ok_at = Some(now);
     src_state.last_checked_at = Some(now);
     src_state.last_error = None;
-    let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{}", source.name);
+    let st_key = source_state_key(source);
     put_json(state.store(), &st_key, src_state).await?;
 
     info!(
@@ -523,10 +563,10 @@ async fn verify_and_persist_archive(
 
 async fn record_source_error(
     state: &AppState,
-    source_name: &str,
+    source: &DistroSource,
     msg: &str,
 ) -> Result<(), CtlError> {
-    let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{source_name}");
+    let st_key = source_state_key(source);
     let mut src_state: DistroSourceState =
         get_json(state.store(), &st_key).await?.unwrap_or_default();
     src_state.last_checked_at = Some(Utc::now());
@@ -535,7 +575,7 @@ async fn record_source_error(
 }
 
 async fn read_bounded_bytes(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CtlError> {
     if let Some(len) = resp.content_length() {
@@ -545,16 +585,18 @@ async fn read_bounded_bytes(
             )));
         }
     }
-    let bytes = resp.bytes().await.map_err(|e| {
-        CtlError::Internal(format!("reading archive HTTP body: {e}"))
-    })?;
-    if bytes.len() > max_bytes {
-        return Err(CtlError::BadRequest(format!(
-            "response size {} exceeds limit {max_bytes}",
-            bytes.len()
-        )));
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        CtlError::Internal(format!("streaming archive HTTP body: {e}"))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CtlError::BadRequest(format!(
+                "streamed response exceeds limit {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(buf)
 }
 
 /// Ensures `artifact` is downloaded, SHA-256 + byte-size verified, and stored
@@ -579,12 +621,26 @@ pub async fn ensure_cached_artifact(
         }
     }
 
-    let client =
-        build_public_https_client(!allow_http, Duration::from_secs(180))
-            .map_err(|e| CtlError::Internal(e.to_string()))?;
+    let max_bytes = usize::try_from(
+        artifact
+            .size
+            .unwrap_or(MAX_DISTRO_ARTIFACT_BYTES)
+            .min(MAX_DISTRO_ARTIFACT_BYTES),
+    )
+    .unwrap_or(256 * 1024 * 1024);
 
     let mut last_err = String::from("artifact has no download URLs");
     for url in &artifact.urls {
+        let is_loopback = allow_http
+            && (url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://localhost"));
+        if !url.starts_with("https://") && !is_loopback {
+            last_err = format!("{url}: refusing non-HTTPS artifact URL");
+            continue;
+        }
+        let client =
+            build_public_https_client(!is_loopback, Duration::from_secs(180))
+                .map_err(|e| CtlError::Internal(e.to_string()))?;
         let resp = match client.get(url).send().await {
             Ok(r) => r,
             Err(e) => {
@@ -596,14 +652,8 @@ pub async fn ensure_cached_artifact(
             last_err = format!("{url}: HTTP {}", resp.status());
             continue;
         }
-        if let Some(len) = resp.content_length() {
-            if len > MAX_DISTRO_ARTIFACT_BYTES {
-                last_err = format!("{url}: size {len} exceeds 256 MiB cap");
-                continue;
-            }
-        }
-        let bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
+        let bytes = match read_bounded_bytes(resp, max_bytes).await {
+            Ok(b) => b,
             Err(e) => {
                 last_err = format!("{url}: {e}");
                 continue;
@@ -693,7 +743,11 @@ pub async fn hydrate_cluster_package_state(
     // 1. Persisted holds and installed optional packages from etcd.
     let persisted: Vec<PersistedPackageRecord> =
         list_json(state.store(), DISTRO_PACKAGES_PREFIX).await?;
+    let mut held_packages = BTreeSet::new();
     for rec in &persisted {
+        if rec.held {
+            held_packages.insert(rec.name.clone());
+        }
         if let Some(ver) = &rec.installed_version {
             installed.insert(
                 rec.name.clone(),
@@ -752,6 +806,7 @@ pub async fn hydrate_cluster_package_state(
     Ok(ClusterPackageState {
         org_id: state.org_id().to_string(),
         installed,
+        held_packages,
         reboot_required_nodes: observed.reboot_required_nodes,
     })
 }
@@ -801,16 +856,28 @@ async fn collect_observed_host_versions(
         if let Some(k3s_ver) = &node.capabilities.k3s_version {
             update_min_version(&mut out.min_k3s, k3s_ver);
         }
-        if node
-            .capabilities
-            .os_pretty_name
-            .to_ascii_lowercase()
-            .contains("ubuntu 24.04")
+        if let Some(ubuntu_ver) =
+            extract_ubuntu_2404_version(&node.capabilities.os_pretty_name)
         {
-            update_min_version(&mut out.min_os, "24.04.2");
+            update_min_version(&mut out.min_os, &ubuntu_ver);
         }
     }
     Ok(out)
+}
+
+fn extract_ubuntu_2404_version(os_pretty_name: &str) -> Option<String> {
+    let lower = os_pretty_name.to_ascii_lowercase();
+    let idx = lower.find("ubuntu 24.04")?;
+    let rest = &lower[idx + "ubuntu ".len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if token.starts_with("24.04") {
+        Some(token)
+    } else {
+        Some("24.04".into())
+    }
 }
 
 fn update_min_version(slot: &mut Option<String>, candidate: &str) {
@@ -863,7 +930,7 @@ async fn get_distro_sources(
     let sources = ensure_sources(&state).await?;
     let mut entries = Vec::with_capacity(sources.len());
     for source in sources {
-        let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{}", source.name);
+        let st_key = source_state_key(&source);
         let st = get_json::<DistroSourceState>(state.store(), &st_key)
             .await?
             .unwrap_or_default();
@@ -892,6 +959,16 @@ async fn add_distro_source(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
     validate_source_name(&req.source.name)?;
+    if matches!(req.source.trust, TrustPolicy::InsecureLocalTest { .. }) {
+        return Err(CtlError::BadRequest(
+            "InsecureLocalTest trust policy is forbidden via API".into(),
+        ));
+    }
+    if !req.source.base_url.starts_with("https://") {
+        return Err(CtlError::BadRequest(
+            "distro source base_url must use https://".into(),
+        ));
+    }
 
     let mut sources = ensure_sources(&state).await?;
     sources.retain(|s| s.name != req.source.name);
@@ -908,6 +985,7 @@ async fn delete_distro_source(
 ) -> Result<Json<DistroSourcesResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
+    validate_source_name(&name)?;
     let mut sources = ensure_sources(&state).await?;
     let before = sources.len();
     sources.retain(|s| s.name != name);
@@ -920,6 +998,19 @@ async fn delete_distro_source(
         ));
     }
     put_json(state.store(), DISTRO_SOURCES_KEY, &sources).await?;
+    let _ = state
+        .store()
+        .delete(&format!("{DISTRO_ARCHIVE_PREFIX}{name}"))
+        .await;
+    for ch in [Channel::Testing, Channel::Stable] {
+        let _ = state
+            .store()
+            .delete(&format!(
+                "{DISTRO_SOURCE_STATE_PREFIX}{name}/{}",
+                ch.as_str()
+            ))
+            .await;
+    }
     get_distro_sources(State(state), Extension(peer)).await
 }
 
@@ -931,6 +1022,7 @@ async fn set_distro_channel(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
     let target_name = req.source_name.as_deref().unwrap_or("official");
+    validate_source_name(target_name)?;
     let mut sources = ensure_sources(&state).await?;
     let Some(src) = sources.iter_mut().find(|s| s.name == target_name) else {
         return Err(CtlError::NotFound(format!(
@@ -940,10 +1032,10 @@ async fn set_distro_channel(
     if src.channel != req.channel {
         src.channel = req.channel;
         put_json(state.store(), DISTRO_SOURCES_KEY, &sources).await?;
-        // Reset per-channel monotonic counter and ETag when switching channels.
-        let st_key = format!("{DISTRO_SOURCE_STATE_PREFIX}{target_name}");
-        put_json(state.store(), &st_key, &DistroSourceState::default())
-            .await?;
+        let _ = state
+            .store()
+            .delete(&format!("{DISTRO_ARCHIVE_PREFIX}{target_name}"))
+            .await;
     }
     get_distro_sources(State(state), Extension(peer)).await
 }
@@ -1041,6 +1133,7 @@ async fn get_distro_package_detail(
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<DistroPackageDetailResponse>, CtlError> {
     let _caller = authenticate_caller(&state, &peer).await?;
+    validate_package_name(&name)?;
     let (_, merged, _, _) = load_active_catalog(&state).await?;
     let pkg_state = hydrate_cluster_package_state(&state).await?;
     let persisted = load_package_record(&state, &name).await?;
@@ -1080,6 +1173,7 @@ async fn set_package_hold_state(
 ) -> Result<Json<DistroPackageDetailResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
+    validate_package_name(&name)?;
     let mut rec = load_package_record(&state, &name).await?;
     rec.held = held;
     save_package_record(&state, &rec).await?;
@@ -1095,6 +1189,7 @@ async fn set_distro_package_config(
 ) -> Result<Json<DistroPackageDetailResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
+    validate_package_name(&name)?;
     let mut rec = load_package_record(&state, &name).await?;
     rec.config = req.values;
     save_package_record(&state, &rec).await?;
@@ -1169,6 +1264,7 @@ async fn install_distro_package(
 ) -> Result<Json<ucloud_api::DistroTransaction>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
+    validate_package_name(&name)?;
     let tx = create_distro_transaction(
         &state,
         &caller.username,
@@ -1188,6 +1284,7 @@ async fn remove_distro_package(
 ) -> Result<Json<ucloud_api::DistroTransaction>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
+    validate_package_name(&name)?;
     let tx = create_distro_transaction(
         &state,
         &caller.username,
@@ -1221,9 +1318,17 @@ async fn download_distro_artifact(
         ));
     }
     let path = state.distro_cache_dir().join(format!("{sha256}.bin"));
-    let bytes = tokio::fs::read(&path).await.map_err(|_| {
-        CtlError::NotFound(format!("cached distro artifact `{sha256}`"))
-    })?;
+    let bytes = if let Ok(existing) = tokio::fs::read(&path).await {
+        existing
+    } else if let Some(art) =
+        find_known_artifact_by_sha256(&state, &sha256).await?
+    {
+        ensure_cached_artifact(&state, &art, false).await?
+    } else {
+        return Err(CtlError::NotFound(format!(
+            "cached distro artifact `{sha256}`"
+        )));
+    };
     let actual = hex::encode(digest(&SHA256, &bytes).as_ref());
     if actual != sha256 {
         return Err(CtlError::Internal(format!(
@@ -1235,6 +1340,53 @@ async fn download_distro_artifact(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(bytes))
         .map_err(|e| CtlError::Internal(e.to_string()))
+}
+
+async fn find_known_artifact_by_sha256(
+    state: &AppState,
+    sha256: &str,
+) -> Result<Option<ArtifactRef>, CtlError> {
+    if let Some(tx) = get_json::<ucloud_api::DistroTransaction>(
+        state.store(),
+        crate::distro_tx::ACTIVE_DISTRO_TX_KEY,
+    )
+    .await?
+    {
+        for phase in &tx.phases {
+            if let Some(art) =
+                phase.artifacts.values().find(|a| a.sha256 == sha256)
+            {
+                return Ok(Some(art.clone()));
+            }
+        }
+    }
+    let (_, merged, _, _) = load_active_catalog(state).await?;
+    for entry in merged.values() {
+        for rel in &entry.spec.catalog {
+            if let Some(art) =
+                rel.artifacts.values().find(|a| a.sha256 == sha256)
+            {
+                return Ok(Some(art.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn validate_package_name(name: &str) -> Result<(), CtlError> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('-')
+        || name.contains("..")
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+        })
+    {
+        return Err(CtlError::BadRequest(format!(
+            "invalid package name '{name}'"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_source_name(name: &str) -> Result<(), CtlError> {

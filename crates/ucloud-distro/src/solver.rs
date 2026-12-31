@@ -51,6 +51,10 @@ pub struct ClusterPackageState {
     pub org_id: String,
     /// Installed packages keyed by package name.
     pub installed: BTreeMap<String, InstalledPackageInfo>,
+    /// Explicitly held package names (applies even if not yet observed as
+    /// installed, matching `apt-mark hold`).
+    #[serde(default)]
+    pub held_packages: BTreeSet<String>,
     /// Hostnames currently reporting `/var/run/reboot-required`.
     #[serde(default)]
     pub reboot_required_nodes: Vec<String>,
@@ -332,7 +336,9 @@ fn collect_step_nodes(
         }
 
         let installed = state.installed.get(pkg_name);
-        if installed.is_some_and(|info| info.held) {
+        let is_held = installed.is_some_and(|info| info.held)
+            || state.held_packages.contains(pkg_name);
+        if is_held {
             if matches!(mode, SolveMode::InstallPackage(ref n) if n == pkg_name)
             {
                 return Err(DistroError::PolicyViolation(format!(
@@ -456,7 +462,7 @@ fn maybe_plan_self_upgrade_first(
     {
         return Ok(None);
     }
-    if cur_ucloud.held {
+    if cur_ucloud.held || state.held_packages.contains("ucloud-node") {
         skipped_held.push("ucloud-node".into());
         return Err(DistroError::PolicyViolation(format!(
             "release '{}' requires ucloud-node >= {}, but ucloud-node is held \
@@ -468,6 +474,15 @@ fn maybe_plan_self_upgrade_first(
         .get("ucloud-node")
         .ok_or_else(|| DistroError::PackageNotFound("ucloud-node".into()))?;
     let spec = &ucloud_pkg.spec;
+    if compare_versions(&spec.version, &release.min_ucloud_version)
+        == Ordering::Less
+    {
+        return Err(DistroError::DependencyError(format!(
+            "release '{}' requires ucloud-node >= {}, but catalog only offers \
+             {}",
+            release.release_id, release.min_ucloud_version, spec.version
+        )));
+    }
     if is_yanked(release, &spec.name, &spec.version) {
         blocked_yanked.push(format!("{}@{}", spec.name, spec.version));
         return Err(DistroError::PolicyViolation(format!(
@@ -536,25 +551,35 @@ fn solve_removal(
             "package '{pkg_name}' is not installed"
         )));
     };
-    if installed.held {
+    if installed.held || state.held_packages.contains(pkg_name) {
         return Err(DistroError::PolicyViolation(format!(
             "package '{pkg_name}' is held; unhold before removing"
         )));
     }
 
-    // Check reverse dependencies among other installed packages.
-    for other_name in state.installed.keys() {
+    // Check reverse dependencies among other installed packages (both
+    // package-level and version-specific release-entry constraints).
+    for (other_name, other_inst) in &state.installed {
         if other_name == pkg_name {
             continue;
         }
         let Some(other) = merged.get(other_name) else {
             continue;
         };
+        let entry_deps = other
+            .spec
+            .find_release(&other_inst.version)
+            .or_else(|| other.spec.target_release());
         let depends_on_target = other
             .spec
             .pre_depends
             .iter()
             .chain(&other.spec.depends)
+            .chain(
+                entry_deps
+                    .iter()
+                    .flat_map(|e| e.pre_depends.iter().chain(&e.depends)),
+            )
             .any(|c| c.package == *pkg_name);
         if depends_on_target {
             return Err(DistroError::DependencyError(format!(
@@ -615,8 +640,14 @@ fn select_target_packages(
             }
         }
         SolveMode::InstallPackage(name) => {
-            if !merged.contains_key(name) {
-                return Err(DistroError::PackageNotFound(name.clone()));
+            let entry = merged
+                .get(name)
+                .ok_or_else(|| DistroError::PackageNotFound(name.clone()))?;
+            if entry.spec.target_scope == TargetScope::Workstation {
+                return Err(DistroError::PolicyViolation(format!(
+                    "package '{name}' is workstation-only; use `clu pkg \
+                     self-update`"
+                )));
             }
             selected.insert(name.clone());
         }
@@ -705,27 +736,37 @@ fn expand_package_steps(
             installed.and_then(parse_major_minor),
             parse_major_minor(&spec.version),
         ) {
+            if cur_mm.0 < tgt_mm.0 {
+                return Err(DistroError::DependencyError(format!(
+                    "package '{}' cannot cross major version {} -> {} under \
+                     minor-by-minor policy",
+                    spec.name, cur_mm.0, tgt_mm.0
+                )));
+            }
             if cur_mm.0 == tgt_mm.0 && cur_mm.1 < tgt_mm.1 {
                 let mut steps = Vec::new();
                 let mut prev = cur.to_string();
                 for minor in (cur_mm.1 + 1)..=tgt_mm.1 {
-                    let entry = spec
-                        .catalog
-                        .iter()
-                        .filter(|e| {
-                            parse_major_minor(&e.version)
-                                == Some((tgt_mm.0, minor))
-                        })
-                        .max_by(|a, b| {
-                            compare_versions(&a.version, &b.version)
-                        })
-                        .ok_or_else(|| {
-                            DistroError::DependencyError(format!(
-                                "package '{}' missing intermediate minor step \
-                                 {}.{minor} in catalog",
-                                spec.name, tgt_mm.0
-                            ))
-                        })?;
+                    let entry = if minor == tgt_mm.1 {
+                        spec.target_release()
+                    } else {
+                        spec.catalog
+                            .iter()
+                            .filter(|e| {
+                                parse_major_minor(&e.version)
+                                    == Some((tgt_mm.0, minor))
+                            })
+                            .max_by(|a, b| {
+                                compare_versions(&a.version, &b.version)
+                            })
+                    }
+                    .ok_or_else(|| {
+                        DistroError::DependencyError(format!(
+                            "package '{}' missing intermediate minor step \
+                             {}.{minor} in catalog",
+                            spec.name, tgt_mm.0
+                        ))
+                    })?;
                     if is_yanked(release, &spec.name, &entry.version) {
                         blocked_yanked
                             .push(format!("{}@{}", spec.name, entry.version));
@@ -840,6 +881,9 @@ fn topo_sort_steps(
         }
     }
 
+    // Check `breaks` constraints against final planned/installed versions.
+    check_breaks_conflicts(nodes, pkg_step_ids, state)?;
+
     // 3. Deterministic Kahn's algorithm with priority tie-breaking:
     //    OsApt -> HostDeb -> HostBinary (controllers-only before k3s) ->
     //    K8sManifest -> HelmChart -> NodeReboot.
@@ -874,6 +918,37 @@ fn topo_sort_steps(
         )));
     }
     Ok(order)
+}
+
+fn check_breaks_conflicts(
+    nodes: &[StepNode],
+    pkg_step_ids: &BTreeMap<String, Vec<usize>>,
+    state: &ClusterPackageState,
+) -> Result<(), DistroError> {
+    let mut final_versions: BTreeMap<&str, &str> = state
+        .installed
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.version.as_str()))
+        .collect();
+    for (pkg, ids) in pkg_step_ids {
+        if let Some(&last_id) = ids.last() {
+            final_versions
+                .insert(pkg.as_str(), nodes[last_id].to_version.as_str());
+        }
+    }
+    for node in nodes {
+        for brk in &node.spec.breaks {
+            if let Some(&other_v) = final_versions.get(brk.package.as_str()) {
+                if satisfies_constraint(other_v, brk) {
+                    return Err(DistroError::DependencyError(format!(
+                        "package '{}@{}' breaks '{}@{}'",
+                        node.pkg_name, node.to_version, brk.package, other_v
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn step_sort_key(node: &StepNode) -> (u8, u8, String, usize) {
@@ -1152,8 +1227,7 @@ mod tests {
         let release = sample_release("0.3.0", 100);
         let mut state = ClusterPackageState {
             org_id: "org-1".into(),
-            installed: BTreeMap::new(),
-            reboot_required_nodes: Vec::new(),
+            ..Default::default()
         };
         state.installed.insert(
             "os-ubuntu-24.04".into(),
@@ -1239,8 +1313,7 @@ mod tests {
         let release = sample_release("0.3.0", 100);
         let mut state = ClusterPackageState {
             org_id: "org-1".into(),
-            installed: BTreeMap::new(),
-            reboot_required_nodes: Vec::new(),
+            ..Default::default()
         };
         state.installed.insert(
             "ucloud-node".into(),
@@ -1270,8 +1343,7 @@ mod tests {
         let mut release = sample_release("0.3.0", 0);
         let mut state = ClusterPackageState {
             org_id: "org-1".into(),
-            installed: BTreeMap::new(),
-            reboot_required_nodes: Vec::new(),
+            ..Default::default()
         };
         state.installed.insert(
             "ucloud-node".into(),

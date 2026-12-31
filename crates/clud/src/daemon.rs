@@ -21,7 +21,7 @@ use crate::ceremony::{
 };
 use crate::distro_driver::{
     apply_distro_directive, flush_pending_distro_reboot,
-    post_distro_phase_result,
+    has_pending_distro_reboot, post_distro_phase_result,
 };
 use crate::os::{
     firewall_peer_sets, run_cmd, write_file_mode, FirewallSpec, OsDriver,
@@ -405,6 +405,15 @@ async fn dispatch_heartbeat_directives(
         ))
         .await;
         return true;
+    }
+    // Never re-dispatch host upgrade/reboot directives while a post-restart
+    // commit, rollback report, or coordinated reboot marker is still pending
+    // (protects rollback backups and prevents premature reboot completion).
+    if load_pending_upgrade(state_dir).is_some()
+        || load_rollback_report(state_dir).is_some()
+        || has_pending_distro_reboot(state_dir)
+    {
+        return false;
     }
     if let Some(directive) = upgrade {
         if committed_id != Some(directive.plan_id.as_str()) {

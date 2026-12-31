@@ -85,6 +85,54 @@ pub fn sign_release_dual_key(
     })
 }
 
+/// Validates that a relative filename (such as `packages_index_path`) contains
+/// no path separators, drive prefixes, or `..` traversal segments.
+///
+/// # Errors
+///
+/// Returns [`DistroError::InvalidMetadata`] if the filename is unsafe.
+pub fn validate_safe_relative_filename(path: &str) -> Result<(), DistroError> {
+    if path.is_empty()
+        || path.len() > 128
+        || path.contains('/')
+        || path.contains('\\')
+        || path.contains("..")
+        || path.contains(':')
+        || path.starts_with('.')
+    {
+        return Err(DistroError::InvalidMetadata(format!(
+            "unsafe packages_index_path '{path}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies `release_bytes` signature and TUF header invariants BEFORE the
+/// caller fetches `packages_index_path`.
+///
+/// # Errors
+///
+/// Returns a [`DistroError`] if signature, repo/channel, serial, expiry, or
+/// filename validation fails.
+pub fn verify_release_only(
+    source: &DistroSource,
+    release_bytes: &[u8],
+    signature: ReleaseSignature<'_>,
+    opts: &VerifyOptions<'_>,
+) -> Result<(DistroRelease, Option<VerifiedSigstoreIdentity>), DistroError> {
+    let sigstore_identity =
+        verify_signature(&source.trust, release_bytes, signature, opts)?;
+
+    let release: DistroRelease = serde_json::from_slice(release_bytes)
+        .map_err(|e| {
+            DistroError::InvalidMetadata(format!("invalid Release.json: {e}"))
+        })?;
+
+    validate_release_invariants(source, &release, opts)?;
+    validate_safe_relative_filename(&release.packages_index_path)?;
+    Ok((release, sigstore_identity))
+}
+
 /// Performs complete TUF + cryptographic verification of `release_bytes` and
 /// `packages_index_bytes` against `source`.
 ///
@@ -106,15 +154,8 @@ pub fn verify_release_and_index(
     packages_index_bytes: &[u8],
     opts: &VerifyOptions<'_>,
 ) -> Result<VerifiedArchive, DistroError> {
-    let sigstore_identity =
-        verify_signature(&source.trust, release_bytes, signature, opts)?;
-
-    let release: DistroRelease = serde_json::from_slice(release_bytes)
-        .map_err(|e| {
-            DistroError::InvalidMetadata(format!("invalid Release.json: {e}"))
-        })?;
-
-    validate_release_invariants(source, &release, opts)?;
+    let (release, sigstore_identity) =
+        verify_release_only(source, release_bytes, signature, opts)?;
 
     let actual_size =
         u64::try_from(packages_index_bytes.len()).map_err(|_| {

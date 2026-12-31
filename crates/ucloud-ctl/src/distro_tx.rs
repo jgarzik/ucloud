@@ -288,7 +288,10 @@ pub async fn abort_distro_transaction(
     for node in &tx.current_nodes {
         if matches!(
             node.phase,
-            NodeUpgradePhase::Draining | NodeUpgradePhase::Applying
+            NodeUpgradePhase::Draining
+                | NodeUpgradePhase::Applying
+                | NodeUpgradePhase::Failed
+                | NodeUpgradePhase::RolledBack
         ) {
             let _ =
                 uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
@@ -359,7 +362,10 @@ pub async fn evaluate_distro_tx_for_heartbeat(
 
     let should_drain = match tx.drain_override {
         Some(v) => v,
-        None => matches!(phase.drain_policy, DrainPolicy::Always),
+        None => matches!(
+            phase.drain_policy,
+            DrainPolicy::Always | DrainPolicy::OnChange
+        ),
     } && state.kubeconfig().is_some();
 
     if should_drain {
@@ -468,6 +474,15 @@ pub async fn report_distro_phase_result(
         if compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
             .await?
         {
+            if req.succeeded && !req.applied_versions.is_empty() {
+                persist_node_applied_versions(
+                    &state,
+                    &node_id,
+                    &req.applied_versions,
+                    req.reboot_required,
+                )
+                .await;
+            }
             let _ = uncordon_k8s_node(state.kubeconfig(), &hostname).await;
             return Ok(Json(tx));
         }
@@ -476,6 +491,36 @@ pub async fn report_distro_phase_result(
     Err(CtlError::Conflict(
         "etcd CAS contention recording distro phase result".into(),
     ))
+}
+
+async fn persist_node_applied_versions(
+    state: &AppState,
+    node_id: &NodeId,
+    applied: &BTreeMap<String, String>,
+    reboot_required: bool,
+) {
+    let node_key = format!("/ucloud/nodes/{node_id}");
+    if let Ok(Some(mut rec)) =
+        get_json::<NodeRecord>(state.store(), &node_key).await
+    {
+        if let Some(v) = applied.get("ucloud-node") {
+            rec.capabilities.ucloud_version = Some(v.clone());
+        }
+        if let Some(v) = applied.get("ucloud-etcd") {
+            rec.capabilities.etcd_version = Some(v.clone());
+        }
+        if let Some(v) = applied.get("k3s") {
+            rec.capabilities.k3s_version = Some(v.clone());
+        }
+        let _ = put_json(state.store(), &node_key, &rec).await;
+    }
+    let st_key = format!("/ucloud/node-status/{node_id}");
+    if let Ok(Some(mut st)) =
+        get_json::<ucloud_core::NodeStatusRecord>(state.store(), &st_key).await
+    {
+        st.reboot_required = reboot_required;
+        let _ = put_json(state.store(), &st_key, &st).await;
+    }
 }
 
 /// Periodic HA-CAS tick advancing K8s singleton phases, checking host timeouts,
@@ -493,7 +538,7 @@ pub async fn tick_distro_transaction(state: &AppState) {
         return;
     }
     let Some(phase) = tx.phases.get(tx.current_phase_index).cloned() else {
-        let _ = finish_transaction(state, tx).await;
+        let _ = finish_transaction_cas(state, tx, rev).await;
         return;
     };
 
@@ -511,6 +556,7 @@ pub async fn tick_distro_transaction(state: &AppState) {
         ) {
             if let Some(started) = node.started_at {
                 if (now - started).num_seconds() > DISTRO_NODE_TIMEOUT_SECS {
+                    let timed_out_host = node.hostname.clone();
                     node.phase = NodeUpgradePhase::Failed;
                     node.finished_at = Some(now);
                     node.error = Some(format!(
@@ -518,8 +564,8 @@ pub async fn tick_distro_transaction(state: &AppState) {
                     ));
                     tx.state = DistroTransactionState::Paused;
                     tx.pause_reason = Some(format!(
-                        "node {} timed out applying {}",
-                        node.hostname, phase.package
+                        "node {timed_out_host} timed out applying {}",
+                        phase.package
                     ));
                     tx.updated_at = now;
                     let _ = compare_and_put_json(
@@ -529,6 +575,9 @@ pub async fn tick_distro_transaction(state: &AppState) {
                         &tx,
                     )
                     .await;
+                    let _ =
+                        uncordon_k8s_node(state.kubeconfig(), &timed_out_host)
+                            .await;
                     return;
                 }
             }
@@ -543,26 +592,71 @@ pub async fn tick_distro_transaction(state: &AppState) {
         return;
     }
 
-    let _ = advance_after_phase_done(state, tx, rev, &phase).await;
+    if let Err(err) = advance_after_phase_done_cas(
+        state,
+        &tx.tx_id,
+        tx.current_phase_index,
+        &phase,
+    )
+    .await
+    {
+        warn!(
+            tx_id = %tx.tx_id,
+            error = %err,
+            "failed advancing transaction after host phase completed"
+        );
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct K8sPhaseLock {
+    tx_id: String,
+    phase: usize,
+    holder: String,
+    expires_at: DateTime<Utc>,
+}
+
+async fn try_acquire_k8s_phase_lock(
+    state: &AppState,
+    tx_id: &str,
+    phase_index: usize,
+) -> bool {
+    let now = Utc::now();
+    let existing =
+        get_json_with_rev::<K8sPhaseLock>(state.store(), K8S_PHASE_LOCK_KEY)
+            .await
+            .ok()
+            .flatten();
+    let expected_rev = match existing {
+        Some((lock, _)) if lock.expires_at > now => return false,
+        Some((_, rev)) => rev,
+        None => 0,
+    };
+    let next = K8sPhaseLock {
+        tx_id: tx_id.to_string(),
+        phase: phase_index,
+        holder: state.local_wg_ip().to_string(),
+        expires_at: now + chrono::Duration::seconds(600),
+    };
+    compare_and_put_json(
+        state.store(),
+        K8S_PHASE_LOCK_KEY,
+        expected_rev,
+        &next,
+    )
+    .await
+    .unwrap_or(false)
 }
 
 async fn tick_k8s_singleton_phase(
     state: &AppState,
-    mut tx: DistroTransaction,
-    rev: i64,
+    tx: DistroTransaction,
+    _rev: i64,
     phase: &PlannedPhase,
 ) {
-    let lock_val = serde_json::json!({
-        "tx_id": tx.tx_id,
-        "phase": tx.current_phase_index,
-        "owner": state.local_wg_ip().to_string(),
-        "at": Utc::now().to_rfc3339(),
-    });
-    let acquired =
-        create_json_if_absent(state.store(), K8S_PHASE_LOCK_KEY, &lock_val)
-            .await
-            .unwrap_or(false);
-    if !acquired {
+    if !try_acquire_k8s_phase_lock(state, &tx.tx_id, tx.current_phase_index)
+        .await
+    {
         return;
     }
 
@@ -571,31 +665,73 @@ async fn tick_k8s_singleton_phase(
 
     match res {
         Ok(()) => {
-            let _ = advance_after_phase_done(state, tx, rev, phase).await;
+            if let Err(err) = advance_after_phase_done_cas(
+                state,
+                &tx.tx_id,
+                tx.current_phase_index,
+                phase,
+            )
+            .await
+            {
+                warn!(
+                    tx_id = %tx.tx_id,
+                    error = %err,
+                    "failed advancing transaction after K8s phase completed"
+                );
+            }
         }
         Err(err) => {
             warn!(
                 tx_id = %tx.tx_id,
                 package = %phase.package,
                 error = %err,
-                "K8s package driver failed; pausing transaction (no blind CRD downgrade)"
+                "K8s package driver failed; pausing transaction (no blind CRD \
+                 downgrade)"
             );
-            tx.state = DistroTransactionState::Paused;
-            tx.pause_reason = Some(format!(
+            let reason = format!(
                 "K8s phase {} ({}) failed: {err}",
                 phase.package,
                 phase.to_version.as_deref().unwrap_or("remove")
-            ));
-            tx.updated_at = Utc::now();
-            let _ = compare_and_put_json(
-                state.store(),
-                ACTIVE_DISTRO_TX_KEY,
-                rev,
-                &tx,
+            );
+            let _ = pause_transaction_cas(
+                state,
+                &tx.tx_id,
+                tx.current_phase_index,
+                reason,
             )
             .await;
         }
     }
+}
+
+async fn pause_transaction_cas(
+    state: &AppState,
+    tx_id: &str,
+    phase_index: usize,
+    reason: String,
+) -> Result<(), CtlError> {
+    for _ in 0..8 {
+        let Some((mut tx, rev)) = get_json_with_rev::<DistroTransaction>(
+            state.store(),
+            ACTIVE_DISTRO_TX_KEY,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if tx.tx_id != tx_id || tx.current_phase_index != phase_index {
+            return Ok(());
+        }
+        tx.state = DistroTransactionState::Paused;
+        tx.pause_reason = Some(reason.clone());
+        tx.updated_at = Utc::now();
+        if compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 async fn execute_k8s_singleton_driver(
@@ -694,10 +830,13 @@ pub fn render_inline_helmchart_yaml(
     let chart_name = phase.chart_name.as_deref().unwrap_or(&phase.package);
     let target_ns = phase.k8s_namespace.as_deref().unwrap_or(chart_name);
     let version = phase.to_version.as_deref().unwrap_or("0.0.0");
+    validate_k8s_label(chart_name, "chart_name")?;
+    validate_k8s_label(target_ns, "targetNamespace")?;
+    validate_safe_version_token(version)?;
     let chart_b64 = B64.encode(tgz_bytes);
 
     let values_yaml = if phase.package == "longhorn" {
-        render_longhorn_values(config_overrides)
+        render_longhorn_values(config_overrides)?
     } else if config_overrides.is_empty() {
         String::new()
     } else {
@@ -729,28 +868,54 @@ pub fn render_inline_helmchart_yaml(
     Ok(out)
 }
 
+fn validate_k8s_label(val: &str, field: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 63
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!("invalid Kubernetes {field} '{val}'"));
+    }
+    Ok(())
+}
+
+fn validate_safe_version_token(val: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 64
+        || !val.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_')
+        })
+    {
+        return Err(format!("invalid chart version '{val}'"));
+    }
+    Ok(())
+}
+
 fn render_longhorn_values(
     overrides: &BTreeMap<String, serde_json::Value>,
-) -> String {
-    let mut base = format!(
-        "persistence:\n\
-         \x20 defaultClass: false\n\
-         defaultSettings:\n\
-         \x20 defaultDataPath: {LONGHORN_DATA_PATH}\n\
-         \x20 deletingConfirmationFlag: false\n\
-         \x20 nodeDrainPolicy: allow-if-replica-is-stopped\n\
-         csi:\n\
-         \x20 kubeletRootDir: /var/lib/kubelet\n"
-    );
-    if !overrides.is_empty() {
-        if let Ok(extra) = serde_json::to_string(overrides) {
-            base.push_str("# custom overrides: ");
-            base.push_str(&extra);
-            base.push('\n');
+) -> Result<String, String> {
+    let mut root = serde_json::json!({
+        "persistence": {
+            "defaultClass": false
+        },
+        "defaultSettings": {
+            "defaultDataPath": LONGHORN_DATA_PATH,
+            "deletingConfirmationFlag": false,
+            "nodeDrainPolicy": "allow-if-replica-is-stopped"
+        },
+        "csi": {
+            "kubeletRootDir": "/var/lib/kubelet"
+        }
+    });
+    if let Some(map) = root.as_object_mut() {
+        for (k, v) in overrides {
+            map.insert(k.clone(), v.clone());
         }
     }
     let _ = LONGHORN_NAMESPACE;
-    base
+    serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("serializing Longhorn Helm values: {e}"))
 }
 
 async fn wait_longhorn_target_version(
@@ -826,13 +991,12 @@ fn select_noarch_artifact(
         })
 }
 
-async fn advance_after_phase_done(
+async fn advance_after_phase_done_cas(
     state: &AppState,
-    mut tx: DistroTransaction,
-    rev: i64,
+    tx_id: &str,
+    completed_phase_index: usize,
     finished_phase: &PlannedPhase,
 ) -> Result<(), CtlError> {
-    // Persist installed/removed version in /ucloud/distro/packages/<name>.
     let mut rec = load_package_record(state, &finished_phase.package).await?;
     if finished_phase.is_removal {
         rec.installed_version = None;
@@ -841,83 +1005,150 @@ async fn advance_after_phase_done(
     }
     save_package_record(state, &rec).await?;
 
-    // If Phase 0 was a self-upgrade split (`min_ucloud_version`), re-solve the
-    // full graph now that the new controller binary is running.
-    if tx.requires_self_upgrade_first && tx.current_phase_index == 0 {
-        tx.requires_self_upgrade_first = false;
-        if let Ok((Some(release), merged, _, _)) =
-            load_active_catalog(state).await
-        {
-            if let Ok(pkg_state) = hydrate_cluster_package_state(state).await {
-                let mode = if tx.include_os {
-                    SolveMode::UpgradeIncludeOs
-                } else {
-                    SolveMode::UpgradeAll
-                };
-                let phased = if tx.force_phased {
-                    PhasedPolicy::ForceOptIn
-                } else {
-                    PhasedPolicy::Enforce
-                };
-                if let Ok(next_plan) =
-                    solve_plan(&release, &merged, &pkg_state, &mode, phased)
-                {
-                    let base = tx.phases.len();
-                    for (offset, mut p) in
-                        next_plan.phases.into_iter().enumerate()
-                    {
-                        p.phase_index = base + offset;
-                        tx.phases.push(p);
-                    }
-                }
-            }
-        }
-    }
-
-    let next_idx = tx.current_phase_index + 1;
-    if next_idx >= tx.phases.len() {
-        finish_transaction(state, tx).await?;
-        return Ok(());
-    }
-
-    let next_phase = tx.phases[next_idx].clone();
-    if let Err(err) = prewarm_phase_artifacts(state, &next_phase).await {
-        tx.state = DistroTransactionState::Paused;
-        tx.pause_reason = Some(format!(
-            "failed caching artifacts for next phase {}: {err}",
-            next_phase.package
-        ));
-        tx.updated_at = Utc::now();
-        let _ = compare_and_put_json(
+    for _ in 0..8 {
+        let Some((mut tx, rev)) = get_json_with_rev::<DistroTransaction>(
             state.store(),
             ACTIVE_DISTRO_TX_KEY,
-            rev,
-            &tx,
         )
-        .await;
-        return Ok(());
-    }
+        .await?
+        else {
+            return Ok(());
+        };
+        if tx.tx_id != tx_id
+            || tx.current_phase_index != completed_phase_index
+            || tx.state != DistroTransactionState::Running
+        {
+            return Ok(());
+        }
 
-    tx.current_phase_index = next_idx;
-    tx.current_nodes = build_phase_nodes(state, &next_phase).await?;
-    tx.updated_at = Utc::now();
-    let _ =
-        compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+        if tx.requires_self_upgrade_first && tx.current_phase_index == 0 {
+            if let Err(reason) = resolve_post_self_upgrade_phases(
+                state,
+                &mut tx,
+                finished_phase,
+            )
+            .await
+            {
+                tx.state = DistroTransactionState::Paused;
+                tx.pause_reason = Some(reason);
+                tx.updated_at = Utc::now();
+                let _ = compare_and_put_json(
+                    state.store(),
+                    ACTIVE_DISTRO_TX_KEY,
+                    rev,
+                    &tx,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+
+        let next_idx = tx.current_phase_index + 1;
+        if next_idx >= tx.phases.len() {
+            return finish_transaction_cas(state, tx, rev).await;
+        }
+
+        let next_phase = tx.phases[next_idx].clone();
+        if let Err(err) = prewarm_phase_artifacts(state, &next_phase).await {
+            tx.state = DistroTransactionState::Paused;
+            tx.pause_reason = Some(format!(
+                "failed caching artifacts for next phase {}: {err}",
+                next_phase.package
+            ));
+            tx.updated_at = Utc::now();
+            let _ = compare_and_put_json(
+                state.store(),
+                ACTIVE_DISTRO_TX_KEY,
+                rev,
+                &tx,
+            )
             .await?;
+            return Ok(());
+        }
+
+        tx.current_phase_index = next_idx;
+        tx.current_nodes = build_phase_nodes(state, &next_phase).await?;
+        tx.updated_at = Utc::now();
+        if compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    Err(CtlError::Conflict(
+        "etcd CAS contention advancing distro transaction".into(),
+    ))
+}
+
+async fn resolve_post_self_upgrade_phases(
+    state: &AppState,
+    tx: &mut DistroTransaction,
+    finished_phase: &PlannedPhase,
+) -> Result<(), String> {
+    let (release_opt, merged, _, _) =
+        load_active_catalog(state).await.map_err(|e| {
+            format!("re-loading distro catalog after self-upgrade: {e}")
+        })?;
+    let release = release_opt.ok_or_else(|| {
+        "distro catalog missing after Phase 0 self-upgrade".to_string()
+    })?;
+    let mut pkg_state =
+        hydrate_cluster_package_state(state).await.map_err(|e| {
+            format!("hydrating package state after self-upgrade: {e}")
+        })?;
+    if let Some(ver) = &finished_phase.to_version {
+        pkg_state.installed.insert(
+            finished_phase.package.clone(),
+            ucloud_distro::InstalledPackageInfo {
+                version: ver.clone(),
+                held: false,
+                source_name: None,
+            },
+        );
+    }
+    let mode = if tx.include_os {
+        SolveMode::UpgradeIncludeOs
+    } else {
+        SolveMode::UpgradeAll
+    };
+    let phased = if tx.force_phased {
+        PhasedPolicy::ForceOptIn
+    } else {
+        PhasedPolicy::Enforce
+    };
+    let next_plan = solve_plan(&release, &merged, &pkg_state, &mode, phased)
+        .map_err(|e| {
+        format!("re-solving graph after self-upgrade: {e}")
+    })?;
+    if next_plan.requires_self_upgrade_first {
+        return Err("self-upgrade loop detected: ucloud-node still below \
+             min_ucloud_version after Phase 0"
+            .into());
+    }
+    tx.requires_self_upgrade_first = false;
+    let base = tx.phases.len();
+    for (offset, mut p) in next_plan.phases.into_iter().enumerate() {
+        p.phase_index = base + offset;
+        tx.phases.push(p);
+    }
     Ok(())
 }
 
-async fn finish_transaction(
+async fn finish_transaction_cas(
     state: &AppState,
     mut tx: DistroTransaction,
+    rev: i64,
 ) -> Result<(), CtlError> {
     tx.state = DistroTransactionState::Completed;
     tx.updated_at = Utc::now();
+    if !compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+        .await?
+    {
+        return Ok(());
+    }
     put_json(state.store(), LAST_DISTRO_TX_KEY, &tx).await?;
     let _ = state.store().delete(ACTIVE_DISTRO_TX_KEY).await;
 
-    // Retain the final ucloud-node artifacts for rollback / join reuse and GC
-    // intermediate artifacts from completed multi-hop phases.
     let mut keep = BTreeSet::new();
     for phase in &tx.phases {
         if phase.package == "ucloud-node" {
@@ -964,11 +1195,7 @@ async fn prewarm_phase_artifacts(
 
     for arch in needed_arches {
         if let Some(art) = phase.artifacts.get(&arch) {
-            let allow_http = art.urls.iter().any(|u| {
-                u.starts_with("http://127.0.0.1")
-                    || u.starts_with("http://localhost")
-            });
-            ensure_cached_artifact(state, art, allow_http).await?;
+            ensure_cached_artifact(state, art, false).await?;
         }
     }
     Ok(())
@@ -1154,6 +1381,8 @@ fn spawn_distro_node_drain(
                     tx.current_nodes[idx].phase = NodeUpgradePhase::Applying;
                 }
                 Err(err) => {
+                    let _ =
+                        uncordon_k8s_node(state.kubeconfig(), &hostname).await;
                     tx.current_nodes[idx].phase = NodeUpgradePhase::Failed;
                     tx.current_nodes[idx].finished_at = Some(now);
                     tx.current_nodes[idx].error = Some(err.clone());

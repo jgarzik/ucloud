@@ -27,7 +27,8 @@ pub use solver::{
     SolveMode, SolvePlan,
 };
 pub use trust::{
-    sign_release_dual_key, verify_release_and_index, ReleaseSignature,
+    sign_release_dual_key, validate_safe_relative_filename,
+    verify_release_and_index, verify_release_only, ReleaseSignature,
     VerifiedArchive, VerifyOptions,
 };
 pub use version::{

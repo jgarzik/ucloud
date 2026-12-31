@@ -177,6 +177,18 @@ pub async fn post_upgrade_result(
         let url = format!("{ep}/v1/nodes/{node_id}/upgrade/result");
         match client.post(&url).json(req).send().await {
             Ok(r) if r.status().is_success() => return true,
+            Ok(r)
+                if r.status() == reqwest::StatusCode::NOT_FOUND
+                    || r.status() == reqwest::StatusCode::CONFLICT =>
+            {
+                warn!(
+                    url = %url,
+                    status = %r.status(),
+                    "upgrade result rejected as stale/absent; clearing local \
+                     pending marker"
+                );
+                return true;
+            }
             Ok(r) => {
                 warn!(
                     url = %url,
