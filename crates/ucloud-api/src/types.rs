@@ -790,6 +790,10 @@ pub struct ClusterUpgradePlan {
     pub pause_reason: Option<String>,
     #[serde(default)]
     pub drain_nodes: bool,
+    /// Explicit admin `--drain` override preserved across multi-phase
+    /// convergence steps computed after Phase 1 (`ucloud-node.deb`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_override: Option<bool>,
     /// When `true`, `ucloud-ctl` automatically converges any lagging platform
     /// components (`etcd`, `k3s` minor steps, `cert-manager`, `Longhorn`) to
     /// its embedded Platform BOM after the initial target phase completes.

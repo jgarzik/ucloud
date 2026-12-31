@@ -316,6 +316,7 @@ pub async fn create_upgrade_plan(
         nodes: ordered,
         pause_reason: None,
         drain_nodes,
+        drain_override: req.drain_nodes,
         converge_platform: req.converge_platform,
         phase_index: 1,
         total_phases: 1,
@@ -353,6 +354,7 @@ fn empty_convergence_plan(
         nodes: Vec::new(),
         pause_reason: None,
         drain_nodes: false,
+        drain_override: None,
         converge_platform: true,
         phase_index,
         total_phases,
@@ -407,9 +409,8 @@ async fn create_platform_convergence_plan(
     }
 
     let total_phases = phases.len();
-    let addon_err = if phases[0].drain_nodes
-        && state.kubeconfig().is_some_and(Path::exists)
-    {
+    let has_k8s = state.kubeconfig().is_some_and(Path::exists);
+    let addon_err = if should_gate_addons_before_phase(&phases[0], has_k8s) {
         check_cluster_addons_converged(state, all_nodes).await.err()
     } else {
         None
@@ -424,6 +425,7 @@ async fn create_platform_convergence_plan(
             total_phases,
             "waiting for add-on readiness",
         );
+        p.drain_override = drain_override;
         p.pending_phases = phases;
         p.addon_wait_started_at = Some(now);
         p.addon_wait_reason = Some(reason);
@@ -455,6 +457,7 @@ async fn create_platform_convergence_plan(
         p.targets = first.targets;
         p.nodes = ordered;
         p.drain_nodes = first.drain_nodes;
+        p.drain_override = drain_override;
         p.pending_phases = phases;
         p
     };
@@ -690,8 +693,13 @@ async fn advance_after_phase_completed(
         && plan.pending_phases.is_empty()
     {
         let server_k8s = probe_k8s_server_version(state.kubeconfig()).await;
-        let remaining =
+        let mut remaining =
             compute_platform_convergence_phases(&all_nodes, server_k8s);
+        if let Some(force_drain) = plan.drain_override {
+            for p in &mut remaining {
+                p.drain_nodes = force_drain;
+            }
+        }
         if !remaining.is_empty() {
             plan.total_phases = plan.phase_index.max(1) + remaining.len();
             plan.pending_phases = remaining;
@@ -700,9 +708,9 @@ async fn advance_after_phase_completed(
 
     let has_k8s = state.kubeconfig().is_some_and(Path::exists);
     if let Some(next_phase) = plan.pending_phases.first() {
-        // Gate before any phase that drains Kubernetes (`k3s`) so add-ons
-        // (`cert-manager`, `Longhorn`) settle cleanly between hops.
-        if next_phase.drain_nodes && has_k8s {
+        // Gate before any phase targeting `k3s` (even when `--drain false` is
+        // set) so `cert-manager` and `Longhorn` converge cleanly between hops.
+        if should_gate_addons_before_phase(next_phase, has_k8s) {
             plan.state = UpgradePlanState::WaitingAddons;
             plan.addon_wait_started_at = Some(now);
             plan.addon_wait_reason = Some(format!(
@@ -931,6 +939,17 @@ async fn handle_waiting_addons_pending_cas(
             compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
                 .await;
     }
+}
+
+fn should_gate_addons_before_phase(
+    phase: &UpgradePhaseSpec,
+    has_k8s: bool,
+) -> bool {
+    has_k8s
+        && phase
+            .targets
+            .iter()
+            .any(|t| t.component == UpgradeComponent::K3s)
 }
 
 async fn check_cluster_addons_converged(
@@ -1763,5 +1782,13 @@ mod tests {
         );
         assert_eq!(k3s_only.len(), 6);
         assert_eq!(k3s_only[0].targets[0].component, UpgradeComponent::K3s);
+
+        // Finding 2: k3s phases gate add-on convergence even when drain=false,
+        // while etcd phases do not require a Kubernetes add-on gate.
+        let mut k3s_no_drain = k3s_only[0].clone();
+        k3s_no_drain.drain_nodes = false;
+        assert!(should_gate_addons_before_phase(&k3s_no_drain, true));
+        assert!(!should_gate_addons_before_phase(&k3s_no_drain, false));
+        assert!(!should_gate_addons_before_phase(&phases[0], true));
     }
 }

@@ -1213,6 +1213,7 @@ mod tests {
             nodes: Vec::new(),
             pause_reason: None,
             drain_nodes: false,
+            drain_override: None,
             converge_platform: true,
             phase_index: 3,
             total_phases: 6,

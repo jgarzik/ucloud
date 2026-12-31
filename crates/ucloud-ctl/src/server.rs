@@ -7285,6 +7285,137 @@ mod tests {
         assert_eq!(noop.nodes.len(), 0);
     }
 
+    async fn stage_fake_deb_target(
+        srv: &TestServer,
+        version: &str,
+    ) -> ucloud_api::UpgradeTarget {
+        let staged: ucloud_api::StageUpgradeArtifactResponse = srv
+            .admin
+            .post(format!("{}/v1/upgrades/stage", srv.base))
+            .body(format!("!<arch>\nfake-deb-{version}").into_bytes())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "amd64".to_string(),
+            ucloud_api::UpgradeArchArtifact {
+                sha256: staged.sha256,
+                source: ucloud_api::UpgradeArtifactSource::Staged {
+                    artifact_id: staged.artifact_id,
+                },
+            },
+        );
+        ucloud_api::UpgradeTarget {
+            component: ucloud_api::UpgradeComponent::UcloudNodeDeb,
+            version: version.to_string(),
+            artifacts,
+        }
+    }
+
+    #[tokio::test]
+    async fn deb_phase_preserves_drain_false_and_gates_addons_on_k3s_target() {
+        let srv = spawn_test_server().await;
+        let nodes: Vec<NodeRecord> = srv
+            .standing_admin
+            .get(format!("{}/v1/nodes", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node0_id = nodes[0].node_id.clone();
+        let node0_client = ucloud_api::build_mtls_client(
+            &srv.init.manifest.ca_bundle_pem(),
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let send_hb = |ucloud_ver: &str| {
+            let url = format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base);
+            let req = NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some(
+                        "k3s version v1.36.8+k3s1 (deadbeef)".into(),
+                    ),
+                    ucloud_version: Some(ucloud_ver.into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            };
+            let client = node0_client.clone();
+            async move {
+                client
+                    .post(url)
+                    .json(&req)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<NodeHeartbeatResponse>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let _ = send_hb("0.2.1").await;
+        let target = stage_fake_deb_target(&srv, "0.2.2").await;
+        let plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: vec![target],
+                drain_nodes: Some(false),
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!plan.drain_nodes);
+        assert!(send_hb("0.2.2").await.upgrade.is_some());
+
+        let after_p1: ucloud_api::ClusterUpgradePlan = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: plan.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_p1.phase_index, 2);
+        assert_eq!(
+            after_p1.targets[0].component,
+            ucloud_api::UpgradeComponent::K3s
+        );
+        assert!(
+            !after_p1.drain_nodes,
+            "drain_nodes=false override must survive into post-deb k3s phase"
+        );
+    }
+
     #[tokio::test]
     async fn revoke_node_cascades_cert_revocation_and_excludes_from_status_total_nodes(
     ) {
