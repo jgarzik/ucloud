@@ -226,6 +226,59 @@ impl CluClient {
         external
     }
 
+    /// Sends a read-only GET using long-lived standing credentials (ignoring
+    /// short-lived `clu sudo` elevation certs so long-running watchers such as
+    /// `clu upgrade` never fail mid-poll when an elevation lease expires).
+    pub async fn get_json_standing<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T> {
+        let standing_http = self.standing_http_client()?;
+        self.get_json_with_http(&standing_http, path)
+            .await
+            .map_err(|(_, e)| e)
+    }
+
+    /// Sends a read-only GET using standing credentials, returning `Ok(None)`
+    /// strictly on HTTP `404 Not Found` (e.g. probing a newer endpoint on a
+    /// pre-0.2.2 controller) while surfacing network/auth/5xx errors loudly.
+    pub async fn try_get_json_standing<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>> {
+        let http = self.standing_http_client()?;
+        let mut last_err = String::new();
+        for ep in self.endpoints() {
+            let url = format!("{ep}{path}");
+            match http.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    self.record_endpoint(&ep);
+                    return Ok(Some(resp.json::<T>().await?));
+                }
+                Ok(resp)
+                    if resp.status() == reqwest::StatusCode::NOT_FOUND =>
+                {
+                    self.record_endpoint(&ep);
+                    return Ok(None);
+                }
+                Ok(resp) if is_failover_status(resp.status()) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    last_err = format!("{url} returned {status}: {body}");
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!("{url} returned {status}: {body}");
+                }
+                Err(err) => {
+                    last_err = format!("{url}: {err}");
+                }
+            }
+        }
+        anyhow::bail!("all Cluster 0 endpoints unreachable: {last_err}")
+    }
+
     pub async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,

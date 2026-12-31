@@ -67,7 +67,7 @@ async fn cmd_cluster_upgrade_check(
     opts: &ClusterUpgradeOpts,
 ) -> Result<()> {
     let bom_opt: Option<ClusterBomResponse> =
-        client.get_json("/v1/upgrades/bom").await.ok();
+        client.try_get_json_standing("/v1/upgrades/bom").await?;
     let repo = resolve_release_repo(
         opts.repo.as_deref(),
         bom_opt.as_ref().map(|b| b.default_release_repo.as_str()),
@@ -141,7 +141,7 @@ fn render_upgrade_check_table(
         && bom
             .current_ucloud_versions
             .iter()
-            .any(|v| v != target_ucloud);
+            .any(|v| !is_version_at_least(v, target_ucloud));
     let k3s_notes = if bom.k3s_steps_remaining.is_empty() {
         "up to date".to_string()
     } else {
@@ -261,12 +261,20 @@ async fn run_explicit_upgrade(
 
     let explicit_components =
         opts.k3s_version.is_some() || opts.etcd_version.is_some();
-    let converge_platform = !explicit_components && !opts.ucloud_only;
-    let legacy_ctrl = converge_platform
-        && client
-            .get_json::<ClusterBomResponse>("/v1/upgrades/bom")
-            .await
-            .is_err();
+    // Local `--deb` upgrades (e.g. air-gapped or local testing) default to
+    // `.deb`-only so they never unexpectedly fetch upstream GitHub `etcd`/`k3s`
+    // binaries; GitHub Release `--version` upgrades converge the BOM unless
+    // `--ucloud-only` is passed.
+    let converge_platform =
+        opts.debs.is_empty() && !explicit_components && !opts.ucloud_only;
+    let legacy_ctrl = if converge_platform {
+        client
+            .try_get_json_standing::<ClusterBomResponse>("/v1/upgrades/bom")
+            .await?
+            .is_none()
+    } else {
+        false
+    };
 
     let plan: ClusterUpgradePlan = client
         .post_json(
@@ -287,7 +295,7 @@ async fn run_lights_out_upgrade(
     opts: &ClusterUpgradeOpts,
 ) -> Result<()> {
     let bom_opt: Option<ClusterBomResponse> =
-        client.get_json("/v1/upgrades/bom").await.ok();
+        client.try_get_json_standing("/v1/upgrades/bom").await?;
     let repo = resolve_release_repo(
         opts.repo.as_deref(),
         bom_opt.as_ref().map(|b| b.default_release_repo.as_str()),
@@ -302,7 +310,7 @@ async fn run_lights_out_upgrade(
         !b.current_ucloud_versions.is_empty()
             && b.current_ucloud_versions
                 .iter()
-                .all(|v| v == latest_ver.as_str())
+                .all(|v| is_version_at_least(v, &latest_ver))
     });
 
     if ucloud_already_current {
@@ -399,16 +407,8 @@ async fn submit_and_watch_plan(
              platform convergence (`etcd`, `k3s`, `cert-manager`, `Longhorn`) \
              to the upgraded controller..."
         );
-        let follow_up: ClusterUpgradePlan = client
-            .post_json(
-                "/v1/upgrades/plan",
-                &CreateUpgradePlanRequest {
-                    targets: Vec::new(),
-                    drain_nodes: opts.drain,
-                    converge_platform: true,
-                },
-            )
-            .await?;
+        let follow_up =
+            post_platform_convergence_with_retry(client, opts.drain).await?;
         if follow_up.state == UpgradePlanState::Completed
             && follow_up.nodes.is_empty()
         {
@@ -427,6 +427,48 @@ async fn submit_and_watch_plan(
     Ok(())
 }
 
+async fn post_platform_convergence_with_retry(
+    client: &CluClient,
+    drain: Option<bool>,
+) -> Result<ClusterUpgradePlan> {
+    let req = CreateUpgradePlanRequest {
+        targets: Vec::new(),
+        drain_nodes: drain,
+        converge_platform: true,
+    };
+    let mut last_err = String::new();
+    for attempt in 0..6 {
+        match client.post_json("/v1/upgrades/plan", &req).await {
+            Ok(plan) => return Ok(plan),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("401")
+                    || msg.contains("403")
+                    || msg.contains("certificate")
+                    || msg.contains("expired")
+                {
+                    bail!(
+                        "Phase 1 (`ucloud-node`) succeeded, but the `clu sudo` \
+                         elevation lease expired before handing off platform \
+                         convergence ({msg}). Run `clu sudo clu upgrade` to \
+                         start the remaining platform phases."
+                    );
+                }
+                last_err = msg;
+                if attempt < 5 {
+                    tokio::time::sleep(std::time::Duration::from_secs(5))
+                        .await;
+                }
+            }
+        }
+    }
+    bail!(
+        "Phase 1 (`ucloud-node`) succeeded, but starting platform convergence \
+         failed after retries ({last_err}). Run `clu sudo clu upgrade` to \
+         continue."
+    )
+}
+
 pub async fn cmd_cluster_upgrade_status(
     org: Option<&str>,
     endpoint: Option<String>,
@@ -434,7 +476,7 @@ pub async fn cmd_cluster_upgrade_status(
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let resp: UpgradeStatusResponse =
-        client.get_json("/v1/upgrades/status").await?;
+        client.get_json_standing("/v1/upgrades/status").await?;
 
     if let Some(active) = &resp.active_plan {
         println!("Active Upgrade Plan:");
@@ -487,7 +529,7 @@ async fn watch_upgrade_until_terminal(
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         let Ok(st) = client
-            .get_json::<UpgradeStatusResponse>("/v1/upgrades/status")
+            .get_json_standing::<UpgradeStatusResponse>("/v1/upgrades/status")
             .await
         else {
             // Brief transient disconnect while a controller restarts ucloud-ctl.
@@ -734,6 +776,13 @@ fn parse_deb_filename(path: &Path) -> Result<(String, String, String)> {
         parts[1].to_string(),
         parts[2].to_string(),
     ))
+}
+
+fn is_version_at_least(current: &str, target: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(target)) {
+        (Some(cur), Some(tgt)) => cur >= tgt,
+        _ => current.trim() == target.trim(),
+    }
 }
 
 fn normalize_release_tag(version: &str) -> String {
@@ -1144,6 +1193,9 @@ mod tests {
     fn resolves_default_release_repo_and_formats_multi_phase_progress() {
         assert_eq!(normalize_release_tag("0.2.2"), "v0.2.2");
         assert_eq!(normalize_release_tag("v0.2.2"), "v0.2.2");
+        assert!(is_version_at_least("0.2.2", "0.2.1"));
+        assert!(is_version_at_least("0.2.2", "0.2.2"));
+        assert!(!is_version_at_least("0.2.1", "0.2.2"));
         assert_eq!(
             resolve_release_repo(Some("custom/ucloud"), Some("srv/ucloud")),
             "custom/ucloud"

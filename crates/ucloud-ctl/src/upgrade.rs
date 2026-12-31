@@ -45,7 +45,9 @@ use crate::state::AppState;
 use crate::storage::{
     check_longhorn_converged, probe_longhorn_manager_version,
 };
-use crate::store::{get_json, put_json};
+use crate::store::{
+    compare_and_put_json, get_json, get_json_with_rev, put_json,
+};
 use crate::CtlError;
 
 pub const ACTIVE_UPGRADE_KEY: &str = "/ucloud/upgrades/active";
@@ -576,6 +578,19 @@ pub async fn retry_upgrade_plan(
     Ok(Json(plan))
 }
 
+/// Returns the opaque directive `plan_id` sent to `clud` for the active phase.
+/// Phase 1 uses `plan.plan_id` verbatim for backward compatibility; subsequent
+/// phases append `:p<index>` so a retried result from phase N can never match
+/// phase N+1.
+#[must_use]
+pub fn directive_plan_id(plan: &ClusterUpgradePlan) -> String {
+    if plan.phase_index <= 1 {
+        plan.plan_id.clone()
+    } else {
+        format!("{}:p{}", plan.plan_id, plan.phase_index)
+    }
+}
+
 /// `POST /v1/nodes/{node_id}/upgrade/result` — called by `clud` after an
 /// upgrade succeeds or rolls back locally.
 pub async fn report_upgrade_result(
@@ -599,10 +614,17 @@ pub async fn report_upgrade_result(
             .ok_or_else(|| {
                 CtlError::NotFound("no active upgrade plan".into())
             })?;
-    if plan.plan_id != req.plan_id {
+    if plan.state != UpgradePlanState::Running {
         return Err(CtlError::Conflict(format!(
-            "upgrade result plan_id `{}` does not match active plan `{}`",
-            req.plan_id, plan.plan_id
+            "upgrade plan `{}` is currently {}, not accepting node results",
+            plan.plan_id, plan.state
+        )));
+    }
+    let expected_id = directive_plan_id(&plan);
+    if expected_id != req.plan_id {
+        return Err(CtlError::Conflict(format!(
+            "upgrade result plan_id `{}` does not match active phase `{}`",
+            req.plan_id, expected_id
         )));
     }
 
@@ -780,11 +802,17 @@ async fn complete_upgrade_plan(
 /// Background tick that advances any plan currently in
 /// [`UpgradePlanState::WaitingAddons`] once `cert-manager` and `Longhorn` have
 /// converged, or trips the circuit breaker after 15 minutes.
+///
+/// Uses etcd compare-and-swap (`get_json_with_rev` + `compare_and_put_json`)
+/// so concurrent HA controllers can never double-advance a phase or resurrect
+/// an already-completed plan.
 pub async fn tick_upgrade_orchestrator(state: &AppState) {
     let _guard = state.maintenance_guard().lock().await;
-    let Ok(Some(mut plan)) =
-        get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
-            .await
+    let Ok(Some((mut plan, rev))) = get_json_with_rev::<ClusterUpgradePlan>(
+        state.store(),
+        ACTIVE_UPGRADE_KEY,
+    )
+    .await
     else {
         return;
     };
@@ -797,42 +825,111 @@ pub async fn tick_upgrade_orchestrator(state: &AppState) {
     let now = Utc::now();
     match check_cluster_addons_converged(state, &all_nodes).await {
         Ok(()) => {
-            if let Err(err) =
-                launch_next_pending_phase(state, &mut plan, &all_nodes, now)
-                    .await
-            {
-                warn!(
-                    plan_id = %plan.plan_id,
-                    error = %err,
-                    "failed advancing upgrade plan after add-on convergence"
-                );
-            }
+            advance_waiting_plan_cas(state, &mut plan, rev, &all_nodes, now)
+                .await;
         }
         Err(reason) => {
-            let started = plan.addon_wait_started_at.unwrap_or(now);
-            if (now - started).num_seconds() > ADDON_CONVERGENCE_TIMEOUT_SECS {
-                plan.state = UpgradePlanState::Paused;
-                plan.pause_reason = Some(format!(
-                    "circuit breaker tripped: add-on convergence timed out \
-                     (> {ADDON_CONVERGENCE_TIMEOUT_SECS}s): {reason}"
-                ));
-                plan.addon_wait_reason = Some(reason);
-                plan.updated_at = now;
-                let _ =
-                    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await;
-                warn!(
-                    plan_id = %plan.plan_id,
-                    "upgrade circuit breaker tripped waiting for add-on convergence"
-                );
-            } else if plan.addon_wait_reason.as_deref()
-                != Some(reason.as_str())
-            {
-                plan.addon_wait_reason = Some(reason);
-                plan.updated_at = now;
-                let _ =
-                    put_json(state.store(), ACTIVE_UPGRADE_KEY, &plan).await;
-            }
+            handle_waiting_addons_pending_cas(
+                state, &mut plan, rev, reason, now,
+            )
+            .await;
         }
+    }
+}
+
+async fn advance_waiting_plan_cas(
+    state: &AppState,
+    plan: &mut ClusterUpgradePlan,
+    rev: i64,
+    all_nodes: &[ucloud_core::NodeRecord],
+    now: DateTime<Utc>,
+) {
+    if plan.pending_phases.is_empty() {
+        plan.state = UpgradePlanState::Completed;
+        plan.addon_wait_started_at = None;
+        plan.addon_wait_reason = None;
+        plan.updated_at = now;
+        if compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = put_json(state.store(), LAST_UPGRADE_KEY, plan).await;
+            let _ = state.store().delete(ACTIVE_UPGRADE_KEY).await;
+            info!(
+                plan_id = %plan.plan_id,
+                "cluster zero-SSH upgrade plan completed after add-on convergence"
+            );
+        }
+        return;
+    }
+    let next = plan.pending_phases.remove(0);
+    let controllers_only = next
+        .targets
+        .iter()
+        .all(|t| t.component == UpgradeComponent::Etcd);
+    let ordered = build_ordered_upgrade_queue(
+        all_nodes,
+        state.local_node_id(),
+        controllers_only,
+    );
+    if ordered.is_empty() {
+        return;
+    }
+    plan.phase_index = plan.phase_index.saturating_add(1);
+    plan.targets = next.targets;
+    plan.drain_nodes = next.drain_nodes;
+    plan.phase_label = Some(next.label.clone());
+    plan.nodes = ordered;
+    plan.state = UpgradePlanState::Running;
+    plan.addon_wait_started_at = None;
+    plan.addon_wait_reason = None;
+    plan.updated_at = now;
+    if compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+        .await
+        .unwrap_or(false)
+    {
+        info!(
+            plan_id = %plan.plan_id,
+            phase = plan.phase_index,
+            total = plan.total_phases,
+            label = %next.label,
+            nodes = plan.nodes.len(),
+            "started next multi-phase cluster upgrade step"
+        );
+    }
+}
+
+async fn handle_waiting_addons_pending_cas(
+    state: &AppState,
+    plan: &mut ClusterUpgradePlan,
+    rev: i64,
+    reason: String,
+    now: DateTime<Utc>,
+) {
+    let started = plan.addon_wait_started_at.unwrap_or(now);
+    if (now - started).num_seconds() > ADDON_CONVERGENCE_TIMEOUT_SECS {
+        plan.state = UpgradePlanState::Paused;
+        plan.pause_reason = Some(format!(
+            "circuit breaker tripped: add-on convergence timed out \
+             (> {ADDON_CONVERGENCE_TIMEOUT_SECS}s): {reason}"
+        ));
+        plan.addon_wait_reason = Some(reason);
+        plan.updated_at = now;
+        if compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+            .await
+            .unwrap_or(false)
+        {
+            warn!(
+                plan_id = %plan.plan_id,
+                "upgrade circuit breaker tripped waiting for add-on convergence"
+            );
+        }
+    } else if plan.addon_wait_reason.as_deref() != Some(reason.as_str()) {
+        plan.addon_wait_reason = Some(reason);
+        plan.updated_at = now;
+        let _ =
+            compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+                .await;
     }
 }
 
@@ -989,6 +1086,12 @@ fn apply_node_upgrade_outcome(
                 plan.plan_id
             ))
         })?;
+    if entry.phase != NodeUpgradePhase::Applying {
+        return Err(CtlError::Conflict(format!(
+            "node `{}` is in phase {}, expected applying",
+            entry.hostname, entry.phase
+        )));
+    }
     entry.finished_at = Some(now);
     if req.succeeded {
         entry.phase = NodeUpgradePhase::Completed;
@@ -1057,7 +1160,7 @@ pub async fn evaluate_upgrade_for_heartbeat(
     match plan.nodes[idx].phase {
         NodeUpgradePhase::Applying => {
             return Ok(Some(HeartbeatUpgradeDirective {
-                plan_id: plan.plan_id,
+                plan_id: directive_plan_id(&plan),
                 targets: plan.targets,
             }));
         }
@@ -1074,6 +1177,7 @@ pub async fn evaluate_upgrade_for_heartbeat(
 
     let hostname = plan.nodes[idx].hostname.clone();
     let plan_id = plan.plan_id.clone();
+    let dir_plan_id = directive_plan_id(&plan);
     let targets = plan.targets.clone();
     let needs_drain =
         plan.drain_nodes && state.kubeconfig().is_some_and(Path::exists);
@@ -1102,7 +1206,10 @@ pub async fn evaluate_upgrade_for_heartbeat(
         node = %hostname,
         "granted zero-SSH upgrade lease to node"
     );
-    Ok(Some(HeartbeatUpgradeDirective { plan_id, targets }))
+    Ok(Some(HeartbeatUpgradeDirective {
+        plan_id: dir_plan_id,
+        targets,
+    }))
 }
 
 async fn trip_timeout_breaker_if_stuck(

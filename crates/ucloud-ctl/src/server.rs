@@ -7180,7 +7180,22 @@ mod tests {
         assert!(after_p1.drain_nodes);
 
         // Complete Phase 2 (k3s on controller then worker) -> Completed!
-        let _ = node0_client
+        // First verify a stale Phase 1 `plan_id` replay is rejected with 409!
+        let stale_replay = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: multi.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_replay.status(), reqwest::StatusCode::CONFLICT);
+
+        let hb_p2_c: NodeHeartbeatResponse = node0_client
             .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
             .json(&NodeHeartbeatRequest {
                 capabilities: NodeCapabilities {
@@ -7198,11 +7213,16 @@ mod tests {
             })
             .send()
             .await
+            .unwrap()
+            .json()
+            .await
             .unwrap();
+        let p2_token = hb_p2_c.upgrade.expect("phase 2 directive").plan_id;
+        assert_eq!(p2_token, format!("{}:p2", multi.plan_id));
         let _ = node0_client
             .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
             .json(&ucloud_api::ReportUpgradeResultRequest {
-                plan_id: multi.plan_id.clone(),
+                plan_id: p2_token.clone(),
                 succeeded: true,
                 rolled_back: false,
                 error: None,
@@ -7232,7 +7252,7 @@ mod tests {
         let done: ucloud_api::ClusterUpgradePlan = worker_client
             .post(format!("{}/v1/nodes/{worker_id}/upgrade/result", srv.base))
             .json(&ucloud_api::ReportUpgradeResultRequest {
-                plan_id: multi.plan_id.clone(),
+                plan_id: p2_token,
                 succeeded: true,
                 rolled_back: false,
                 error: None,
