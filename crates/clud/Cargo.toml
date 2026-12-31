@@ -43,6 +43,7 @@ tracing-subscriber.workspace = true
 ucloud-api.workspace = true
 ucloud-bundle.workspace = true
 ucloud-core.workspace = true
+ucloud-distro.workspace = true
 ucloud-manifest.workspace = true
 ucloud-pki.workspace = true
 zeroize.workspace = true

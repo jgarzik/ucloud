@@ -19,6 +19,10 @@ use ucloud_pki::{cert_needs_renewal, generate_p384_csr, IssuedCertBundle};
 use crate::ceremony::{
     generate_promotion_csrs, run_apply_promoted_controller,
 };
+use crate::distro_driver::{
+    apply_distro_directive, flush_pending_distro_reboot,
+    post_distro_phase_result,
+};
 use crate::os::{
     firewall_peer_sets, run_cmd, write_file_mode, FirewallSpec, OsDriver,
     UbuntuLtsDriver,
@@ -309,6 +313,7 @@ async fn heartbeat_once(
         current_manifest.verify_update(&body.manifest)?;
         let promotion = body.promotion.take();
         let upgrade = body.upgrade.take();
+        let distro_phase = body.distro_phase.take();
         let updated_manifest = body.manifest.clone();
         apply_heartbeat_response(
             driver,
@@ -331,39 +336,43 @@ async fn heartbeat_once(
         // Deliver any pending post-restart upgrade commit or rollback report
         // before processing new directives so we never re-apply the same plan.
         let committed_plan_id = if k3s_ready_for_commit {
-            flush_upgrade_watchdog_state(
+            let from_upgrade = flush_upgrade_watchdog_state(
+                driver,
                 &client,
                 ep,
                 &updated_manifest,
                 state_dir,
                 &state.node_id,
             )
-            .await
+            .await;
+            let from_reboot = flush_pending_distro_reboot(
+                driver,
+                &client,
+                ep,
+                &updated_manifest,
+                state_dir,
+                state,
+            )
+            .await;
+            from_upgrade.or(from_reboot)
         } else {
             None
         };
-        if let Some(directive) = promotion {
-            Box::pin(handle_promotion_directive(
-                driver, &client, ep, state_dir, state, directive,
-            ))
-            .await;
+        if dispatch_heartbeat_directives(
+            driver,
+            &client,
+            ep,
+            &updated_manifest,
+            state_dir,
+            state,
+            committed_plan_id.as_deref(),
+            promotion,
+            upgrade,
+            distro_phase,
+        )
+        .await
+        {
             return Ok(true);
-        }
-        if let Some(directive) = upgrade {
-            if committed_plan_id.as_deref() != Some(directive.plan_id.as_str())
-            {
-                Box::pin(handle_upgrade_directive(
-                    driver,
-                    &client,
-                    ep,
-                    &updated_manifest,
-                    state_dir,
-                    state,
-                    directive,
-                ))
-                .await;
-                return Ok(true);
-            }
         }
         if cert_needs_renewal(&cert_pem, Utc::now()) {
             if let Err(err) =
@@ -375,6 +384,47 @@ async fn heartbeat_once(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_heartbeat_directives(
+    driver: &dyn OsDriver,
+    client: &reqwest::Client,
+    ep: &str,
+    manifest: &GlobalManifest,
+    state_dir: &Path,
+    state: &mut NodeStateFile,
+    committed_id: Option<&str>,
+    promotion: Option<HeartbeatPromotionDirective>,
+    upgrade: Option<ucloud_api::HeartbeatUpgradeDirective>,
+    distro_phase: Option<ucloud_api::HeartbeatDistroDirective>,
+) -> bool {
+    if let Some(directive) = promotion {
+        Box::pin(handle_promotion_directive(
+            driver, client, ep, state_dir, state, directive,
+        ))
+        .await;
+        return true;
+    }
+    if let Some(directive) = upgrade {
+        if committed_id != Some(directive.plan_id.as_str()) {
+            Box::pin(handle_upgrade_directive(
+                driver, client, ep, manifest, state_dir, state, directive,
+            ))
+            .await;
+            return true;
+        }
+    }
+    if let Some(directive) = distro_phase {
+        if committed_id != Some(directive.phase_token.as_str()) {
+            Box::pin(handle_distro_directive(
+                driver, client, ep, manifest, state_dir, state, directive,
+            ))
+            .await;
+            return true;
+        }
+    }
+    false
 }
 
 async fn handle_promotion_directive(
@@ -584,21 +634,36 @@ async fn fetch_promotion_ctl_binary(
 }
 
 async fn flush_upgrade_watchdog_state(
+    driver: &dyn OsDriver,
     client: &reqwest::Client,
     ep: &str,
     manifest: &GlobalManifest,
     state_dir: &Path,
     node_id: &NodeId,
 ) -> Option<String> {
+    let (reboot_required, _) = driver.detect_reboot_required();
     if let Some(rb) = load_rollback_report(state_dir) {
-        let req = ucloud_api::ReportUpgradeResultRequest {
-            plan_id: rb.plan_id.clone(),
-            succeeded: false,
-            rolled_back: true,
-            error: Some(rb.error),
-            applied_versions: BTreeMap::new(),
+        let delivered = if rb.is_distro_tx {
+            let req = ucloud_api::ReportDistroPhaseResultRequest {
+                phase_token: rb.plan_id.clone(),
+                succeeded: false,
+                rolled_back: true,
+                error: Some(rb.error),
+                applied_versions: BTreeMap::new(),
+                reboot_required,
+            };
+            post_distro_phase_result(client, ep, manifest, node_id, &req).await
+        } else {
+            let req = ucloud_api::ReportUpgradeResultRequest {
+                plan_id: rb.plan_id.clone(),
+                succeeded: false,
+                rolled_back: true,
+                error: Some(rb.error),
+                applied_versions: BTreeMap::new(),
+            };
+            post_upgrade_result(client, ep, manifest, node_id, &req).await
         };
-        if post_upgrade_result(client, ep, manifest, node_id, &req).await {
+        if delivered {
             clear_rollback_report(state_dir);
         }
         return Some(rb.plan_id);
@@ -608,19 +673,109 @@ async fn flush_upgrade_watchdog_state(
             plan_id = %pending.plan_id,
             "new clud binary completed healthy heartbeat; committing upgrade"
         );
-        let req = ucloud_api::ReportUpgradeResultRequest {
-            plan_id: pending.plan_id.clone(),
-            succeeded: true,
-            rolled_back: false,
-            error: None,
-            applied_versions: pending.applied_versions,
+        let delivered = if pending.is_distro_tx {
+            let req = ucloud_api::ReportDistroPhaseResultRequest {
+                phase_token: pending.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: pending.applied_versions,
+                reboot_required,
+            };
+            post_distro_phase_result(client, ep, manifest, node_id, &req).await
+        } else {
+            let req = ucloud_api::ReportUpgradeResultRequest {
+                plan_id: pending.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: pending.applied_versions,
+            };
+            post_upgrade_result(client, ep, manifest, node_id, &req).await
         };
-        if post_upgrade_result(client, ep, manifest, node_id, &req).await {
+        if delivered {
             clear_pending_upgrade(state_dir);
         }
         return Some(pending.plan_id);
     }
     None
+}
+
+async fn handle_distro_directive(
+    driver: &dyn OsDriver,
+    client: &reqwest::Client,
+    ep: &str,
+    manifest: &GlobalManifest,
+    state_dir: &Path,
+    state: &NodeStateFile,
+    directive: ucloud_api::HeartbeatDistroDirective,
+) {
+    info!(
+        phase = %directive.phase_token,
+        package = %directive.package,
+        driver = ?directive.driver,
+        "applying Cluster Distribution host phase"
+    );
+    let (reboot_required, _) = driver.detect_reboot_required();
+    match apply_distro_directive(
+        driver, ep, manifest, state_dir, state, &directive,
+    )
+    .await
+    {
+        Ok(UpgradeApplyOutcome::Completed(applied_versions)) => {
+            let (post_reboot, _) = driver.detect_reboot_required();
+            let req = ucloud_api::ReportDistroPhaseResultRequest {
+                phase_token: directive.phase_token,
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions,
+                reboot_required: post_reboot,
+            };
+            let _ = post_distro_phase_result(
+                client,
+                ep,
+                manifest,
+                &state.node_id,
+                &req,
+            )
+            .await;
+        }
+        Ok(UpgradeApplyOutcome::RestartCludForCommit) => {
+            if directive.driver == ucloud_distro::PackageDriver::HostDeb {
+                info!(
+                    phase = %directive.phase_token,
+                    "restarting clud to commit newly installed ucloud-node .deb"
+                );
+                let _ =
+                    run_cmd("systemctl", &["restart", "--no-block", "clud"]);
+            }
+        }
+        Err(failure) => {
+            warn!(
+                phase = %directive.phase_token,
+                rolled_back = failure.rolled_back,
+                error = %failure.message,
+                "Cluster Distribution host phase failed"
+            );
+            let req = ucloud_api::ReportDistroPhaseResultRequest {
+                phase_token: directive.phase_token,
+                succeeded: false,
+                rolled_back: failure.rolled_back,
+                error: Some(failure.message),
+                applied_versions: BTreeMap::new(),
+                reboot_required,
+            };
+            let _ = post_distro_phase_result(
+                client,
+                ep,
+                manifest,
+                &state.node_id,
+                &req,
+            )
+            .await;
+        }
+    }
 }
 
 async fn handle_upgrade_directive(
@@ -1038,6 +1193,7 @@ mod tests {
             maintenance_policy: None,
             promotion: None,
             upgrade: None,
+            distro_phase: None,
         };
 
         // 1st heartbeat with deleted PSK prunes state.peer_psks and reconciles
@@ -1116,6 +1272,7 @@ mod tests {
             maintenance_policy: None,
             promotion: None,
             upgrade: None,
+            distro_phase: None,
         };
 
         // 1st attempt fails inside configure_wireguard.
@@ -1197,6 +1354,7 @@ mod tests {
                 maintenance_policy: None,
                 promotion: None,
                 upgrade: None,
+                distro_phase: None,
             },
             false,
         )
@@ -1224,6 +1382,7 @@ mod tests {
                 maintenance_policy: None,
                 promotion: None,
                 upgrade: None,
+                distro_phase: None,
             },
             false,
         )
@@ -1319,6 +1478,7 @@ mod tests {
             maintenance_policy: None,
             promotion: None,
             upgrade: None,
+            distro_phase: None,
         };
 
         let res1 = apply_heartbeat_response(

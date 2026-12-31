@@ -61,6 +61,11 @@ use ucloud_pki::{
 use uuid::Uuid;
 
 use crate::acme;
+use crate::distro::{distro_routes, spawn_distro_refresh_task};
+use crate::distro_tx::{
+    distro_tx_blocks_legacy_reconcilers, evaluate_distro_tx_for_heartbeat,
+    spawn_distro_tx_orchestrator_task,
+};
 use crate::elevation::{
     generate_totp_enrollment, hash_elevation_passphrase_async,
     verify_elevation_async, verify_totp_b32_code, StoredElevationAuth,
@@ -193,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
             post(report_upgrade_result),
         )
         .merge(upgrade_routes())
+        .merge(distro_routes())
         .route("/v1/maintenance", get(get_maintenance_status))
         .route("/v1/maintenance/pause", post(pause_maintenance))
         .route("/v1/maintenance/resume", post(resume_maintenance))
@@ -336,6 +342,9 @@ fn spawn_storage_reconcile_task(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
+            if distro_tx_blocks_legacy_reconcilers(&state).await {
+                continue;
+            }
             if let Err(err) = reconcile_cluster_storage(&state).await {
                 warn!(
                     error = %err,
@@ -451,7 +460,8 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
             .flatten();
             if crate::upgrade::upgrade_plan_blocks_addon_reconcile(
                 active_plan.as_ref(),
-            ) {
+            ) || distro_tx_blocks_legacy_reconcilers(&state).await
+            {
                 continue;
             }
             if !try_acquire_cert_manager_lock(&state).await {
@@ -580,6 +590,8 @@ pub async fn serve_tls(
     spawn_storage_reconcile_task(state.clone());
     spawn_cert_manager_reconcile_task(state.clone());
     spawn_upgrade_orchestrator_task(state.clone());
+    spawn_distro_refresh_task(state.clone());
+    spawn_distro_tx_orchestrator_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -3353,14 +3365,15 @@ async fn node_heartbeat(
     let peer_psks = state.load_peer_psks(&node_id).await?;
     let promotion =
         load_heartbeat_promotion_directive(&state, &node_id).await?;
-    let upgrade = if promotion.is_none()
-        && !decision.lease_granted
-        && decision.lock_id.is_none()
-    {
-        evaluate_upgrade_for_heartbeat(&state, &node_id, now).await?
-    } else {
-        None
-    };
+    let (upgrade, distro_phase) = resolve_heartbeat_upgrade_directives(
+        &state,
+        &node_id,
+        now,
+        promotion.is_some()
+            || decision.lease_granted
+            || decision.lock_id.is_some(),
+    )
+    .await?;
     Ok(Json(NodeHeartbeatResponse {
         manifest,
         wireguard_peers,
@@ -3370,7 +3383,32 @@ async fn node_heartbeat(
         maintenance_policy: Some(state.config().maintenance.clone()),
         promotion,
         upgrade,
+        distro_phase,
     }))
+}
+
+async fn resolve_heartbeat_upgrade_directives(
+    state: &AppState,
+    node_id: &str,
+    now: chrono::DateTime<Utc>,
+    busy: bool,
+) -> Result<
+    (
+        Option<ucloud_api::HeartbeatUpgradeDirective>,
+        Option<ucloud_api::HeartbeatDistroDirective>,
+    ),
+    CtlError,
+> {
+    if busy {
+        return Ok((None, None));
+    }
+    let upgrade = evaluate_upgrade_for_heartbeat(state, node_id, now).await?;
+    let distro_phase = if upgrade.is_none() {
+        evaluate_distro_tx_for_heartbeat(state, node_id, now).await?
+    } else {
+        None
+    };
+    Ok((upgrade, distro_phase))
 }
 
 async fn renew_node_cert(

@@ -55,6 +55,26 @@ pub fn build_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
+/// Builds an HTTPS client using public WebPKI roots strictly for downloading
+/// external distribution archives and SHA-256-pinned upstream artifacts.
+///
+/// Never use this client to talk to Cluster 0 controllers (use
+/// [`build_pinned_client`] or [`build_mtls_client`] instead).
+pub fn build_public_https_client(
+    https_only: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, ApiError> {
+    install_crypto_provider();
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .https_only(https_only)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .user_agent(concat!("ucloud/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| ApiError::Http(e.to_string()))
+}
+
 /// Builds a `reqwest::Client` pinned exclusively to the org's `ca_bundle_pem`
 /// (never trusting system public WebPKI roots).
 pub fn build_pinned_client(

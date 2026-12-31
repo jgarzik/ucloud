@@ -1,11 +1,22 @@
+pub mod distro;
 pub mod error;
 pub mod tls;
 pub mod types;
 
+pub use distro::{
+    AddDistroSourceRequest, DistroPackageDetailResponse,
+    DistroPackagesResponse, DistroPlanResponse, DistroSourceEntry,
+    DistroSourcesResponse, DistroTransaction, DistroTransactionState,
+    DistroTransactionStatusResponse, DistroUpdateRequest,
+    DistroUpdateResponse, DistroUpgradeRequest, HeartbeatDistroDirective,
+    OfflineArchiveBundle, PackageSummaryItem, ReportDistroPhaseResultRequest,
+    SetDistroChannelRequest, SetPackageConfigRequest,
+};
 pub use error::ApiError;
 pub use tls::{
     build_mtls_client, build_mtls_client_with_timeout, build_pinned_client,
-    build_server_tls_config, install_crypto_provider,
+    build_public_https_client, build_server_tls_config,
+    install_crypto_provider,
 };
 pub use types::{
     AcmeDirectory, AcmeDirectoryMeta, AdminRecoveryPayload,
