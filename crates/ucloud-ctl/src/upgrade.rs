@@ -380,6 +380,15 @@ async fn create_platform_convergence_plan(
             p.drain_nodes = force_drain;
         }
     }
+    // Prune any phase where every active node is already at or above target.
+    phases.retain(|p| {
+        !build_convergence_upgrade_queue(
+            all_nodes,
+            state.local_node_id(),
+            &p.targets,
+        )
+        .is_empty()
+    });
 
     if phases.is_empty() {
         if let Err(reason) =
@@ -431,21 +440,15 @@ async fn create_platform_convergence_plan(
         p.addon_wait_reason = Some(reason);
         p
     } else {
-        let first = phases.remove(0);
-        let controllers_only = first
-            .targets
-            .iter()
-            .all(|t| t.component == UpgradeComponent::Etcd);
-        let ordered = build_ordered_upgrade_queue(
+        let Some((first, ordered)) = pop_next_non_empty_convergence_phase(
+            &mut phases,
             all_nodes,
             state.local_node_id(),
-            controllers_only,
-        );
-        if ordered.is_empty() {
+        ) else {
             return Err(CtlError::BadRequest(
                 "no active nodes available to upgrade".into(),
             ));
-        }
+        };
         let mut p = empty_convergence_plan(
             UpgradePlanState::Running,
             created_by,
@@ -755,22 +758,13 @@ async fn launch_next_pending_phase(
     all_nodes: &[ucloud_core::NodeRecord],
     now: DateTime<Utc>,
 ) -> Result<(), CtlError> {
-    if plan.pending_phases.is_empty() {
-        return complete_upgrade_plan(state, plan, now).await;
-    }
-    let next = plan.pending_phases.remove(0);
-    let controllers_only = next
-        .targets
-        .iter()
-        .all(|t| t.component == UpgradeComponent::Etcd);
-    let ordered = build_ordered_upgrade_queue(
+    let Some((next, ordered)) = pop_next_non_empty_convergence_phase(
+        &mut plan.pending_phases,
         all_nodes,
         state.local_node_id(),
-        controllers_only,
-    );
-    if ordered.is_empty() {
+    ) else {
         return complete_upgrade_plan(state, plan, now).await;
-    }
+    };
     plan.phase_index = plan.phase_index.saturating_add(1);
     plan.targets = next.targets;
     plan.drain_nodes = next.drain_nodes;
@@ -870,19 +864,28 @@ async fn advance_waiting_plan_cas(
         }
         return;
     }
-    let next = plan.pending_phases.remove(0);
-    let controllers_only = next
-        .targets
-        .iter()
-        .all(|t| t.component == UpgradeComponent::Etcd);
-    let ordered = build_ordered_upgrade_queue(
+    let Some((next, ordered)) = pop_next_non_empty_convergence_phase(
+        &mut plan.pending_phases,
         all_nodes,
         state.local_node_id(),
-        controllers_only,
-    );
-    if ordered.is_empty() {
+    ) else {
+        plan.state = UpgradePlanState::Completed;
+        plan.addon_wait_started_at = None;
+        plan.addon_wait_reason = None;
+        plan.updated_at = now;
+        if compare_and_put_json(state.store(), ACTIVE_UPGRADE_KEY, rev, plan)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = put_json(state.store(), LAST_UPGRADE_KEY, plan).await;
+            let _ = state.store().delete(ACTIVE_UPGRADE_KEY).await;
+            info!(
+                plan_id = %plan.plan_id,
+                "cluster zero-SSH upgrade plan completed after add-on convergence"
+            );
+        }
         return;
-    }
+    };
     plan.phase_index = plan.phase_index.saturating_add(1);
     plan.targets = next.targets;
     plan.drain_nodes = next.drain_nodes;
@@ -1417,6 +1420,92 @@ fn spawn_upgrade_drain(
     });
 }
 
+fn node_needs_convergence_targets(
+    node: &ucloud_core::NodeRecord,
+    targets: &[UpgradeTarget],
+) -> bool {
+    targets.iter().any(|t| match t.component {
+        UpgradeComponent::Etcd => {
+            if node.role != NodeRole::Controller {
+                return false;
+            }
+            match (
+                node.capabilities
+                    .etcd_version
+                    .as_deref()
+                    .and_then(parse_semver_triple),
+                parse_semver_triple(&t.version),
+            ) {
+                (Some(cur), Some(tgt)) => cur < tgt,
+                _ => true,
+            }
+        }
+        UpgradeComponent::K3s => {
+            match (
+                node.capabilities
+                    .k3s_version
+                    .as_deref()
+                    .and_then(parse_k3s_node_semver),
+                parse_k3s_node_semver(&t.version),
+            ) {
+                (Some(cur), Some(tgt)) => cur < tgt,
+                _ => true,
+            }
+        }
+        UpgradeComponent::UcloudNodeDeb => {
+            match (
+                node.capabilities
+                    .ucloud_version
+                    .as_deref()
+                    .and_then(parse_semver_triple),
+                parse_semver_triple(&t.version),
+            ) {
+                (Some(cur), Some(tgt)) => cur < tgt,
+                _ => true,
+            }
+        }
+    })
+}
+
+fn build_convergence_upgrade_queue(
+    all_nodes: &[ucloud_core::NodeRecord],
+    local_node_id: Option<&ucloud_core::NodeId>,
+    targets: &[UpgradeTarget],
+) -> Vec<NodeUpgradeProgress> {
+    let controllers_only = targets
+        .iter()
+        .all(|t| t.component == UpgradeComponent::Etcd);
+    let eligible: Vec<ucloud_core::NodeRecord> = all_nodes
+        .iter()
+        .filter(|n| {
+            n.state != NodeState::Revoked
+                && (!controllers_only || n.role == NodeRole::Controller)
+                && node_needs_convergence_targets(n, targets)
+        })
+        .cloned()
+        .collect();
+    build_ordered_upgrade_queue(&eligible, local_node_id, controllers_only)
+}
+
+fn pop_next_non_empty_convergence_phase(
+    pending_phases: &mut Vec<UpgradePhaseSpec>,
+    all_nodes: &[ucloud_core::NodeRecord],
+    local_node_id: Option<&ucloud_core::NodeId>,
+) -> Option<(UpgradePhaseSpec, Vec<NodeUpgradeProgress>)> {
+    while !pending_phases.is_empty() {
+        let next = pending_phases.remove(0);
+        let ordered = build_convergence_upgrade_queue(
+            all_nodes,
+            local_node_id,
+            &next.targets,
+        );
+        if !ordered.is_empty() {
+            return Some((next, ordered));
+        }
+    }
+    None
+}
+
 fn build_ordered_upgrade_queue(
     all_nodes: &[ucloud_core::NodeRecord],
     local_node_id: Option<&ucloud_core::NodeId>,
@@ -1687,12 +1776,15 @@ mod tests {
         assert!(validate_k3s_minor_step((1, 31), "bogus").is_err());
     }
 
-    #[test]
-    fn k3s_guard_handles_real_node_lines_mixed_versions_and_revoked_nodes() {
+    fn make_test_node(
+        name: &str,
+        state: NodeState,
+        ver: &str,
+    ) -> ucloud_core::NodeRecord {
         use std::net::Ipv4Addr;
         use ucloud_core::{ClusterId, NodeCapabilities, NodeId, NodeRecord};
 
-        let make_node = |name: &str, state: NodeState, ver: &str| NodeRecord {
+        NodeRecord {
             node_id: NodeId::new(),
             cluster_id: ClusterId::new(),
             hostname: name.to_string(),
@@ -1714,7 +1806,12 @@ mod tests {
             reboot_requested_at: None,
             reboot_force: false,
             site: "default".to_string(),
-        };
+        }
+    }
+
+    #[test]
+    fn k3s_guard_handles_real_node_lines_mixed_versions_and_revoked_nodes() {
+        let make_node = make_test_node;
 
         let nodes = vec![
             make_node(
@@ -1790,5 +1887,62 @@ mod tests {
         assert!(should_gate_addons_before_phase(&k3s_no_drain, true));
         assert!(!should_gate_addons_before_phase(&k3s_no_drain, false));
         assert!(!should_gate_addons_before_phase(&phases[0], true));
+    }
+
+    #[test]
+    fn convergence_queue_filters_newer_minors_patches_and_etcd() {
+        let mut ctrl_old = make_test_node(
+            "ctrl-old",
+            NodeState::Ready,
+            "k3s version v1.31.6+k3s1 (15f95273)",
+        );
+        ctrl_old.role = NodeRole::Controller;
+        ctrl_old.capabilities.etcd_version = Some("v3.5.17".into());
+
+        let mut ctrl_new = make_test_node(
+            "ctrl-new",
+            NodeState::Ready,
+            "k3s version v1.34.15+k3s1 (newerpatch)",
+        );
+        ctrl_new.role = NodeRole::Controller;
+        ctrl_new.capabilities.etcd_version = Some("v3.5.37".into());
+
+        let worker_bom = make_test_node(
+            "worker-bom",
+            NodeState::Ready,
+            "k3s version v1.37.4+k3s1 (cafebabe)",
+        );
+        let fleet = vec![ctrl_old, ctrl_new, worker_bom];
+        let phases =
+            compute_platform_convergence_phases(&fleet, Some((1, 31)));
+
+        // etcd phase only queues ctrl-old (ctrl-new already on v3.5.37).
+        let etcd_q =
+            build_convergence_upgrade_queue(&fleet, None, &phases[0].targets);
+        assert_eq!(etcd_q.len(), 1);
+        assert_eq!(etcd_q[0].hostname, "ctrl-old");
+
+        // k3s v1.34.13 phase only queues ctrl-old (skips v1.34.15 newer patch
+        // and v1.37.4 worker-bom).
+        let p134 = phases
+            .iter()
+            .find(|p| p.targets[0].version.starts_with("v1.34."))
+            .unwrap();
+        let q134 =
+            build_convergence_upgrade_queue(&fleet, None, &p134.targets);
+        assert_eq!(q134.len(), 1);
+        assert_eq!(q134[0].hostname, "ctrl-old");
+
+        // k3s v1.35.12 phase queues ctrl-old and ctrl-new (v1.34.15 < v1.35.12),
+        // still skipping worker-bom (v1.37.4).
+        let p135 = phases
+            .iter()
+            .find(|p| p.targets[0].version.starts_with("v1.35."))
+            .unwrap();
+        let q135 =
+            build_convergence_upgrade_queue(&fleet, None, &p135.targets);
+        let names135: Vec<&str> =
+            q135.iter().map(|n| n.hostname.as_str()).collect();
+        assert_eq!(names135, vec!["ctrl-new", "ctrl-old"]);
     }
 }

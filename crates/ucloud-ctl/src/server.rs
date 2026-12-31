@@ -7416,6 +7416,134 @@ mod tests {
         );
     }
 
+    async fn join_test_worker_with_caps(
+        srv: &TestServer,
+        hostname: &str,
+        capabilities: NodeCapabilities,
+    ) -> NodeJoinResponse {
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: hostname.to_string(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+                site: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (w_csr, _w_key) =
+            ucloud_pki::generate_p384_csr(hostname, &[], &[]).unwrap();
+        let wg_kp = ucloud_pki::WireGuardKeypair::generate();
+        let pq_kp = ucloud_pki::PqPskKeypair::generate();
+        srv.pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                wireguard_pubkey: wg_kp.public_key_b64.clone(),
+                pq_encapsulation_key_b64: Some(pq_kp.encapsulation_key_b64()),
+                endpoint: None,
+                csr_pem: w_csr,
+                capabilities,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn convergence_plan_skips_nodes_already_at_or_above_phase_version() {
+        let srv = spawn_test_server().await;
+        let nodes: Vec<NodeRecord> = srv
+            .standing_admin
+            .get(format!("{}/v1/nodes", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node0_id = nodes[0].node_id.clone();
+        let node0_client = ucloud_api::build_mtls_client(
+            &srv.init.manifest.ca_bundle_pem(),
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let _ = join_test_worker_with_caps(
+            &srv,
+            "worker-new",
+            NodeCapabilities {
+                k3s_version: Some(
+                    "k3s version v1.37.4+k3s1 (cafebabe)".into(),
+                ),
+                ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                ..NodeCapabilities::default()
+            },
+        )
+        .await;
+
+        let _: NodeHeartbeatResponse = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some(
+                        "k3s version v1.31.6+k3s1 (15f95273)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: Vec::new(),
+                drain_nodes: None,
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan.targets[0].version, "v1.32.13+k3s1");
+        assert_eq!(
+            plan.nodes.len(),
+            1,
+            "worker-new on v1.37.4 MUST NOT be queued for v1.32.13 downgrade: {:?}",
+            plan.nodes
+        );
+        assert_eq!(plan.nodes[0].node_id, node0_id);
+    }
+
     #[tokio::test]
     async fn revoke_node_cascades_cert_revocation_and_excludes_from_status_total_nodes(
     ) {
