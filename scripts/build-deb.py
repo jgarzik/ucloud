@@ -186,12 +186,26 @@ def write_release_metadata(out_dir: Path, version: str, debs: list[Path]) -> Non
             }
         )
 
+    bom_path = REPO_ROOT / "crates" / "ucloud-core" / "platform-bom.json"
+    platform_bom = None
+    if bom_path.is_file():
+        raw_bom = json.loads(bom_path.read_text(encoding="utf-8"))
+        platform_bom = {
+            "ucloud_version": version,
+            "etcd_version": raw_bom["etcd_version"],
+            "k3s_version": raw_bom["k3s_version"],
+            "cert_manager_version": raw_bom["cert_manager"]["version"],
+            "longhorn_version": raw_bom["longhorn"]["version"],
+        }
+
     (out_dir / "SHA256SUMS").write_text("".join(sum_lines), encoding="utf-8")
     manifest = {
         "schema_version": 1,
         "version": version,
         "artifacts": entries,
     }
+    if platform_bom is not None:
+        manifest["platform_bom"] = platform_bom
     (out_dir / "release-manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )

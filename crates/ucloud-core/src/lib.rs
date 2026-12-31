@@ -2,6 +2,7 @@ pub mod config;
 pub mod error;
 pub mod ids;
 pub mod model;
+pub mod platform_bom;
 pub mod rbac;
 
 pub use config::{

@@ -7,6 +7,10 @@ use base64::Engine;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{info, warn};
+pub use ucloud_core::platform_bom::{
+    parse_k3s_node_version, parse_k8s_major_minor, parse_semver_triple,
+    platform_bom,
+};
 use ucloud_core::{
     parse_k8s_cpu_millis, parse_k8s_memory_bytes, DiskMediaType,
     NodeCapabilities, PrincipalRecord, Role, UserQuotaDefaults,
@@ -118,52 +122,16 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
     (k3s_ok, cm_ok)
 }
 
-/// Parses a Kubernetes or k3s semver string (e.g. `v1.31.6+k3s1`, `1.34+`)
-/// into `(major, minor)`.
+/// Pinned upstream `cert-manager` version from the embedded Platform BOM.
 #[must_use]
-pub fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['+', '-']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor_raw = parts.next()?.trim_end_matches('+');
-    let minor = minor_raw.parse::<u32>().ok()?;
-    Some((major, minor))
+pub fn cert_manager_version() -> &'static str {
+    platform_bom().cert_manager.version.as_str()
 }
 
-/// Parses a node-reported `k3s --version` line (e.g.
-/// `k3s version v1.31.6+k3s1 (15f95273)`) or bare version string into
-/// `(major, minor)`.
+/// Minimum Kubernetes minor version required by [`cert_manager_version`].
 #[must_use]
-pub fn parse_k3s_node_version(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim();
-    let token = trimmed
-        .strip_prefix("k3s version ")
-        .unwrap_or(trimmed)
-        .split_whitespace()
-        .next()?;
-    parse_k8s_major_minor(token)
-}
-
-/// Pinned upstream `cert-manager` version deployed on bootstrap and targeted by
-/// the k8s-version-gated Day-2 reconciler (Go 1.27.5 with PQ TLS support).
-pub const CERT_MANAGER_VERSION: &str = "v1.22.0";
-
-/// Minimum Kubernetes minor version required by [`CERT_MANAGER_VERSION`]
-/// (`cert-manager v1.22` supports Kubernetes 1.34–1.37).
-pub const CERT_MANAGER_MIN_K8S_MINOR: u32 = 34;
-
-/// Parses a semver triple (e.g. `v1.22.0`, `1.17.1-rc.0`) into
-/// `(major, minor, patch)`.
-#[must_use]
-pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['+', '-']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = parts.next()?.parse::<u32>().ok()?;
-    Some((major, minor, patch))
+pub fn cert_manager_min_k8s_minor() -> u32 {
+    platform_bom().cert_manager.min_k8s_minor
 }
 
 /// Extracts a semver triple from a container image reference such as
@@ -188,7 +156,7 @@ pub fn should_upgrade_cert_manager(
         return false;
     };
     (k8s_ver.0 > 1
-        || (k8s_ver.0 == 1 && k8s_ver.1 >= CERT_MANAGER_MIN_K8S_MINOR))
+        || (k8s_ver.0 == 1 && k8s_ver.1 >= cert_manager_min_k8s_minor()))
         && installed_ver < target
 }
 
@@ -316,7 +284,8 @@ pub async fn reconcile_cert_manager(
     else {
         return Ok(None);
     };
-    let Some(target) = parse_semver_triple(CERT_MANAGER_VERSION) else {
+    let target_ver = cert_manager_version();
+    let Some(target) = parse_semver_triple(target_ver) else {
         return Ok(None);
     };
     if installed >= target {
@@ -324,33 +293,30 @@ pub async fn reconcile_cert_manager(
             apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
         }
         wait_cert_manager_rollout(kc_path).await?;
-        return Ok(Some(CERT_MANAGER_VERSION.to_string()));
+        return Ok(Some(target_ver.to_string()));
     }
     let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
         return Ok(None);
     };
-    if !should_upgrade_cert_manager(k8s_ver, installed, CERT_MANAGER_VERSION) {
+    if !should_upgrade_cert_manager(k8s_ver, installed, target_ver) {
         return Ok(None);
     }
 
     info!(
         from = format!("v{}.{}.{}", installed.0, installed.1, installed.2),
-        to = CERT_MANAGER_VERSION,
+        to = target_ver,
         k8s = format!("v{}.{}", k8s_ver.0, k8s_ver.1),
         "upgrading cert-manager to pinned release"
     );
     let manifest_url = format!(
         "https://github.com/cert-manager/cert-manager/releases/download/\
-         {CERT_MANAGER_VERSION}/cert-manager.yaml"
+         {target_ver}/cert-manager.yaml"
     );
     run_kubectl(kc_path, &["apply", "-f", &manifest_url]).await?;
     apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
     wait_cert_manager_rollout(kc_path).await?;
-    info!(
-        version = CERT_MANAGER_VERSION,
-        "cert-manager upgrade complete"
-    );
-    Ok(Some(CERT_MANAGER_VERSION.to_string()))
+    info!(version = target_ver, "cert-manager upgrade complete");
+    Ok(Some(target_ver.to_string()))
 }
 
 async fn apply_cert_manager_org_ca(
@@ -1865,32 +1831,13 @@ mod tests {
             Some((1, 22, 0))
         );
         // k8s 1.31..1.33 must NOT upgrade to cert-manager v1.22.0.
-        assert!(!should_upgrade_cert_manager(
-            (1, 31),
-            (1, 17, 1),
-            CERT_MANAGER_VERSION
-        ));
-        assert!(!should_upgrade_cert_manager(
-            (1, 33),
-            (1, 17, 1),
-            CERT_MANAGER_VERSION
-        ));
+        let cm_ver = cert_manager_version();
+        assert!(!should_upgrade_cert_manager((1, 31), (1, 17, 1), cm_ver));
+        assert!(!should_upgrade_cert_manager((1, 33), (1, 17, 1), cm_ver));
         // k8s >= 1.34 upgrades v1.17.1 -> v1.22.0, and skips once on v1.22.0.
-        assert!(should_upgrade_cert_manager(
-            (1, 34),
-            (1, 17, 1),
-            CERT_MANAGER_VERSION
-        ));
-        assert!(should_upgrade_cert_manager(
-            (1, 37),
-            (1, 21, 4),
-            CERT_MANAGER_VERSION
-        ));
-        assert!(!should_upgrade_cert_manager(
-            (1, 37),
-            (1, 22, 0),
-            CERT_MANAGER_VERSION
-        ));
+        assert!(should_upgrade_cert_manager((1, 34), (1, 17, 1), cm_ver));
+        assert!(should_upgrade_cert_manager((1, 37), (1, 21, 4), cm_ver));
+        assert!(!should_upgrade_cert_manager((1, 37), (1, 22, 0), cm_ver));
 
         let patch = render_cert_manager_ca_patch();
         assert!(patch.contains("SSL_CERT_FILE"));

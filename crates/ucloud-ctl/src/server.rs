@@ -67,13 +67,14 @@ use crate::elevation::{
     StoredTotpSecret, VerifyOutcome,
 };
 use crate::k8s::{
-    delete_k8s_node, elevated_lease_k8s_name, issue_elevated_kubeconfig_token,
-    issue_user_kubeconfig_token, probe_cert_manager_version, probe_k8s_health,
+    cert_manager_version, delete_k8s_node, elevated_lease_k8s_name,
+    issue_elevated_kubeconfig_token, issue_user_kubeconfig_token,
+    probe_cert_manager_version, probe_k8s_health,
     reconcile_acme_service_endpoints, reconcile_cert_manager,
     reconcile_user_namespace, render_kubeconfig_yaml,
     revoke_elevated_k8s_lease, revoke_user_k8s_access,
     sweep_legacy_standing_admin_bindings, sweep_orphaned_k8s_elevation_leases,
-    uncordon_k8s_node, CERT_MANAGER_VERSION, ELEVATION_K8S_NAMESPACE,
+    uncordon_k8s_node, ELEVATION_K8S_NAMESPACE,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -419,7 +420,7 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
                 }
             }
             if state.cert_manager_reconciled_version().await.as_deref()
-                == Some(CERT_MANAGER_VERSION)
+                == Some(cert_manager_version())
             {
                 continue;
             }

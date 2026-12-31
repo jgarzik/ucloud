@@ -1,0 +1,63 @@
+{
+  "default_release_repo": "jgarzik/ucloud",
+  "etcd_version": "v3.5.37",
+  "etcd_catalog": [
+    {
+      "version": "v3.5.17",
+      "sha256_amd64": "eff6ac621d41711085d0f38fab17d8fa3705f6326c3ff11301a1f5a71fc94edd",
+      "sha256_arm64": "7d717a62520bf39fa1115dfbb1df79479ff74b5eda0914f4132bfa60a48b9549"
+    },
+    {
+      "version": "v3.5.37",
+      "sha256_amd64": "0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974",
+      "sha256_arm64": "36cb9db788a32623dcdd2695d2f69eed46ea308907e00d37fe057710bf841aa0"
+    }
+  ],
+  "k3s_version": "v1.37.4+k3s1",
+  "k3s_catalog": [
+    {
+      "version": "v1.31.6+k3s1",
+      "sha256_amd64": "9f82f06b4cf318fcf4eeda3f4fedaa10c0cebc418b1a047e72b104f5ea7874c5",
+      "sha256_arm64": "1909a4904e5b426e2aac50ef1a72821a9a03e744ea896f26b7e415a490fdfac6"
+    },
+    {
+      "version": "v1.32.13+k3s1",
+      "sha256_amd64": "4aaf9825a92dc885856baab578f18e1881e8d381d42578bcbdabd5d7b7285865",
+      "sha256_arm64": "66b5f9991fe6973169b3eb6e2200022474bb7242d702ada825fa467991717d3a"
+    },
+    {
+      "version": "v1.33.13+k3s2",
+      "sha256_amd64": "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735",
+      "sha256_arm64": "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d"
+    },
+    {
+      "version": "v1.34.13+k3s1",
+      "sha256_amd64": "b9a7c47aab81db66d0253378ddea0d06f8a6dca4dace7a26db3f00fa2f0e3717",
+      "sha256_arm64": "bad32c0c798bce0e883216ed755bbfb3c6a9fbd9b9f1dee32a6be16d256ad033"
+    },
+    {
+      "version": "v1.35.12+k3s1",
+      "sha256_amd64": "441bc6a6df0a6a6dae20a7519ac574b4c460676c5e910bdfe4e4218c74e33d24",
+      "sha256_arm64": "9897d9a2f17870384a4360368b9b73d1ab15b719d870c2c6d750ccba6267e333"
+    },
+    {
+      "version": "v1.36.8+k3s1",
+      "sha256_amd64": "6f549a6b19f92a3626de9490ac63ae5286504e42de05aca58de85a7d95ac0ae8",
+      "sha256_arm64": "dff6dde891bb7f08b23b78380e000514688c02253843a3790e3ea917ddb1c233"
+    },
+    {
+      "version": "v1.37.4+k3s1",
+      "sha256_amd64": "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107",
+      "sha256_arm64": "01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0"
+    }
+  ],
+  "cert_manager": {
+    "version": "v1.22.0",
+    "min_k8s_minor": 34
+  },
+  "longhorn": {
+    "version": "1.13.1",
+    "step_1_12_version": "1.12.2",
+    "min_k8s_minor_1_13": 34
+  }
+}
