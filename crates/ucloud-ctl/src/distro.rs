@@ -891,7 +891,7 @@ async fn collect_observed_host_versions(
             out.unknown_host_packages.insert("k3s".into());
         }
         if let Some(ubuntu_ver) =
-            extract_ubuntu_2404_version(&node.capabilities.os_pretty_name)
+            extract_ubuntu_version(&node.capabilities.os_pretty_name)
         {
             update_min_version(&mut out.min_os, &ubuntu_ver);
         }
@@ -899,19 +899,27 @@ async fn collect_observed_host_versions(
     Ok(out)
 }
 
-fn extract_ubuntu_2404_version(os_pretty_name: &str) -> Option<String> {
+fn extract_ubuntu_version(os_pretty_name: &str) -> Option<String> {
     let lower = os_pretty_name.to_ascii_lowercase();
-    let idx = lower.find("ubuntu 24.04")?;
-    let rest = &lower[idx + "ubuntu ".len()..];
+    let idx = lower.find("ubuntu")?;
+    let rest = lower[idx + "ubuntu".len()..].trim_start();
     let token: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    if token.starts_with("24.04") {
-        Some(token)
-    } else {
-        Some("24.04".into())
+    if token.contains('.') && token.bytes().any(|b| b.is_ascii_digit()) {
+        return Some(token.trim_end_matches('.').to_string());
     }
+    if lower.contains("resolute") {
+        return Some("26.04".into());
+    }
+    if lower.contains("noble") {
+        return Some("24.04".into());
+    }
+    if lower.contains("jammy") {
+        return Some("22.04".into());
+    }
+    None
 }
 
 fn update_min_version(slot: &mut Option<String>, candidate: &str) {
@@ -1626,4 +1634,33 @@ fn write_cache_atomic(dest: &Path, data: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_ubuntu_lts_versions_including_26_04_resolute() {
+        assert_eq!(
+            extract_ubuntu_version("Ubuntu 24.04.2 LTS").as_deref(),
+            Some("24.04.2")
+        );
+        assert_eq!(
+            extract_ubuntu_version("Ubuntu 26.04 LTS").as_deref(),
+            Some("26.04")
+        );
+        assert_eq!(
+            extract_ubuntu_version("Ubuntu 26.04.1 LTS").as_deref(),
+            Some("26.04.1")
+        );
+        assert_eq!(
+            extract_ubuntu_version(
+                "Ubuntu Resolute Raccoon (development branch)"
+            )
+            .as_deref(),
+            Some("26.04")
+        );
+        assert_eq!(extract_ubuntu_version("Debian GNU/Linux 12"), None);
+    }
 }
