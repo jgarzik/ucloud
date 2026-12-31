@@ -19,11 +19,45 @@ use crate::context::load_active_context;
 use crate::format::print_table;
 
 /// Pinned official `k3s` releases `(version, sha256_amd64, sha256_arm64)`.
-const PINNED_K3S_CATALOG: &[(&str, &str, &str)] = &[(
-    "v1.31.6+k3s1",
-    "9f82f06b4cf318fcf4eeda3f4fedaa10c0cebc418b1a047e72b104f5ea7874c5",
-    "1909a4904e5b426e2aac50ef1a72821a9a03e744ea896f26b7e415a490fdfac6",
-)];
+/// Includes each minor step from `v1.31` through `v1.37` so existing clusters
+/// can step one Kubernetes minor version at a time with verified digests.
+const PINNED_K3S_CATALOG: &[(&str, &str, &str)] = &[
+    (
+        "v1.37.4+k3s1",
+        "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107",
+        "01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0",
+    ),
+    (
+        "v1.36.8+k3s1",
+        "6f549a6b19f92a3626de9490ac63ae5286504e42de05aca58de85a7d95ac0ae8",
+        "dff6dde891bb7f08b23b78380e000514688c02253843a3790e3ea917ddb1c233",
+    ),
+    (
+        "v1.35.12+k3s1",
+        "441bc6a6df0a6a6dae20a7519ac574b4c460676c5e910bdfe4e4218c74e33d24",
+        "9897d9a2f17870384a4360368b9b73d1ab15b719d870c2c6d750ccba6267e333",
+    ),
+    (
+        "v1.34.13+k3s1",
+        "b9a7c47aab81db66d0253378ddea0d06f8a6dca4dace7a26db3f00fa2f0e3717",
+        "bad32c0c798bce0e883216ed755bbfb3c6a9fbd9b9f1dee32a6be16d256ad033",
+    ),
+    (
+        "v1.33.13+k3s2",
+        "1572f0f23bd5a844bd405b71875877aacacc7ab79e279d3d73735654c37c7735",
+        "cf6afb3944f9ecf120fa2837b542479018c08f9ea1d1d181d4a68445e7717a8d",
+    ),
+    (
+        "v1.32.13+k3s1",
+        "4aaf9825a92dc885856baab578f18e1881e8d381d42578bcbdabd5d7b7285865",
+        "66b5f9991fe6973169b3eb6e2200022474bb7242d702ada825fa467991717d3a",
+    ),
+    (
+        "v1.31.6+k3s1",
+        "9f82f06b4cf318fcf4eeda3f4fedaa10c0cebc418b1a047e72b104f5ea7874c5",
+        "1909a4904e5b426e2aac50ef1a72821a9a03e744ea896f26b7e415a490fdfac6",
+    ),
+];
 
 /// Pinned official `etcd` releases `(version, sha256_amd64, sha256_arm64)`.
 const PINNED_ETCD_CATALOG: &[(&str, &str, &str)] = &[
@@ -656,14 +690,24 @@ mod tests {
 
     #[test]
     fn pinned_catalog_resolves_tested_k3s_and_etcd_and_rejects_unpinned() {
-        let k3s =
-            build_k3s_upgrade_target("v1.31.6+k3s1", None, None).unwrap();
-        assert_eq!(k3s.artifacts.len(), 2);
-        assert!(matches!(
-            &k3s.artifacts["amd64"].source,
-            UpgradeArtifactSource::Url { url }
-                if url.contains("v1.31.6%2Bk3s1/k3s")
-        ));
+        for ver in [
+            "v1.31.6+k3s1",
+            "v1.32.13+k3s1",
+            "v1.33.13+k3s2",
+            "v1.34.13+k3s1",
+            "v1.35.12+k3s1",
+            "v1.36.8+k3s1",
+            "v1.37.4+k3s1",
+        ] {
+            let k3s = build_k3s_upgrade_target(ver, None, None).unwrap();
+            assert_eq!(k3s.artifacts.len(), 2);
+            let encoded = ver.replace('+', "%2B");
+            assert!(matches!(
+                &k3s.artifacts["amd64"].source,
+                UpgradeArtifactSource::Url { url }
+                    if url.contains(&format!("{encoded}/k3s"))
+            ));
+        }
         assert!(build_k3s_upgrade_target("v1.99.0+k3s1", None, None).is_err());
 
         let custom = build_k3s_upgrade_target(

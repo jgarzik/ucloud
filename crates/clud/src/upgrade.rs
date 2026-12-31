@@ -738,6 +738,11 @@ async fn apply_k3s_upgrade(
     if let Err(err) = crate::bootstrap::ensure_k3s_reservations_config() {
         warn!(error = %err, "failed to write k3s reservations drop-in");
     }
+    if state.role == NodeRole::Controller {
+        if let Err(err) = crate::bootstrap::ensure_k3s_server_tls_config() {
+            warn!(error = %err, "failed to write k3s server TLS drop-in");
+        }
+    }
 
     let unit = match state.role {
         NodeRole::Controller => "k3s",

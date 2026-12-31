@@ -208,7 +208,10 @@ impl OsDriver for UbuntuLtsDriver {
         const RESTART_MARKER: &str =
             "/etc/rancher/k3s/config.yaml.d/.ucloud-reservations-restart-pending";
         let marker = Path::new(RESTART_MARKER);
-        let changed = crate::bootstrap::ensure_k3s_reservations_config()?;
+        let mut changed = crate::bootstrap::ensure_k3s_reservations_config()?;
+        if role == NodeRole::Controller {
+            changed |= crate::bootstrap::ensure_k3s_server_tls_config()?;
+        }
         let restart_owed = changed || marker.exists();
         if restart_owed && self.is_k3s_active(role) {
             let _ = std::fs::write(marker, b"pending\n");

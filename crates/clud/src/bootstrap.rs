@@ -22,12 +22,12 @@ const ETCD_SHA256_AMD64: &str =
     "0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974";
 const ETCD_SHA256_ARM64: &str =
     "36cb9db788a32623dcdd2695d2f69eed46ea308907e00d37fe057710bf841aa0";
-const K3S_VERSION: &str = "v1.31.6+k3s1";
-const K3S_VERSION_URL: &str = "v1.31.6%2Bk3s1";
+const K3S_VERSION: &str = "v1.37.4+k3s1";
+const K3S_VERSION_URL: &str = "v1.37.4%2Bk3s1";
 const K3S_SHA256_AMD64: &str =
-    "9f82f06b4cf318fcf4eeda3f4fedaa10c0cebc418b1a047e72b104f5ea7874c5";
+    "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107";
 const K3S_SHA256_ARM64: &str =
-    "1909a4904e5b426e2aac50ef1a72821a9a03e744ea896f26b7e415a490fdfac6";
+    "01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0";
 const CERT_MANAGER_VERSION: &str = "v1.17.1";
 
 /// Parameters for configuring `ucloud-etcd` (single-node or HA Raft member).
@@ -493,14 +493,20 @@ pub fn ensure_k3s_binary() -> Result<()> {
     Ok(())
 }
 
-/// Renders the `k3s.service` systemd unit for a primary (`--cluster-init`) or
-/// Path for the k3s config drop-in enforcing node survival reservations and
-/// eviction thresholds on both fresh installs and upgraded v0.1.0 nodes (#2, #12).
+/// Path for the k3s config drop-in enforcing node survival reservations,
+/// eviction thresholds, and kubelet TLS 1.3 minimum on both controllers and
+/// workers.
 pub const K3S_RESERVATIONS_DROPIN_PATH: &str =
     "/etc/rancher/k3s/config.yaml.d/10-ucloud-reservations.yaml";
 
+/// Path for the controller-only k3s config drop-in enforcing TLS 1.3 minimum
+/// on kube-apiserver and embedded k3s etcd (never written on k3s-agent workers).
+pub const K3S_SERVER_TLS_DROPIN_PATH: &str =
+    "/etc/rancher/k3s/config.yaml.d/20-ucloud-server-tls.yaml";
+
 /// Renders the k3s `config.yaml.d` drop-in reserving host/control-plane CPU,
-/// RAM, and disk headroom and preserving `imagefs` + `nodefs` eviction gates.
+/// RAM, and disk headroom, preserving `imagefs` + `nodefs` eviction gates, and
+/// requiring kubelet TLS 1.3.
 #[must_use]
 pub fn render_k3s_reservations_config() -> &'static str {
     concat!(
@@ -509,6 +515,20 @@ pub fn render_k3s_reservations_config() -> &'static str {
         "  - \"kube-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi\"\n",
         "  - \"system-reserved=cpu=200m,memory=256Mi,ephemeral-storage=1Gi\"\n",
         "  - \"eviction-hard=memory.available<150Mi,nodefs.available<5%,imagefs.available<5%,nodefs.inodesFree<5%\"\n",
+        "  - \"tls-min-version=VersionTLS13\"\n",
+    )
+}
+
+/// Renders the controller-only k3s `config.yaml.d` drop-in enforcing TLS 1.3
+/// minimum on kube-apiserver and embedded k3s etcd.
+#[must_use]
+pub fn render_k3s_server_tls_config() -> &'static str {
+    concat!(
+        "# Managed by Ulti-cloud clud. Enforces TLS 1.3 on k3s server components.\n",
+        "kube-apiserver-arg:\n",
+        "  - \"tls-min-version=VersionTLS13\"\n",
+        "etcd-arg:\n",
+        "  - \"tls-min-version=TLS1.3\"\n",
     )
 }
 
@@ -519,11 +539,29 @@ pub fn ensure_k3s_reservations_config() -> Result<bool> {
     ensure_k3s_reservations_config_at(Path::new(K3S_RESERVATIONS_DROPIN_PATH))
 }
 
+/// Ensures `/etc/rancher/k3s/config.yaml.d/20-ucloud-server-tls.yaml` is
+/// present and up to date on controllers. Returns `Ok(true)` when created or
+/// modified.
+pub fn ensure_k3s_server_tls_config() -> Result<bool> {
+    ensure_k3s_server_tls_config_at(Path::new(K3S_SERVER_TLS_DROPIN_PATH))
+}
+
 /// Ensures the k3s reservations drop-in at `path` matches
 /// [`render_k3s_reservations_config`]. Returns `Ok(true)` when created or
 /// updated, and `Ok(false)` when already up to date.
 pub fn ensure_k3s_reservations_config_at(path: &Path) -> Result<bool> {
     let desired = render_k3s_reservations_config();
+    if std::fs::read_to_string(path).ok().as_deref() == Some(desired) {
+        return Ok(false);
+    }
+    write_file_mode(path, desired, 0o644)?;
+    Ok(true)
+}
+
+/// Ensures the controller-only k3s server TLS drop-in at `path` matches
+/// [`render_k3s_server_tls_config`].
+pub fn ensure_k3s_server_tls_config_at(path: &Path) -> Result<bool> {
+    let desired = render_k3s_server_tls_config();
     if std::fs::read_to_string(path).ok().as_deref() == Some(desired) {
         return Ok(false);
     }
@@ -677,6 +715,7 @@ fn install_k3s_server_inner(
     ensure_k3s_binary()?;
     std::fs::create_dir_all("/etc/rancher/k3s")?;
     ensure_k3s_reservations_config()?;
+    ensure_k3s_server_tls_config()?;
     write_k3s_server_env(token, agent_token)?;
     let unit = render_k3s_server_unit(
         wg_ip,
@@ -844,16 +883,22 @@ fn apply_acme_eab_secret(hmac_key_b64url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Renders the HA-backed Kubernetes `Service` + `Endpoints` pointing to all
-/// active Cluster 0 controllers over `wg0`.
+/// Renders the HA-backed Kubernetes `Service` + `EndpointSlice` pointing to
+/// all active Cluster 0 controllers over `wg0`.
 pub fn render_acme_service_yaml(
     controller_ips: &[Ipv4Addr],
     api_port: u16,
 ) -> String {
     use std::fmt::Write as _;
-    let mut addrs = String::new();
+    let mut endpoints = String::new();
     for ip in controller_ips {
-        let _ = writeln!(addrs, "      - ip: {ip}");
+        let _ = write!(
+            endpoints,
+            "  - addresses:\n\
+             \x20     - \"{ip}\"\n\
+             \x20   conditions:\n\
+             \x20     ready: true\n"
+        );
     }
     format!(
         "apiVersion: v1\n\
@@ -868,18 +913,20 @@ pub fn render_acme_service_yaml(
          \x20     targetPort: {api_port}\n\
          \x20     protocol: TCP\n\
          ---\n\
-         apiVersion: v1\n\
-         kind: Endpoints\n\
+         apiVersion: discovery.k8s.io/v1\n\
+         kind: EndpointSlice\n\
          metadata:\n\
          \x20 name: ucloud-ctl-acme\n\
          \x20 namespace: cert-manager\n\
-         subsets:\n\
-         \x20 - addresses:\n\
-         {addrs}\
-         \x20   ports:\n\
-         \x20     - name: https\n\
-         \x20       port: {api_port}\n\
-         \x20       protocol: TCP\n"
+         \x20 labels:\n\
+         \x20   kubernetes.io/service-name: ucloud-ctl-acme\n\
+         addressType: IPv4\n\
+         ports:\n\
+         \x20 - name: https\n\
+         \x20   port: {api_port}\n\
+         \x20   protocol: TCP\n\
+         endpoints:\n\
+         {endpoints}"
     )
 }
 
@@ -1129,9 +1176,11 @@ mod tests {
             &[Ipv4Addr::new(10, 90, 0, 1), Ipv4Addr::new(10, 90, 0, 2)],
             8443,
         );
-        assert!(svc.contains("name: ucloud-ctl-acme"));
-        assert!(svc.contains("      - ip: 10.90.0.1\n"));
-        assert!(svc.contains("      - ip: 10.90.0.2\n"));
+        assert!(svc.contains("kind: EndpointSlice\n"));
+        assert!(svc.contains("kubernetes.io/service-name: ucloud-ctl-acme\n"));
+        assert!(svc.contains("      - \"10.90.0.1\"\n"));
+        assert!(svc.contains("      - \"10.90.0.2\"\n"));
+        assert!(!svc.contains("kind: Endpoints\n"));
     }
 
     #[test]
@@ -1157,6 +1206,13 @@ mod tests {
         assert!(res_cfg.contains("nodefs.available<5%"));
         assert!(res_cfg.contains("imagefs.available<5%"));
         assert!(res_cfg.contains("nodefs.inodesFree<5%"));
+        assert!(res_cfg.contains("tls-min-version=VersionTLS13"));
+
+        let srv_tls = render_k3s_server_tls_config();
+        assert!(srv_tls.contains("kube-apiserver-arg:"));
+        assert!(srv_tls.contains("tls-min-version=VersionTLS13"));
+        assert!(srv_tls.contains("etcd-arg:"));
+        assert!(srv_tls.contains("tls-min-version=TLS1.3"));
 
         let agent = render_k3s_agent_unit(Ipv4Addr::new(10, 90, 0, 2));
         assert!(
@@ -1190,6 +1246,14 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&dropin).unwrap(),
             render_k3s_reservations_config()
+        );
+
+        let srv_tls = tmp.join("config.yaml.d/20-ucloud-server-tls.yaml");
+        assert!(ensure_k3s_server_tls_config_at(&srv_tls).unwrap());
+        assert!(!ensure_k3s_server_tls_config_at(&srv_tls).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&srv_tls).unwrap(),
+            render_k3s_server_tls_config()
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -355,7 +355,7 @@ struct UpgradeArgs {
     /// Local `ucloud-node_<ver>_<arch>.deb` package(s) to stage over mTLS.
     #[arg(long = "deb")]
     debs: Vec<PathBuf>,
-    /// Target `k3s` version (e.g. `v1.31.6+k3s1`).
+    /// Target `k3s` version (e.g. `v1.37.4+k3s1`).
     #[arg(long)]
     k3s_version: Option<String>,
     /// Explicit SHA-256 hex digest for `k3s` (`amd64`) when outside built-in catalog.

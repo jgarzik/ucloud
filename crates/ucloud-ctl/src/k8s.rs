@@ -118,6 +118,56 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
     (k3s_ok, cm_ok)
 }
 
+/// Parses a Kubernetes or k3s version string (e.g. `v1.31.6+k3s1`, `1.34`,
+/// `34+`) into `(major, minor)`.
+#[must_use]
+pub fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['+', '-']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_raw = parts.next()?.trim_end_matches('+');
+    let minor = minor_raw.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Probes the live k3s API server version (`kubectl version -o json`) and
+/// returns `(major, minor)` when reachable.
+pub async fn probe_k8s_server_version(
+    kubeconfig: Option<&Path>,
+) -> Option<(u32, u32)> {
+    let kc_path = kubeconfig.filter(|p| p.exists())?;
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["version", "-o", "json", "--request-timeout=5s"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let sv = val.get("serverVersion")?;
+    if let Some(git_ver) = sv.get("gitVersion").and_then(|v| v.as_str()) {
+        if let Some(parsed) = parse_k8s_major_minor(git_ver) {
+            return Some(parsed);
+        }
+    }
+    let major = sv
+        .get("major")
+        .and_then(|v| v.as_str())?
+        .trim_end_matches('+')
+        .parse::<u32>()
+        .ok()?;
+    let minor = sv
+        .get("minor")
+        .and_then(|v| v.as_str())?
+        .trim_end_matches('+')
+        .parse::<u32>()
+        .ok()?;
+    Some((major, minor))
+}
+
 /// Issues a short-lived bound ServiceAccount token inside `k3s` for `principal`.
 ///
 /// Reconciles the user's namespace, ServiceAccount, and RBAC bindings first so
@@ -598,24 +648,24 @@ pub async fn uncordon_k8s_node(
     Ok(())
 }
 
-/// Reconciles the HA `Service/ucloud-ctl-acme` and `Endpoints/ucloud-ctl-acme`
-/// inside the `cert-manager` namespace to point to all active controllers.
-pub async fn reconcile_acme_service_endpoints(
-    kubeconfig: Option<&Path>,
+/// Renders the HA `Service/ucloud-ctl-acme` and `EndpointSlice/ucloud-ctl-acme`
+/// YAML inside the `cert-manager` namespace pointing to all active controllers.
+#[must_use]
+pub fn render_acme_endpoint_slice_yaml(
     controller_ips: &[std::net::Ipv4Addr],
     api_port: u16,
-) {
-    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
-        return;
-    };
-    if controller_ips.is_empty() {
-        return;
-    }
-    let mut addrs = String::new();
+) -> String {
+    let mut endpoints = String::new();
     for ip in controller_ips {
-        let _ = writeln!(addrs, "      - ip: {ip}");
+        let _ = write!(
+            endpoints,
+            "  - addresses:\n\
+             \x20     - \"{ip}\"\n\
+             \x20   conditions:\n\
+             \x20     ready: true\n"
+        );
     }
-    let yaml = format!(
+    format!(
         "apiVersion: v1\n\
          kind: Service\n\
          metadata:\n\
@@ -628,22 +678,59 @@ pub async fn reconcile_acme_service_endpoints(
          \x20     targetPort: {api_port}\n\
          \x20     protocol: TCP\n\
          ---\n\
-         apiVersion: v1\n\
-         kind: Endpoints\n\
+         apiVersion: discovery.k8s.io/v1\n\
+         kind: EndpointSlice\n\
          metadata:\n\
          \x20 name: ucloud-ctl-acme\n\
          \x20 namespace: cert-manager\n\
-         subsets:\n\
-         \x20 - addresses:\n\
-         {addrs}\
-         \x20   ports:\n\
-         \x20     - name: https\n\
-         \x20       port: {api_port}\n\
-         \x20       protocol: TCP\n"
-    );
-    if let Err(err) = apply_yaml(kc_path, &yaml).await {
-        warn!(error = %err, "failed to reconcile ucloud-ctl-acme Endpoints");
+         \x20 labels:\n\
+         \x20   kubernetes.io/service-name: ucloud-ctl-acme\n\
+         addressType: IPv4\n\
+         ports:\n\
+         \x20 - name: https\n\
+         \x20   port: {api_port}\n\
+         \x20   protocol: TCP\n\
+         endpoints:\n\
+         {endpoints}"
+    )
+}
+
+/// Reconciles the HA `Service/ucloud-ctl-acme` and
+/// `EndpointSlice/ucloud-ctl-acme` inside the `cert-manager` namespace to point
+/// to all active controllers, removing any legacy `v1 Endpoints` object.
+pub async fn reconcile_acme_service_endpoints(
+    kubeconfig: Option<&Path>,
+    controller_ips: &[std::net::Ipv4Addr],
+    api_port: u16,
+) {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return;
+    };
+    if controller_ips.is_empty() {
+        return;
     }
+    let yaml = render_acme_endpoint_slice_yaml(controller_ips, api_port);
+    if let Err(err) = apply_yaml(kc_path, &yaml).await {
+        warn!(error = %err, "failed to reconcile ucloud-ctl-acme EndpointSlice");
+        return;
+    }
+    // Remove deprecated legacy core/v1 Endpoints object left by pre-v0.3
+    // bootstraps only after EndpointSlice is safely applied.
+    let _ = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            "cert-manager",
+            "delete",
+            "endpoints",
+            "ucloud-ctl-acme",
+            "--ignore-not-found",
+            "--request-timeout=10s",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 /// Removes a revoked node object from Kubernetes (`kubectl delete node`).
@@ -1443,5 +1530,27 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn parses_k8s_versions_and_renders_acme_endpoint_slice() {
+        assert_eq!(parse_k8s_major_minor("v1.31.6+k3s1"), Some((1, 31)));
+        assert_eq!(parse_k8s_major_minor("v1.37.4+k3s1"), Some((1, 37)));
+        assert_eq!(parse_k8s_major_minor("1.34+"), Some((1, 34)));
+        assert_eq!(parse_k8s_major_minor("not-a-version"), None);
+
+        let yaml = render_acme_endpoint_slice_yaml(
+            &[
+                std::net::Ipv4Addr::new(10, 90, 0, 1),
+                std::net::Ipv4Addr::new(10, 90, 0, 2),
+            ],
+            8443,
+        );
+        assert!(yaml.contains("apiVersion: discovery.k8s.io/v1\n"));
+        assert!(yaml.contains("kind: EndpointSlice\n"));
+        assert!(yaml.contains("kubernetes.io/service-name: ucloud-ctl-acme\n"));
+        assert!(yaml.contains("- \"10.90.0.1\""));
+        assert!(yaml.contains("- \"10.90.0.2\""));
+        assert!(!yaml.contains("kind: Endpoints\n"));
     }
 }
