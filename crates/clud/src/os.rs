@@ -205,27 +205,34 @@ impl OsDriver for UbuntuLtsDriver {
     }
 
     fn reconcile_k3s_reservations(&self, role: NodeRole) -> Result<bool> {
+        const RESTART_MARKER: &str =
+            "/etc/rancher/k3s/config.yaml.d/.ucloud-reservations-restart-pending";
+        let marker = Path::new(RESTART_MARKER);
         let changed = crate::bootstrap::ensure_k3s_reservations_config()?;
-        if changed && self.is_k3s_active(role) {
+        let restart_owed = changed || marker.exists();
+        if restart_owed && self.is_k3s_active(role) {
+            let _ = std::fs::write(marker, b"pending\n");
             let k3s_unit = match role {
                 NodeRole::Controller => "k3s",
                 NodeRole::Worker => "k3s-agent",
             };
-            match run_cmd("systemctl", &["restart", k3s_unit]) {
-                Ok(_) => {
-                    info!(
-                        unit = k3s_unit,
-                        "applied k3s reservations drop-in and restarted service"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        unit = k3s_unit,
-                        error = %err,
-                        "failed to restart k3s after applying reservations drop-in"
-                    );
-                }
-            }
+            run_cmd("systemctl", &["restart", k3s_unit]).with_context(
+                || {
+                    format!(
+                        "restarting {k3s_unit} after applying k3s reservations \
+                         drop-in"
+                    )
+                },
+            )?;
+            let _ = std::fs::remove_file(marker);
+            info!(
+                unit = k3s_unit,
+                "applied k3s reservations drop-in and restarted service"
+            );
+            return Ok(true);
+        }
+        if !restart_owed {
+            let _ = std::fs::remove_file(marker);
         }
         Ok(changed)
     }
@@ -264,8 +271,12 @@ impl OsDriver for UbuntuLtsDriver {
             )
             .context("installing open-iscsi and nfs-common")?;
         }
-        let _ = run_cmd("modprobe", &["iscsi_tcp"]);
-        let _ = run_cmd("systemctl", &["enable", "--now", "iscsid"]);
+        if !Path::new("/sys/module/iscsi_tcp").exists() {
+            run_cmd("modprobe", &["iscsi_tcp"])
+                .context("loading iscsi_tcp kernel module")?;
+        }
+        run_cmd("systemctl", &["enable", "--now", "iscsid"])
+            .context("enabling and starting iscsid")?;
         Ok(())
     }
 
@@ -282,13 +293,11 @@ impl OsDriver for UbuntuLtsDriver {
         let ucloud_version = Some(read_ucloud_version());
         let arch = Some(deb_arch().to_string());
         let disks = discover_disks();
-        let root_media = disks
-            .iter()
-            .find(|d| d.mountpoints.iter().any(|m| m == "/"))
-            .or_else(|| disks.iter().find(|d| d.os_disk))
-            .or_else(|| disks.first())
-            .map(DiskDevice::effective_media_type);
-        let root_fs = discover_root_fs(root_media);
+        let storage_probe_path =
+            nearest_existing_path(Path::new(UCLOUD_STORAGE_DATA_PATH));
+        let root_media =
+            resolve_storage_media_for_path(&disks, &storage_probe_path);
+        let root_fs = discover_storage_fs(&storage_probe_path, root_media);
         let gpus = discover_gpus();
         let gpu_count = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
 
@@ -769,18 +778,65 @@ struct LsblkEntry {
     children: Vec<LsblkEntry>,
 }
 
-/// Probes `/` filesystem statistics via `stat -f -c '%S %b %f %a' /`
-/// (locale-independent, zero unsafe code, unaffected by long MDRAID/LVM
-/// device names).
-fn discover_root_fs(
+/// Returns `path` if it exists, otherwise walks up ancestors until an existing
+/// directory (ultimately `/`) is found.
+fn nearest_existing_path(path: &Path) -> std::path::PathBuf {
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            return std::path::PathBuf::from("/");
+        };
+        cur = parent;
+    }
+    cur.to_path_buf()
+}
+
+/// Resolves the storage media type backing `storage_path` by choosing the disk
+/// whose mountpoint is the longest path prefix of `storage_path` (so separate
+/// `/var` or `/var/lib/ucloud` mounts classify by their own backing media
+/// instead of `/`).
+pub fn resolve_storage_media_for_path(
+    disks: &[DiskDevice],
+    storage_path: &Path,
+) -> Option<DiskMediaType> {
+    let target = storage_path.to_str().unwrap_or("/");
+    let mut best: Option<(usize, DiskMediaType)> = None;
+    for disk in disks {
+        for mp in &disk.mountpoints {
+            let matches = mp == "/"
+                || target == mp
+                || target
+                    .strip_prefix(mp.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if matches && best.is_none_or(|(len, _)| mp.len() > len) {
+                best = Some((mp.len(), disk.effective_media_type()));
+            }
+        }
+    }
+    best.map(|(_, m)| m).or_else(|| {
+        disks
+            .iter()
+            .find(|d| d.os_disk)
+            .or_else(|| disks.first())
+            .map(DiskDevice::effective_media_type)
+    })
+}
+
+/// Probes filesystem statistics on `probe_path` (Longhorn's storage path or its
+/// nearest existing ancestor) via `stat -f -c '%S %b %f %a' <path>`.
+fn discover_storage_fs(
+    probe_path: &Path,
     media_type: Option<DiskMediaType>,
 ) -> Option<RootFilesystemStats> {
+    let path_str = probe_path.to_str().unwrap_or("/");
     let raw = run_cmd_with_timeout(
         "stat",
-        &["-f", "-c", "%S %b %f %a", "/"],
+        &["-f", "-c", "%S %b %f %a", path_str],
         std::time::Duration::from_secs(5),
     )?;
-    parse_stat_fs_output(&raw, media_type)
+    let mut stats = parse_stat_fs_output(&raw, media_type)?;
+    stats.mountpoint = path_str.to_string();
+    Some(stats)
 }
 
 /// Parses `stat -f -c '%S %b %f %a' /` output into [`RootFilesystemStats`].
@@ -941,6 +997,23 @@ fn parse_lsblk_json_with_holders(
             .map(str::trim)
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let model = entry
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        // Skip virtual iSCSI block devices (e.g. attached Longhorn volumes
+        // appearing as `tran="iscsi"` or `IET VIRTUAL-DISK`) so cluster
+        // volumes are never counted as physical hardware disks or unclaimed
+        // raw drives.
+        if tran == "iscsi"
+            || model.as_deref().is_some_and(|m| {
+                m.to_ascii_lowercase().contains("virtual-disk")
+            })
+        {
+            continue;
+        }
         let media_type = if tran == "nvme" || entry.name.starts_with("nvme") {
             DiskMediaType::Nvme
         } else if rotational {
@@ -948,12 +1021,6 @@ fn parse_lsblk_json_with_holders(
         } else {
             DiskMediaType::Ssd
         };
-        let model = entry
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
         let mut mp_set = BTreeSet::new();
         collect_mountpoints_recursive(entry, &mut mp_set);
         let mountpoints: Vec<String> = mp_set.into_iter().collect();
@@ -979,6 +1046,9 @@ fn parse_lsblk_json_with_holders(
 }
 
 fn discover_disks() -> Vec<DiskDevice> {
+    static LAST_GOOD_DISKS: std::sync::OnceLock<
+        std::sync::Mutex<Vec<DiskDevice>>,
+    > = std::sync::OnceLock::new();
     let cols_modern =
         "NAME,SIZE,ROTA,RO,TYPE,TRAN,MODEL,FSTYPE,PTTYPE,MOUNTPOINTS";
     let cols_legacy =
@@ -996,15 +1066,27 @@ fn discover_disks() -> Vec<DiskDevice> {
             timeout,
         )
     });
+    let cache =
+        LAST_GOOD_DISKS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let Some(stdout) = output else {
-        warn!("lsblk -J failed or timed out while discovering disks");
-        return Vec::new();
+        warn!(
+            "lsblk -J failed or timed out while discovering disks; preserving \
+             last known disk list"
+        );
+        return cache.lock().map(|g| g.clone()).unwrap_or_default();
     };
     match parse_lsblk_json_with_holders(&stdout, true) {
-        Ok(disks) => disks,
+        Ok(disks) => {
+            if !disks.is_empty() {
+                if let Ok(mut g) = cache.lock() {
+                    (*g).clone_from(&disks);
+                }
+            }
+            disks
+        }
         Err(err) => {
             warn!(error = %err, "failed to parse lsblk JSON");
-            Vec::new()
+            cache.lock().map(|g| g.clone()).unwrap_or_default()
         }
     }
 }
@@ -1202,8 +1284,11 @@ fn run_cmd_with_env_timeout(
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
+                    // Detach reader threads on timeout so grandchildren still
+                    // holding stdout/stderr pipes (e.g. a hung dpkg script)
+                    // cannot stall `clud` forever.
+                    drop(out_reader);
+                    drop(err_reader);
                     bail!("`{bin}` timed out after {}s", timeout.as_secs());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1211,8 +1296,8 @@ fn run_cmd_with_env_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
+                drop(out_reader);
+                drop(err_reader);
                 return Err(err.into());
             }
         }
@@ -1259,7 +1344,7 @@ fn run_cmd_with_timeout(
                     );
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    drop(reader);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1267,7 +1352,7 @@ fn run_cmd_with_timeout(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                drop(reader);
                 return None;
             }
         }
@@ -1798,6 +1883,36 @@ mod tests {
         assert_eq!(full.available_bytes, 0);
         assert_eq!(full.pool_available_bytes(), 0);
         assert_eq!(full.used_bytes, 4096 * 990_000);
+    }
+
+    #[test]
+    fn lsblk_skips_longhorn_iscsi_virtual_disks_and_resolves_separate_var_media(
+    ) {
+        let sample = r#"{
+            "blockdevices": [
+                {"name": "nvme0n1", "size": 50000000000, "rota": false, "ro": false, "type": "disk", "tran": "nvme", "model": "WD NVMe", "mountpoints": ["/"]},
+                {"name": "sda", "size": 4000000000000, "rota": true, "ro": false, "type": "disk", "tran": "sata", "model": "HGST HDD", "mountpoints": ["/var/lib/ucloud"]},
+                {"name": "sdb", "size": 107374182400, "rota": false, "ro": false, "type": "disk", "tran": "iscsi", "model": "VIRTUAL-DISK", "mountpoints": [null]},
+                {"name": "sdc", "size": 107374182400, "rota": false, "ro": false, "type": "disk", "tran": "scsi", "model": "IET VIRTUAL-DISK", "mountpoints": [null]}
+            ]
+        }"#;
+        let disks = parse_lsblk_json_with_holders(sample, false).unwrap();
+        assert_eq!(
+            disks.len(),
+            2,
+            "must filter iSCSI and VIRTUAL-DISK volumes"
+        );
+        assert_eq!(
+            resolve_storage_media_for_path(
+                &disks,
+                Path::new("/var/lib/ucloud/storage")
+            ),
+            Some(DiskMediaType::Hdd)
+        );
+        assert_eq!(
+            resolve_storage_media_for_path(&disks, Path::new("/")),
+            Some(DiskMediaType::Nvme)
+        );
     }
 
     #[test]
