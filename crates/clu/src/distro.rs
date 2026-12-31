@@ -56,7 +56,17 @@ pub async fn cmd_pkg_update(
         offline_bundle: offline_bundle.clone(),
     };
     let resp: DistroUpdateResponse =
-        client.post_json("/v1/distro/update", &req).await?;
+        match client.post_json("/v1/distro/update", &req).await {
+            Ok(r) => r,
+            Err(err) if is_not_found_err(&err) => {
+                bail!(
+                    "controller does not yet support Cluster Distribution \
+                     (/v1/distro/update); run `clu sudo clu upgrade` first \
+                     to upgrade the cluster to v0.3.0+"
+                );
+            }
+            Err(err) => return Err(err),
+        };
 
     if let (Some(dir), Some(bundle)) = (from_dir, &offline_bundle) {
         let uploaded = upload_offline_artifacts(
