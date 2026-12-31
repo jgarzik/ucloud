@@ -134,10 +134,7 @@ pub async fn cmd_pkg_list(
             rel.release_id, rel.channel, rel.serial
         );
     }
-    println!(
-        "{:<18} {:<16} {:<16} {:<10} {:<10}",
-        "PACKAGE", "INSTALLED", "CANDIDATE", "PRIORITY", "STATE"
-    );
+    let mut rows = Vec::new();
     for pkg in &resp.packages {
         if upgradable_only && !pkg.upgradable {
             continue;
@@ -151,15 +148,22 @@ pub async fn cmd_pkg_list(
         } else {
             "available"
         };
-        println!(
-            "{:<18} {:<16} {:<16} {:<10} {:<10}",
-            pkg.name,
-            pkg.installed_version.as_deref().unwrap_or("-"),
-            pkg.candidate_version.as_deref().unwrap_or("-"),
+        let installed = pkg
+            .installed_version
+            .as_deref()
+            .map_or("-", format_installed_version);
+        rows.push(vec![
+            pkg.name.clone(),
+            installed.to_string(),
+            pkg.candidate_version.as_deref().unwrap_or("-").to_string(),
             format!("{:?}", pkg.priority).to_ascii_lowercase(),
-            state
-        );
+            state.to_string(),
+        ]);
     }
+    crate::format::print_table(
+        &["PACKAGE", "INSTALLED", "CANDIDATE", "PRIORITY", "STATE"],
+        &rows,
+    );
     Ok(())
 }
 
@@ -183,7 +187,7 @@ pub async fn cmd_pkg_info(
     if let Some(inst) = &detail.installed {
         println!(
             "Installed:   {}{}",
-            inst.version,
+            format_installed_version(&inst.version),
             if inst.held { " [HELD]" } else { "" }
         );
     } else {
@@ -324,10 +328,7 @@ pub async fn cmd_repo_list(
     let resp: DistroSourcesResponse =
         client.get_json_standing("/v1/distro/sources").await?;
 
-    println!(
-        "{:<14} {:<9} {:<6} {:<8} {:<38} TRUST",
-        "NAME", "CHANNEL", "PRIO", "SERIAL", "URL"
-    );
+    let mut rows = Vec::new();
     for entry in &resp.sources {
         let trust = match &entry.source.trust {
             TrustPolicy::SigstoreOidc { repo, .. } => {
@@ -340,16 +341,19 @@ pub async fn cmd_repo_list(
                 format!("local-test:{repo}")
             }
         };
-        println!(
-            "{:<14} {:<9} {:<6} {:<8} {:<38} {}",
-            entry.source.name,
-            entry.source.channel,
-            entry.source.priority,
-            entry.state.last_seen_serial,
-            entry.source.base_url,
-            trust
-        );
+        rows.push(vec![
+            entry.source.name.clone(),
+            entry.source.channel.as_str().to_string(),
+            entry.source.priority.to_string(),
+            entry.state.last_seen_serial.to_string(),
+            entry.source.base_url.clone(),
+            trust,
+        ]);
     }
+    crate::format::print_table(
+        &["NAME", "CHANNEL", "PRIO", "SERIAL", "URL", "TRUST"],
+        &rows,
+    );
     if let Some(warn) = &resp.health_warning {
         eprintln!("\nHealth warning: {warn}");
     }
@@ -1084,12 +1088,24 @@ fn print_distro_plan(resp: &DistroPlanResponse) {
     }
     println!("\nPlanned phases:");
     for p in &resp.plan.phases {
+        let transition = if p.is_removal {
+            format!("{} -> (remove)", p.from_version.as_deref().unwrap_or("-"))
+        } else if p.driver == ucloud_distro::PackageDriver::NodeReboot {
+            "(reboot if needed)".to_string()
+        } else {
+            format!(
+                "{} -> {}",
+                p.from_version
+                    .as_deref()
+                    .map_or("(new)", format_installed_version),
+                p.to_version.as_deref().unwrap_or("-")
+            )
+        };
         println!(
-            "  {}. {:<16} {} -> {} ({:?}, {:?}) — {}",
+            "  {}. {:<16} {} ({:?}, {:?}) — {}",
             p.phase_index + 1,
             p.package,
-            p.from_version.as_deref().unwrap_or("(new)"),
-            p.to_version.as_deref().unwrap_or("(remove/reboot)"),
+            transition,
             p.driver,
             p.target_scope,
             p.reason
@@ -1251,6 +1267,15 @@ fn format_constraint(c: &ucloud_distro::VersionConstraint) -> String {
         format!("{} (<= {max})", c.package)
     } else {
         c.package.clone()
+    }
+}
+
+fn format_installed_version(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("k3s version ") {
+        rest.split_whitespace().next().unwrap_or(trimmed)
+    } else {
+        trimmed
     }
 }
 

@@ -886,7 +886,10 @@ async fn collect_observed_host_versions(
             }
         }
         if let Some(k3s_ver) = &node.capabilities.k3s_version {
-            update_min_version(&mut out.min_k3s, k3s_ver);
+            update_min_version(
+                &mut out.min_k3s,
+                normalize_k3s_version(k3s_ver),
+            );
         } else {
             out.unknown_host_packages.insert("k3s".into());
         }
@@ -897,6 +900,15 @@ async fn collect_observed_host_versions(
         }
     }
     Ok(out)
+}
+
+fn normalize_k3s_version(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("k3s version ") {
+        rest.split_whitespace().next().unwrap_or(trimmed)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    }
 }
 
 fn extract_ubuntu_version(os_pretty_name: &str) -> Option<String> {
@@ -1662,5 +1674,10 @@ mod tests {
             Some("26.04")
         );
         assert_eq!(extract_ubuntu_version("Debian GNU/Linux 12"), None);
+        assert_eq!(
+            normalize_k3s_version("k3s version v1.37.4+k3s1 (75430119)"),
+            "v1.37.4+k3s1"
+        );
+        assert_eq!(normalize_k3s_version("v1.37.4+k3s1"), "v1.37.4+k3s1");
     }
 }
