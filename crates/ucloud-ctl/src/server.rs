@@ -7253,6 +7253,13 @@ mod tests {
             df1.pools.iter().find(|p| p.pool.name == "west").unwrap();
         assert_eq!(west_pool.ready_nodes, 1);
         assert_eq!(west_pool.effective_replicas, 1);
+        // Empty auto-managed `default` pool is auto-pruned once all nodes move
+        // to explicit sites and zero PVCs reference it.
+        assert!(
+            !df1.pools.iter().any(|p| p.pool.name == "default"),
+            "empty auto-managed `default` pool should be auto-pruned: {:?}",
+            df1.pools
+        );
     }
 
     #[tokio::test]

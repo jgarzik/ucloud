@@ -141,12 +141,108 @@ async fn ensure_auto_storage_pools_locked(
         }
     }
 
+    prune_empty_auto_pools(state, &active_sites, &mut pools).await?;
+
     pools.sort_by(|a, b| {
         b.is_default
             .cmp(&a.is_default)
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(pools)
+}
+
+/// Auto-prunes empty, non-default auto-managed site pools (e.g. `default`
+/// after all nodes move to explicit sites like `us`/`sgp`) once zero PVCs
+/// reference their `StorageClass`, avoiding stale `0 B / 0 nodes` rows.
+async fn prune_empty_auto_pools(
+    state: &AppState,
+    active_sites: &BTreeSet<String>,
+    pools: &mut Vec<StoragePoolRecord>,
+) -> Result<(), CtlError> {
+    let stale_candidates: Vec<(String, String)> = pools
+        .iter()
+        .filter(|p| {
+            p.auto_managed
+                && !p.is_default
+                && p.site != "*"
+                && !active_sites.contains(&p.site)
+        })
+        .map(|p| (p.name.clone(), p.storage_class_name()))
+        .collect();
+    if stale_candidates.is_empty() {
+        return Ok(());
+    }
+    let active_pvc_classes = match state.kubeconfig().filter(|p| p.exists()) {
+        Some(kc_path) => fetch_active_pvc_storage_classes(kc_path).await,
+        None => Ok(BTreeSet::new()),
+    };
+    let Ok(in_use_classes) = active_pvc_classes else {
+        return Ok(());
+    };
+    let mut pruned = BTreeSet::new();
+    for (name, sc) in stale_candidates {
+        if in_use_classes.contains(&sc) {
+            continue;
+        }
+        state.store().delete(&pool_key(&name)).await?;
+        pruned.insert(name.clone());
+        if let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) {
+            let _ = Command::new(kubectl_bin())
+                .env("KUBECONFIG", kc_path)
+                .args([
+                    "delete",
+                    "storageclass",
+                    &sc,
+                    "--ignore-not-found",
+                    "--request-timeout=5s",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        info!(
+            pool = %name,
+            storage_class = %sc,
+            "pruned empty auto-managed site storage pool"
+        );
+    }
+    if !pruned.is_empty() {
+        pools.retain(|p| !pruned.contains(&p.name));
+    }
+    Ok(())
+}
+
+async fn fetch_active_pvc_storage_classes(
+    kc_path: &Path,
+) -> Result<BTreeSet<String>, ()> {
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["get", "pvc", "-A", "-o", "json", "--request-timeout=5s"])
+        .output()
+        .await
+        .map_err(|_| ())?;
+    if !out.status.success() {
+        return Err(());
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|_| ())?;
+    let mut classes = BTreeSet::new();
+    for item in val
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(sc) = item
+            .pointer("/spec/storageClassName")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            classes.insert(sc.to_string());
+        }
+    }
+    Ok(classes)
 }
 
 /// Computes the effective replica count for a pool given active/ready nodes.
@@ -1188,6 +1284,17 @@ async fn fetch_healthy_replica_counts(kc_path: &Path) -> BTreeMap<String, u8> {
     healthy_counts
 }
 
+fn normalize_longhorn_robustness(
+    robustness: Option<&str>,
+    vol_state: Option<&str>,
+) -> Option<String> {
+    let rob = robustness.filter(|s| !s.is_empty());
+    if vol_state == Some("detached") && matches!(rob, None | Some("unknown")) {
+        return Some("detached".to_string());
+    }
+    rob.map(ToString::to_string)
+}
+
 async fn fetch_longhorn_volume_map(
     kc_path: &Path,
 ) -> BTreeMap<String, LonghornVolInfo> {
@@ -1235,11 +1342,12 @@ async fn fetch_longhorn_volume_map(
             .pointer("/spec/numberOfReplicas")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u8::try_from(v).ok());
-        let robustness = vol
-            .pointer("/status/robustness")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let robustness = normalize_longhorn_robustness(
+            vol.pointer("/status/robustness")
+                .and_then(serde_json::Value::as_str),
+            vol.pointer("/status/state")
+                .and_then(serde_json::Value::as_str),
+        );
         let attached_node = vol
             .pointer("/status/currentNodeID")
             .and_then(serde_json::Value::as_str)
@@ -1977,5 +2085,29 @@ mod tests {
         assert!(patch_n1
             .pointer("/spec/disks/default-disk/storageReserved")
             .is_none());
+    }
+
+    #[test]
+    fn normalize_longhorn_robustness_displays_detached_instead_of_unknown() {
+        assert_eq!(
+            normalize_longhorn_robustness(Some("unknown"), Some("detached")),
+            Some("detached".to_string())
+        );
+        assert_eq!(
+            normalize_longhorn_robustness(None, Some("detached")),
+            Some("detached".to_string())
+        );
+        assert_eq!(
+            normalize_longhorn_robustness(Some("faulted"), Some("detached")),
+            Some("faulted".to_string())
+        );
+        assert_eq!(
+            normalize_longhorn_robustness(Some("healthy"), Some("attached")),
+            Some("healthy".to_string())
+        );
+        assert_eq!(
+            normalize_longhorn_robustness(Some("degraded"), Some("attached")),
+            Some("degraded".to_string())
+        );
     }
 }
