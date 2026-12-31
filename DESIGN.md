@@ -260,14 +260,16 @@ legible at 1, 10, or 2,000 nodes:
   workloads without hand-editing Longhorn YAML.
 - **Longhorn V1 reconciliation and site confinement:** `ucloud-ctl` deploys
   pinned Longhorn (`v1.11.3`) via k3s's built-in `helm.cattle.io/v1`
-  `HelmChart`, tags Longhorn nodes (`site:<site>`) and disks
-  (`media:<media>`), sets per-node `storageReserved`, and pins each sited
+  `HelmChart`, tags Longhorn nodes (`site-<site>`) and disks
+  (`media-<media>`), sets per-node `storageReserved`, and pins each sited
   `StorageClass` with `volumeBindingMode: WaitForFirstConsumer`,
-  `nodeSelector: site:<site>`, and `allowedTopologies` (`ucloud.io/site`) so
+  `nodeSelector: site-<site>`, and optional `diskSelector: media-<media>` so
   synchronous replicas and rebuilds stay within a single site and never cross
-  high-latency WAN links. On 1-node pools, effective copies cap to `1` and
-  automatically promote both the `StorageClass` and existing volumes to `2`
-  copies once a second ready node joins.
+  high-latency WAN links (Kubernetes nodes also carry `ucloud.io/site` and
+  `ucloud.io/storage-root-media` labels for pod co-location). On 1-node
+  pools, effective copies cap to `1` and automatically promote both the
+  `StorageClass` and existing volumes to `2` copies once a second ready node
+  joins.
 
 ## Cryptographic posture and PKI hierarchy
 

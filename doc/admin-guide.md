@@ -189,6 +189,18 @@ only when overriding). To assign or change a site on an existing node:
 clu sudo clu node set-site worker-1 us
 ```
 
+### Pull join (NATted edge nodes or cloud-init VMs)
+
+Omit `--ssh` to emit `cloud-init.yaml`, `join.sh`, and `join-bundle.json`:
+
+```bash
+clu sudo clu node add pi-edge-1 --out-dir ./pi-edge-1
+```
+
+Each worker generates local WireGuard, P-384, and ML-KEM-1024 keys, joins
+`wg0` and `k3s-agent`, starts `clud.service`, and applies the cluster's SSH
+seal policy after `clud` is active.
+
 ## Storage pools (`clu df` and `clu storage`)
 
 Ulti-cloud exposes distributed block storage through a three-layer Linux
@@ -216,18 +228,6 @@ protecting OS daemons and `k3s`:
   clu storage pool delete fast
   clu sudo -k
   ```
-
-### Pull join (NATted edge nodes or cloud-init VMs)
-
-Omit `--ssh` to emit `cloud-init.yaml`, `join.sh`, and `join-bundle.json`:
-
-```bash
-clu sudo clu node add pi-edge-1 --out-dir ./pi-edge-1
-```
-
-Each worker generates local WireGuard, P-384, and ML-KEM-1024 keys, joins
-`wg0` and `k3s-agent`, starts `clud.service`, and applies the cluster's SSH
-seal policy after `clud` is active.
 
 ## Step 5: Enable HA mode and promote controllers
 

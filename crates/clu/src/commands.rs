@@ -1389,6 +1389,9 @@ pub struct NodeAddOpts {
 }
 
 pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+    if let Some(site) = opts.site.as_deref() {
+        ucloud_core::validate_site_name(site)?;
+    }
     let ctx = load_active_context(opts.org.as_deref())?;
     let wg_port = manifest_wg_port(&ctx.manifest);
     let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;

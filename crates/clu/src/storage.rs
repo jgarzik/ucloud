@@ -1,9 +1,11 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use ucloud_api::{
     CreateStoragePoolRequest, SetNodeSiteRequest, StorageDfResponse,
     StoragePoolMutationResponse, StoragePoolStatus, UpdateStoragePoolRequest,
 };
-use ucloud_core::{NodeRecord, StorageMediaFilter};
+use ucloud_core::{
+    validate_pool_name, validate_site_name, NodeRecord, StorageMediaFilter,
+};
 
 use crate::client::CluClient;
 use crate::commands::resolve_node_by_target;
@@ -88,7 +90,7 @@ fn print_pools_df(df: &StorageDfResponse, site_filter: Option<&str>) {
                 format_bytes_binary(p.usable_capacity_bytes),
                 format_bytes_binary(p.used_bytes),
                 format_bytes_binary(p.available_bytes),
-                format_use_pct(p.used_bytes, p.raw_capacity_bytes),
+                format_use_pct(p.used_bytes, p.usable_capacity_bytes),
                 class,
             ]
         })
@@ -96,6 +98,15 @@ fn print_pools_df(df: &StorageDfResponse, site_filter: Option<&str>) {
     if rows.is_empty() {
         println!("No matching storage pools.");
         return;
+    }
+    if let Some(site) = site_filter {
+        let has_site_pool = df.pools.iter().any(|p| p.pool.site == site);
+        if !has_site_pool {
+            println!(
+                "Note: no site-specific storage pools found for site `{site}` \
+                 (showing site-agnostic pools only)."
+            );
+        }
     }
     print_table(
         &[
@@ -222,8 +233,9 @@ fn print_volumes_df(df: &StorageDfResponse, site_filter: Option<&str>) {
 pub async fn cmd_storage_pool_list(
     org: Option<&str>,
     endpoint: Option<String>,
+    site_filter: Option<&str>,
 ) -> Result<()> {
-    cmd_storage_df(org, endpoint, false, false, None).await
+    cmd_storage_df(org, endpoint, false, false, site_filter).await
 }
 
 pub async fn cmd_storage_pool_show(
@@ -231,6 +243,7 @@ pub async fn cmd_storage_pool_show(
     endpoint: Option<String>,
     name: &str,
 ) -> Result<()> {
+    validate_pool_name(name)?;
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let p: StoragePoolStatus = client
@@ -261,8 +274,16 @@ pub async fn cmd_storage_pool_show(
         p.effective_replicas,
         format_bytes_binary(p.usable_capacity_bytes)
     );
-    println!("Used:           {}", format_bytes_binary(p.used_bytes));
-    println!("Available:      {}", format_bytes_binary(p.available_bytes));
+    println!(
+        "Used ({}x):      {}",
+        p.effective_replicas,
+        format_bytes_binary(p.used_bytes)
+    );
+    println!(
+        "Available ({}x): {}",
+        p.effective_replicas,
+        format_bytes_binary(p.available_bytes)
+    );
     println!("Volumes:        {}", p.volume_count);
     println!(
         "Managed:        {}",
@@ -284,6 +305,17 @@ pub async fn cmd_storage_pool_create(
     replicas: u8,
     set_default: bool,
 ) -> Result<()> {
+    validate_pool_name(&name)?;
+    if site == "*" {
+        if replicas != 1 {
+            bail!(
+                "site-agnostic pools (`--site '*'`) must use `--replicas 1` \
+                 to prevent cross-WAN synchronous replication"
+            );
+        }
+    } else {
+        validate_site_name(&site)?;
+    }
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let resp: StoragePoolMutationResponse = client
@@ -324,6 +356,13 @@ pub async fn cmd_storage_pool_update(
     replicas: Option<u8>,
     set_default: Option<bool>,
 ) -> Result<()> {
+    validate_pool_name(name)?;
+    if media.is_none() && replicas.is_none() && set_default.is_none() {
+        bail!(
+            "nothing to update: pass at least one of `--media`, `--replicas`, \
+             or `--default`"
+        );
+    }
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let resp: StoragePoolMutationResponse = client
@@ -359,6 +398,7 @@ pub async fn cmd_storage_pool_set_default(
     endpoint: Option<String>,
     name: &str,
 ) -> Result<()> {
+    validate_pool_name(name)?;
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let resp: StoragePoolMutationResponse = client
@@ -382,12 +422,24 @@ pub async fn cmd_storage_pool_delete(
     endpoint: Option<String>,
     name: &str,
 ) -> Result<()> {
+    validate_pool_name(name)?;
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
-    let _resp: serde_json::Value = client
+    let resp: serde_json::Value = client
         .delete_json(&format!("/v1/storage/pools/{name}"))
         .await?;
     println!("Deleted storage pool `{name}`.");
+    if resp.get("k8s_applied").and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        eprintln!(
+            "Warning: pool removed from Cluster 0, but deleting its \
+             Kubernetes StorageClass failed: {}",
+            resp.get("k8s_error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown error")
+        );
+    }
     Ok(())
 }
 
@@ -397,6 +449,7 @@ pub async fn cmd_node_set_site(
     target: &str,
     site: &str,
 ) -> Result<()> {
+    validate_site_name(site)?;
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;

@@ -19,6 +19,7 @@ deploy_cert_manager = true
 hostname = "node1"
 endpoint = "203.0.113.10"
 ssh_user = "ubuntu"
+site = "default"
 keep_breakglass_ssh = true
 delivery = "cloud-init"
 host_os = "ubuntu2404-lts"
@@ -50,7 +51,7 @@ max_concurrent_nodes = 1
 
 [storage]
 phase1_local_path = true
-distributed_block_engine = "longhorn"
+distributed_block_engine = "longhorn" # activates on 1-node clusters (1 -> 2 auto-promote)
 object_storage_engine = "garage"
 auto_enable_distributed_min_nodes = 2
 
@@ -80,7 +81,9 @@ Every node runs a persistent deny-by-default `nftables` ruleset
 ## CLI command summary
 
 Common aliases: `ls` works for every `list` command; `inspect` works for
-`node`/`user`/`context show`; `show` works for `manifest inspect`.
+`node`/`user`/`context`/`storage pool show`; `show` works for
+`manifest inspect`; `rm`/`remove` works for `storage pool delete`; `vol`
+works for `storage volumes`; `clu storage df` aliases `clu df`.
 
 | Domain | Commands |
 | --- | --- |

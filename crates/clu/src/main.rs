@@ -109,12 +109,12 @@ enum Command {
     /// Display cluster-wide storage pool, node filesystem, and volume usage (`df`).
     Df {
         /// Show per-node root filesystem capacity, reserve, and pool membership.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "volumes")]
         nodes: bool,
         /// Show Kubernetes PVCs and Longhorn replica health.
         #[arg(long)]
         volumes: bool,
-        /// Filter output to a specific site (e.g. `us`, `sgp`).
+        /// Filter output to a specific site (e.g. `us`, `eu`).
         #[arg(long)]
         site: Option<String>,
     },
@@ -815,7 +815,7 @@ impl From<CliStorageMedia> for ucloud_core::StorageMediaFilter {
 enum StorageCmd {
     /// Display cluster-wide storage pool, node, or volume usage (same as `clu df`).
     Df {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "volumes")]
         nodes: bool,
         #[arg(long)]
         volumes: bool,
@@ -839,37 +839,41 @@ enum StorageCmd {
 enum StoragePoolCmd {
     /// List declarative storage pools and honest capacity.
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// Filter output to a specific site (e.g. `us`, `eu`).
+        #[arg(long)]
+        site: Option<String>,
+    },
     /// Show detailed configuration and capacity for one storage pool.
     #[command(visible_alias = "inspect")]
     Show { name: String },
     /// Create a custom declarative storage pool (requires `clu sudo`).
     Create {
         name: String,
-        /// Target site name (e.g. `us`, `sgp`) or `*` (1-copy local only).
+        /// Target site name (e.g. `us`, `eu`) or `*` (1-copy local only).
         #[arg(long)]
         site: String,
         /// Media filter (`any`, `nvme`, `ssd`, `hdd`).
         #[arg(long, value_enum, default_value_t = CliStorageMedia::Any)]
         media: CliStorageMedia,
         /// Target replica count (1, 2, or 3).
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
         replicas: u8,
         /// Make this pool the cluster default StorageClass.
         #[arg(long = "default")]
         set_default: bool,
     },
-    /// Update a storage pool's media filter, replica count, or default flag.
+    /// Update a storage pool's media filter, replica count, or default flag (requires `clu sudo`).
     Update {
         name: String,
         #[arg(long, value_enum)]
         media: Option<CliStorageMedia>,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
         replicas: Option<u8>,
         #[arg(long = "default")]
         set_default: bool,
     },
-    /// Mark a storage pool as the cluster default StorageClass.
+    /// Mark a storage pool as the cluster default StorageClass (requires `clu sudo`).
     SetDefault { name: String },
     /// Delete a custom storage pool (requires `clu sudo`).
     #[command(visible_aliases = ["rm", "remove"])]
@@ -1544,8 +1548,9 @@ async fn dispatch_storage(
             .await
         }
         StorageCmd::Pool { action } => match action {
-            StoragePoolCmd::List => {
-                storage::cmd_storage_pool_list(org, endpoint).await
+            StoragePoolCmd::List { site } => {
+                storage::cmd_storage_pool_list(org, endpoint, site.as_deref())
+                    .await
             }
             StoragePoolCmd::Show { name } => {
                 storage::cmd_storage_pool_show(org, endpoint, &name).await

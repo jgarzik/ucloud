@@ -22,9 +22,9 @@ and automatic 1 -> 2 replica promotion.)*
 
 - Cluster-wide user workload commands in `clu` replicating single-server
   Linux ergonomics (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
-  `clu df`, `clu ulimit`, `clu service`), plus cluster-wide fair-share
-  queueing (Kueue `FairSharing`) and `PriorityClass` tiers for multi-user
-  batch and GPU contention.
+  `clu ulimit`, `clu service`), plus cluster-wide fair-share queueing (Kueue
+  `FairSharing`) and `PriorityClass` tiers for multi-user batch and GPU
+  contention.
 - Kubernetes `exec` credential plugin (`clu kube-credential`) so bare
   `kubectl` dynamically honors active per-terminal `clu sudo` leases without
   modifying `~/.kube/config`.

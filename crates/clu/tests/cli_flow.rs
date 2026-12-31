@@ -1489,7 +1489,7 @@ async fn clu_df_storage_pools_and_node_site_flows_work_end_to_end() {
     assert_ok(&df_nodes, "clu df --nodes");
     assert!(String::from_utf8_lossy(&df_nodes.stdout).contains("node1"));
 
-    // Standing user is denied creating a storage pool without `clu sudo`.
+    // Standing user is denied mutating storage pools or node site without `clu sudo`.
     let denied = run_clu(
         &admin_cfg,
         &[
@@ -1500,7 +1500,7 @@ async fn clu_df_storage_pools_and_node_site_flows_work_end_to_end() {
             "create",
             "fast",
             "--site",
-            "us",
+            "east",
             "--media",
             "nvme",
             "--replicas",
@@ -1508,34 +1508,72 @@ async fn clu_df_storage_pools_and_node_site_flows_work_end_to_end() {
         ],
     );
     assert!(!denied.status.success());
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_err.contains("403") && denied_err.contains("clu sudo"),
+        "expected 403 + clu sudo hint, got: {denied_err}"
+    );
 
-    // Elevated admin sets node1 site to `us` -> `us` auto-becomes default pool.
+    let denied_site = run_clu(
+        &admin_cfg,
+        &["--endpoint", &endpoint, "node", "set-site", "node1", "east"],
+    );
+    assert!(!denied_site.status.success());
+    let denied_site_err = String::from_utf8_lossy(&denied_site.stderr);
+    assert!(
+        denied_site_err.contains("403")
+            && denied_site_err.contains("clu sudo"),
+        "expected 403 + clu sudo hint, got: {denied_site_err}"
+    );
+
+    // Elevated admin sets node1 site to `east` -> `east` auto-becomes default pool.
     let set_site = run_clu_sudo(
         &admin_cfg,
         &endpoint,
-        &["node", "set-site", "node1", "us"],
+        &["node", "set-site", "node1", "east"],
     );
-    assert_ok(&set_site, "clu sudo clu node set-site node1 us");
-    assert!(
-        String::from_utf8_lossy(&set_site.stdout).contains("site set to `us`")
-    );
+    assert_ok(&set_site, "clu sudo clu node set-site node1 east");
+    assert!(String::from_utf8_lossy(&set_site.stdout)
+        .contains("site set to `east`"));
 
     let df1 = run_clu(&admin_cfg, &["--endpoint", &endpoint, "df"]);
     assert_ok(&df1, "clu df after set-site");
     let df1_txt = String::from_utf8_lossy(&df1.stdout);
-    assert!(df1_txt.contains("ucloud-us (default)"));
+    assert!(df1_txt.contains("ucloud-east (default)"));
 
-    // Elevated admin creates, shows, updates, and deletes a custom NVMe pool.
-    let create = run_clu_sudo(
+    let df_site = run_clu(
         &admin_cfg,
-        &endpoint,
+        &["--endpoint", &endpoint, "df", "--site", "east"],
+    );
+    assert_ok(&df_site, "clu df --site east");
+    assert!(String::from_utf8_lossy(&df_site.stdout).contains("ucloud-east"));
+
+    let df_vols =
+        run_clu(&admin_cfg, &["--endpoint", &endpoint, "df", "--volumes"]);
+    assert_ok(&df_vols, "clu df --volumes");
+    assert!(String::from_utf8_lossy(&df_vols.stdout)
+        .contains("No persistent volumes found."));
+
+    // Elevated admin creates, lists, shows, updates, promotes default, and deletes.
+    assert_storage_pool_crud_and_protections(&admin_cfg, &endpoint);
+
+    server.abort();
+}
+
+fn assert_storage_pool_crud_and_protections(
+    admin_cfg: &std::path::Path,
+    endpoint: &str,
+) {
+    let create = run_clu_sudo(
+        admin_cfg,
+        endpoint,
         &[
             "storage",
             "pool",
             "create",
             "fast",
             "--site",
-            "us",
+            "east",
             "--media",
             "nvme",
             "--replicas",
@@ -1546,31 +1584,73 @@ async fn clu_df_storage_pools_and_node_site_flows_work_end_to_end() {
     assert!(String::from_utf8_lossy(&create.stdout)
         .contains("StorageClass `ucloud-fast`"));
 
+    let pool_list = run_clu(
+        admin_cfg,
+        &["--endpoint", endpoint, "storage", "pool", "list"],
+    );
+    assert_ok(&pool_list, "clu storage pool list");
+    assert!(String::from_utf8_lossy(&pool_list.stdout).contains("ucloud-fast"));
+
     let show = run_clu(
-        &admin_cfg,
-        &["--endpoint", &endpoint, "storage", "pool", "show", "fast"],
+        admin_cfg,
+        &["--endpoint", endpoint, "storage", "pool", "show", "fast"],
     );
     assert_ok(&show, "clu storage pool show fast");
     assert!(
         String::from_utf8_lossy(&show.stdout).contains("Media:          nvme")
     );
 
+    // Empty `storage pool update` with no flags must fail client-side.
+    let empty_upd = run_clu_sudo(
+        admin_cfg,
+        endpoint,
+        &["storage", "pool", "update", "fast"],
+    );
+    assert!(!empty_upd.status.success());
+
     let upd = run_clu_sudo(
-        &admin_cfg,
-        &endpoint,
+        admin_cfg,
+        endpoint,
         &["storage", "pool", "update", "fast", "--replicas", "3"],
     );
     assert_ok(&upd, "clu storage pool update fast");
     assert!(String::from_utf8_lossy(&upd.stdout).contains("replicas=3"));
 
+    // Promote `fast` to default, verify protected deletes fail, then restore `east`.
+    let set_def = run_clu_sudo(
+        admin_cfg,
+        endpoint,
+        &["storage", "pool", "set-default", "fast"],
+    );
+    assert_ok(&set_def, "clu storage pool set-default fast");
+    assert!(String::from_utf8_lossy(&set_def.stdout)
+        .contains("Default storage pool set to `fast`"));
+
+    for protected in ["fast", "scratch", "east"] {
+        let res = run_clu_sudo(
+            admin_cfg,
+            endpoint,
+            &["storage", "pool", "delete", protected],
+        );
+        assert!(
+            !res.status.success(),
+            "deleting protected pool `{protected}` should fail"
+        );
+    }
+
+    let restore_def = run_clu_sudo(
+        admin_cfg,
+        endpoint,
+        &["storage", "pool", "set-default", "east"],
+    );
+    assert_ok(&restore_def, "clu storage pool set-default east");
+
     let del = run_clu_sudo(
-        &admin_cfg,
-        &endpoint,
+        admin_cfg,
+        endpoint,
         &["storage", "pool", "delete", "fast"],
     );
     assert_ok(&del, "clu storage pool delete fast");
     assert!(String::from_utf8_lossy(&del.stdout)
         .contains("Deleted storage pool `fast`"));
-
-    server.abort();
 }
