@@ -1,5 +1,5 @@
-//! Zero-SSH cluster upgrade CLI commands (`clu cluster upgrade`), built-in
-//! pinned `k3s`/`etcd` SHA-256 catalog, and GitHub Release `.deb` resolver.
+//! Zero-SSH cluster upgrade CLI commands (`clu upgrade` / `clu cluster upgrade`),
+//! single-command full-BOM convergence, and GitHub Release `.deb` resolver.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,11 +9,13 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ucloud_api::{
-    ClusterUpgradePlan, CreateUpgradePlanRequest,
+    ClusterBomResponse, ClusterUpgradePlan, CreateUpgradePlanRequest,
     StageUpgradeArtifactResponse, UpgradeArchArtifact, UpgradeArtifactSource,
     UpgradeComponent, UpgradePlanState, UpgradeStatusResponse, UpgradeTarget,
 };
-use ucloud_core::platform_bom::platform_bom;
+use ucloud_core::platform_bom::{
+    parse_semver_triple, platform_bom, PlatformBomSummary,
+};
 
 use crate::client::CluClient;
 use crate::context::load_active_context;
@@ -23,6 +25,8 @@ use crate::format::print_table;
 struct ReleaseManifest {
     version: String,
     artifacts: Vec<ReleaseArtifactEntry>,
+    #[serde(default)]
+    platform_bom: Option<PlatformBomSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,9 +37,16 @@ struct ReleaseArtifactEntry {
     sha256: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GithubLatestRelease {
+    tag_name: String,
+}
+
 pub struct ClusterUpgradeOpts {
     pub org: Option<String>,
     pub endpoint: Option<String>,
+    pub check: bool,
+    pub ucloud_only: bool,
     pub version: Option<String>,
     pub repo: Option<String>,
     pub debs: Vec<PathBuf>,
@@ -50,16 +61,183 @@ pub struct ClusterUpgradeOpts {
     pub skip_provenance: bool,
 }
 
+/// Read-only `clu upgrade --check` preview (like `apt list --upgradable`).
+async fn cmd_cluster_upgrade_check(
+    client: &CluClient,
+    opts: &ClusterUpgradeOpts,
+) -> Result<()> {
+    let bom_opt: Option<ClusterBomResponse> =
+        client.get_json("/v1/upgrades/bom").await.ok();
+    let repo = resolve_release_repo(
+        opts.repo.as_deref(),
+        bom_opt.as_ref().map(|b| b.default_release_repo.as_str()),
+    );
+
+    let (target_tag, upstream_manifest) = match &opts.version {
+        Some(v) => {
+            let tag = normalize_release_tag(v);
+            let m = fetch_release_manifest_unchecked(&repo, &tag).ok();
+            (Some(tag), m)
+        }
+        None => match resolve_latest_github_release_tag(&repo) {
+            Ok(tag) => {
+                let m = fetch_release_manifest_unchecked(&repo, &tag).ok();
+                (Some(tag), m)
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not query latest GitHub release from \
+                     {repo}: {err}"
+                );
+                (None, None)
+            }
+        },
+    };
+
+    if let Some(tag) = &target_tag {
+        print_local_cli_version_hint(tag);
+    }
+
+    let fallback_bom = platform_bom().summary(env!("CARGO_PKG_VERSION"));
+    let target_bom = upstream_manifest
+        .as_ref()
+        .and_then(|m| m.platform_bom.as_ref())
+        .or_else(|| bom_opt.as_ref().map(|b| &b.target_bom))
+        .unwrap_or(&fallback_bom);
+    let target_ucloud = upstream_manifest
+        .as_ref()
+        .map(|m| m.version.as_str())
+        .or_else(|| target_tag.as_deref().map(|t| t.trim_start_matches('v')))
+        .unwrap_or(target_bom.ucloud_version.as_str());
+
+    let Some(bom) = bom_opt.as_ref() else {
+        println!("Target upstream release: v{target_ucloud} (from {repo})");
+        println!(
+            "Note: controller is running a pre-0.2.2 release without \
+             `/v1/upgrades/bom`; run `clu sudo clu upgrade` to upgrade \
+             ucloud-node and converge the platform stack automatically."
+        );
+        return Ok(());
+    };
+
+    render_upgrade_check_table(&repo, bom, target_ucloud, target_bom);
+    Ok(())
+}
+
+fn render_upgrade_check_table(
+    repo: &str,
+    bom: &ClusterBomResponse,
+    target_ucloud: &str,
+    target_bom: &PlatformBomSummary,
+) {
+    let fmt_list = |v: &[String]| {
+        if v.is_empty() {
+            "unknown".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    let ucloud_needs = !bom.current_ucloud_versions.is_empty()
+        && bom
+            .current_ucloud_versions
+            .iter()
+            .any(|v| v != target_ucloud);
+    let k3s_notes = if bom.k3s_steps_remaining.is_empty() {
+        "up to date".to_string()
+    } else {
+        format!(
+            "{} automatic minor step(s): {}",
+            bom.k3s_steps_remaining.len(),
+            bom.k3s_steps_remaining.join(" -> ")
+        )
+    };
+    let rows = vec![
+        vec![
+            "ucloud-node".to_string(),
+            fmt_list(&bom.current_ucloud_versions),
+            target_ucloud.to_string(),
+            if ucloud_needs {
+                format!("{} node(s)", bom.active_node_count)
+            } else {
+                "up to date".to_string()
+            },
+        ],
+        vec![
+            "ucloud-etcd".to_string(),
+            fmt_list(&bom.current_etcd_versions),
+            target_bom.etcd_version.clone(),
+            format!("{} controller(s), no drain", bom.active_controller_count),
+        ],
+        vec![
+            "k3s".to_string(),
+            fmt_list(&bom.current_k3s_versions),
+            target_bom.k3s_version.clone(),
+            k3s_notes,
+        ],
+        vec![
+            "cert-manager".to_string(),
+            bom.current_cert_manager_version
+                .clone()
+                .unwrap_or_else(|| "not installed".to_string()),
+            target_bom.cert_manager_version.clone(),
+            "auto-reconciled when k3s >= 1.34".to_string(),
+        ],
+        vec![
+            "longhorn".to_string(),
+            bom.current_longhorn_version
+                .clone()
+                .unwrap_or_else(|| "not installed".to_string()),
+            format!("v{}", target_bom.longhorn_version),
+            "auto-stepped (1.12 -> 1.13 when k3s >= 1.34)".to_string(),
+        ],
+    ];
+    println!("Cluster upgrade check (release source: {repo}):");
+    print_table(&["COMPONENT", "CURRENT", "TARGET", "NOTES"], &rows);
+    if !ucloud_needs && bom.platform_converged {
+        println!("\nCluster is already up to date (v{target_ucloud}).");
+    } else {
+        println!(
+            "\nRun `clu sudo clu upgrade` to apply all pending phases \
+             automatically."
+        );
+    }
+}
+
 pub async fn cmd_cluster_upgrade(opts: ClusterUpgradeOpts) -> Result<()> {
     let ctx = load_active_context(opts.org.as_deref())?;
-    let client = CluClient::connect(ctx, opts.endpoint).await?;
+    let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;
 
+    if opts.check {
+        return cmd_cluster_upgrade_check(&client, &opts).await;
+    }
+
+    let explicit_components =
+        opts.k3s_version.is_some() || opts.etcd_version.is_some();
+    let explicit_deb_or_ver = !opts.debs.is_empty() || opts.version.is_some();
+
+    // Explicit low-level override mode (`--k3s-version`, `--etcd-version`,
+    // `--deb`, or `--version`).
+    if explicit_components || explicit_deb_or_ver {
+        return run_explicit_upgrade(&client, &opts).await;
+    }
+
+    // Default lights-out mode: `clu sudo clu upgrade` resolves the latest
+    // GitHub Release and converges ucloud-node + full Platform BOM durably!
+    run_lights_out_upgrade(&client, &opts).await
+}
+
+async fn run_explicit_upgrade(
+    client: &CluClient,
+    opts: &ClusterUpgradeOpts,
+) -> Result<()> {
     let mut targets = Vec::new();
     if !opts.debs.is_empty() {
-        targets.push(stage_local_deb_target(&client, &opts.debs).await?);
+        targets.push(stage_local_deb_target(client, &opts.debs).await?);
     } else if let Some(ver) = &opts.version {
+        let tag = normalize_release_tag(ver);
+        print_local_cli_version_hint(&tag);
         targets.push(resolve_github_release_deb_target(
-            ver,
+            &tag,
             opts.repo.as_deref(),
             opts.skip_provenance,
         )?);
@@ -81,13 +259,14 @@ pub async fn cmd_cluster_upgrade(opts: ClusterUpgradeOpts) -> Result<()> {
         )?);
     }
 
-    if targets.is_empty() {
-        bail!(
-            "specify at least one upgrade target: `--version <vX.Y.Z>`, \
-             `--deb <ucloud-node.deb>`, `--k3s-version <ver>`, or \
-             `--etcd-version <ver>`"
-        );
-    }
+    let explicit_components =
+        opts.k3s_version.is_some() || opts.etcd_version.is_some();
+    let converge_platform = !explicit_components && !opts.ucloud_only;
+    let legacy_ctrl = converge_platform
+        && client
+            .get_json::<ClusterBomResponse>("/v1/upgrades/bom")
+            .await
+            .is_err();
 
     let plan: ClusterUpgradePlan = client
         .post_json(
@@ -95,25 +274,157 @@ pub async fn cmd_cluster_upgrade(opts: ClusterUpgradeOpts) -> Result<()> {
             &CreateUpgradePlanRequest {
                 targets,
                 drain_nodes: opts.drain,
-                converge_platform: false,
+                converge_platform: converge_platform && !legacy_ctrl,
             },
         )
         .await?;
 
+    submit_and_watch_plan(client, &plan, opts, legacy_ctrl).await
+}
+
+async fn run_lights_out_upgrade(
+    client: &CluClient,
+    opts: &ClusterUpgradeOpts,
+) -> Result<()> {
+    let bom_opt: Option<ClusterBomResponse> =
+        client.get_json("/v1/upgrades/bom").await.ok();
+    let repo = resolve_release_repo(
+        opts.repo.as_deref(),
+        bom_opt.as_ref().map(|b| b.default_release_repo.as_str()),
+    );
+
+    let latest_tag = resolve_latest_github_release_tag(&repo)?;
+    let latest_ver = latest_tag.trim_start_matches('v').to_string();
+    print_local_cli_version_hint(&latest_tag);
+
+    let legacy_ctrl = bom_opt.is_none();
+    let ucloud_already_current = bom_opt.as_ref().is_some_and(|b| {
+        !b.current_ucloud_versions.is_empty()
+            && b.current_ucloud_versions
+                .iter()
+                .all(|v| v == latest_ver.as_str())
+    });
+
+    if ucloud_already_current {
+        if opts.ucloud_only
+            || bom_opt.as_ref().is_some_and(|b| b.platform_converged)
+        {
+            println!("Cluster is already up to date ({latest_tag}).");
+            return Ok(());
+        }
+        let plan: ClusterUpgradePlan = client
+            .post_json(
+                "/v1/upgrades/plan",
+                &CreateUpgradePlanRequest {
+                    targets: Vec::new(),
+                    drain_nodes: opts.drain,
+                    converge_platform: true,
+                },
+            )
+            .await?;
+        if plan.state == UpgradePlanState::Completed && plan.nodes.is_empty() {
+            println!("Cluster is already up to date ({latest_tag}).");
+            return Ok(());
+        }
+        return submit_and_watch_plan(client, &plan, opts, false).await;
+    }
+
+    let deb_target = resolve_github_release_deb_target(
+        &latest_tag,
+        Some(&repo),
+        opts.skip_provenance,
+    )?;
+    let plan: ClusterUpgradePlan = client
+        .post_json(
+            "/v1/upgrades/plan",
+            &CreateUpgradePlanRequest {
+                targets: vec![deb_target],
+                drain_nodes: opts.drain,
+                converge_platform: !opts.ucloud_only && !legacy_ctrl,
+            },
+        )
+        .await?;
+
+    submit_and_watch_plan(
+        client,
+        &plan,
+        opts,
+        legacy_ctrl && !opts.ucloud_only,
+    )
+    .await
+}
+
+async fn submit_and_watch_plan(
+    client: &CluClient,
+    plan: &ClusterUpgradePlan,
+    opts: &ClusterUpgradeOpts,
+    handoff_after_legacy_phase1: bool,
+) -> Result<()> {
     println!(
         "Started zero-SSH rolling upgrade plan `{}` ({} nodes, drain={}):",
         plan.plan_id,
         plan.nodes.len(),
         plan.drain_nodes
     );
-    print_upgrade_plan(&plan);
+    print_upgrade_plan(plan);
+
+    if plan.converge_platform {
+        println!(
+            "Safe to disconnect: the cluster executes all phases durably in \
+             the background (check anytime with `clu upgrade status`)."
+        );
+    }
 
     if opts.no_wait {
-        println!("Monitor progress with `clu cluster upgrade status`.");
+        if handoff_after_legacy_phase1 {
+            println!(
+                "Note: controller is upgrading from a pre-0.2.2 release; \
+                 run `clu sudo clu upgrade` once phase 1 finishes to converge \
+                 remaining platform components."
+            );
+        } else {
+            println!("Monitor progress with `clu upgrade status`.");
+        }
         return Ok(());
     }
 
-    watch_upgrade_until_terminal(&client, &plan.plan_id).await
+    watch_upgrade_until_terminal(client, &plan.plan_id).await?;
+
+    // One-time bridge when upgrading a pre-0.2.2 controller: Phase 1 just
+    // installed ucloud-ctl >= 0.2.2, so now hand off durable multi-phase
+    // platform convergence (`etcd` + `k3s` hops + add-on gates) to it!
+    if handoff_after_legacy_phase1 {
+        println!(
+            "\nPhase 1 (`ucloud-node`) complete; handing off remaining \
+             platform convergence (`etcd`, `k3s`, `cert-manager`, `Longhorn`) \
+             to the upgraded controller..."
+        );
+        let follow_up: ClusterUpgradePlan = client
+            .post_json(
+                "/v1/upgrades/plan",
+                &CreateUpgradePlanRequest {
+                    targets: Vec::new(),
+                    drain_nodes: opts.drain,
+                    converge_platform: true,
+                },
+            )
+            .await?;
+        if follow_up.state == UpgradePlanState::Completed
+            && follow_up.nodes.is_empty()
+        {
+            println!("Cluster platform is already converged.");
+            return Ok(());
+        }
+        print_upgrade_plan(&follow_up);
+        println!(
+            "Safe to disconnect: the cluster executes all remaining phases \
+             durably in the background (check anytime with \
+             `clu upgrade status`)."
+        );
+        watch_upgrade_until_terminal(client, &follow_up.plan_id).await?;
+    }
+
+    Ok(())
 }
 
 pub async fn cmd_cluster_upgrade_status(
@@ -217,26 +528,71 @@ async fn watch_upgrade_until_terminal(
 }
 
 fn summarize_phases(plan: &ClusterUpgradePlan) -> String {
-    plan.nodes
+    let prefix = if plan.total_phases > 1 {
+        let label = plan.phase_label.as_deref().unwrap_or("");
+        format!(
+            "[phase {}/{} {label}] ",
+            plan.phase_index, plan.total_phases
+        )
+    } else {
+        String::new()
+    };
+    if plan.state == UpgradePlanState::WaitingAddons {
+        let why = plan
+            .addon_wait_reason
+            .as_deref()
+            .unwrap_or("waiting for add-ons");
+        return format!("{prefix}waiting-addons: {why}");
+    }
+    let nodes = plan
+        .nodes
         .iter()
         .map(|n| format!("{}={}", n.hostname, n.phase))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    format!("{prefix}{nodes}")
 }
 
 fn print_upgrade_plan(plan: &ClusterUpgradePlan) {
-    let targets_s = plan
-        .targets
-        .iter()
-        .map(|t| format!("{}@{}", t.component, t.version))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let targets_s = if plan.targets.is_empty() {
+        plan.phase_label
+            .clone()
+            .unwrap_or_else(|| "(none)".to_string())
+    } else {
+        plan.targets
+            .iter()
+            .map(|t| format!("{}@{}", t.component, t.version))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     println!("  Plan ID:  {}", plan.plan_id);
     println!("  State:    {}", plan.state);
+    if plan.total_phases > 1 {
+        let label = plan.phase_label.as_deref().unwrap_or("-");
+        println!(
+            "  Phase:    {}/{} ({label})",
+            plan.phase_index, plan.total_phases
+        );
+    }
     println!("  Targets:  {targets_s}");
     println!("  By:       {}", plan.created_by);
+    if let Some(wait) = &plan.addon_wait_reason {
+        println!("  Waiting:  {wait}");
+    }
+    if !plan.pending_phases.is_empty() {
+        let queued = plan
+            .pending_phases
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        println!("  Queued:   {queued}");
+    }
     if let Some(reason) = &plan.pause_reason {
         println!("  Reason:   {reason}");
+    }
+    if plan.nodes.is_empty() {
+        return;
     }
     let rows: Vec<Vec<String>> = plan
         .nodes
@@ -380,24 +736,74 @@ fn parse_deb_filename(path: &Path) -> Result<(String, String, String)> {
     ))
 }
 
-fn resolve_release_repo(explicit: Option<&str>) -> Result<String> {
-    if let Some(r) = explicit {
-        return Ok(r.trim().to_string());
+fn normalize_release_tag(version: &str) -> String {
+    let trimmed = version.trim();
+    if trimmed.starts_with('v') {
+        trimmed.to_string()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn print_local_cli_version_hint(target_tag: &str) {
+    let local = env!("CARGO_PKG_VERSION");
+    if let (Some(loc), Some(tgt)) =
+        (parse_semver_triple(local), parse_semver_triple(target_tag))
+    {
+        if loc < tgt {
+            println!(
+                "Note: local `clu` CLI is v{local}; upstream release \
+                 {target_tag} is available."
+            );
+        }
+    }
+}
+
+fn resolve_release_repo(
+    explicit: Option<&str>,
+    server_default: Option<&str>,
+) -> String {
+    if let Some(r) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return r.to_string();
     }
     if let Ok(r) = std::env::var("UCLOUD_RELEASE_REPO") {
         if !r.trim().is_empty() {
-            return Ok(r.trim().to_string());
+            return r.trim().to_string();
         }
     }
     if let Some(r) = option_env!("UCLOUD_RELEASE_REPO") {
         if !r.trim().is_empty() {
-            return Ok(r.trim().to_string());
+            return r.trim().to_string();
         }
     }
-    bail!(
-        "GitHub release repository not specified; pass `--repo <owner/repo>` \
-         or set `UCLOUD_RELEASE_REPO`"
-    )
+    if let Some(r) = server_default.map(str::trim).filter(|s| !s.is_empty()) {
+        return r.to_string();
+    }
+    platform_bom().default_release_repo.clone()
+}
+
+fn resolve_latest_github_release_tag(repo: &str) -> Result<String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let raw = curl_fetch_text(&url)
+        .with_context(|| format!("fetching latest release from {url}"))?;
+    let parsed: GithubLatestRelease = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing GitHub release JSON from {url}"))?;
+    if parsed.tag_name.trim().is_empty() {
+        bail!("GitHub release metadata from {url} returned an empty tag_name");
+    }
+    Ok(parsed.tag_name.trim().to_string())
+}
+
+fn fetch_release_manifest_unchecked(
+    repo: &str,
+    tag: &str,
+) -> Result<ReleaseManifest> {
+    let manifest_url = format!(
+        "https://github.com/{repo}/releases/download/{tag}/release-manifest.json"
+    );
+    let raw = curl_fetch_text(&manifest_url)
+        .with_context(|| format!("fetching {manifest_url}"))?;
+    serde_json::from_str(&raw).context("parsing release-manifest.json")
 }
 
 fn resolve_github_release_deb_target(
@@ -405,12 +811,8 @@ fn resolve_github_release_deb_target(
     repo_opt: Option<&str>,
     skip_provenance: bool,
 ) -> Result<UpgradeTarget> {
-    let repo = resolve_release_repo(repo_opt)?;
-    let tag = if version.starts_with('v') {
-        version.to_string()
-    } else {
-        format!("v{version}")
-    };
+    let repo = resolve_release_repo(repo_opt, None);
+    let tag = normalize_release_tag(version);
     let manifest_url = format!(
         "https://github.com/{repo}/releases/download/{tag}/release-manifest.json"
     );
@@ -736,5 +1138,45 @@ mod tests {
             &traversal
         )
         .is_err());
+    }
+
+    #[test]
+    fn resolves_default_release_repo_and_formats_multi_phase_progress() {
+        assert_eq!(normalize_release_tag("0.2.2"), "v0.2.2");
+        assert_eq!(normalize_release_tag("v0.2.2"), "v0.2.2");
+        assert_eq!(
+            resolve_release_repo(Some("custom/ucloud"), Some("srv/ucloud")),
+            "custom/ucloud"
+        );
+        assert_eq!(
+            resolve_release_repo(None, Some("srv/ucloud")),
+            "srv/ucloud"
+        );
+        assert_eq!(resolve_release_repo(None, None), "jgarzik/ucloud");
+
+        let plan = ClusterUpgradePlan {
+            plan_id: "upg_test".into(),
+            state: UpgradePlanState::WaitingAddons,
+            targets: Vec::new(),
+            created_by: "alice".into(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            nodes: Vec::new(),
+            pause_reason: None,
+            drain_nodes: false,
+            converge_platform: true,
+            phase_index: 3,
+            total_phases: 6,
+            phase_label: Some("k3s v1.34.13+k3s1".into()),
+            pending_phases: Vec::new(),
+            addon_wait_started_at: Some(chrono::Utc::now()),
+            addon_wait_reason: Some(
+                "cert-manager v1.17.1 -> v1.22.0 upgrade pending".into(),
+            ),
+        };
+        let summary = summarize_phases(&plan);
+        assert!(summary.contains("[phase 3/6 k3s v1.34.13+k3s1]"));
+        assert!(summary.contains("waiting-addons:"));
+        assert!(summary.contains("cert-manager"));
     }
 }

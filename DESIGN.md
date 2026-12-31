@@ -544,20 +544,22 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   `boot_id` on heartbeats; `ucloud-ctl` enforces maintenance windows,
   concurrency limits, HA controller quorum gates, `kubectl drain`, post-boot
   `boot_id` verification, and a 15-minute circuit breaker.
-- **Packaging and zero-SSH rolling software upgrades (`clu cluster upgrade`):**
-  Ulti-cloud builds standard Debian FHS `.deb` packages (`ucloud-node` bundling
+- **Packaging and lights-out zero-SSH upgrades (`clu upgrade`):** Ulti-cloud
+  builds standard Debian FHS `.deb` packages (`ucloud-node` bundling
   `/usr/bin/clud` and `/usr/bin/ucloud-ctl`, plus `ucloud-cli` for
   `/usr/bin/clu`) on `amd64` and `arm64` in GitHub Actions with Keyless
-  Sigstore OIDC build provenance attestations (zero stored signing keys).
-  `ucloud-node` is held out of blind `unattended-upgrades`. An elevated
-  human `org-admin` runs `clu sudo clu cluster upgrade` (`--version`,
-  `--deb`, `--k3s-version`, or `--etcd-version`): `ucloud-ctl` stages local
-  `.deb` blobs content-addressed on controller disk (never in etcd), executes
-  strictly controllers-first (with HA quorum checks and local controller
-  last) followed by workers over existing `wg0` mTLS heartbeats while
-  `TCP 22` remains sealed, and `clud` runs pre-restart smoke checks,
-  `/v1/health` verification, and a post-restart heartbeat watchdog that
-  automatically rolls back and trips the cluster circuit breaker on any
+  Sigstore OIDC build provenance attestations (zero stored signing keys) and
+  embeds a single-source Platform BOM (`crates/ucloud-core/platform-bom.json`,
+  mirrored into `release-manifest.json`). `ucloud-node` is held out of blind
+  `unattended-upgrades`. An elevated human `org-admin` runs a single command
+  (`clu sudo clu upgrade`, or `clu upgrade --check` read-only): `ucloud-ctl`
+  executes a durable multi-phase state machine in `ucloud-etcd` (`ucloud-node`
+  controllers-first then workers -> `ucloud-etcd` controllers-only without pod
+  drain -> automatic one-minor-at-a-time `k3s` stepping with `WaitingAddons`
+  convergence gates for `cert-manager` and `Longhorn`) over existing `wg0`
+  mTLS heartbeats while `TCP 22` remains sealed. `clud` runs pre-restart smoke
+  checks, `/v1/health` verification, and a post-restart heartbeat watchdog
+  that automatically rolls back and trips the cluster circuit breaker on any
   failure.
 
 ## Core security invariants
