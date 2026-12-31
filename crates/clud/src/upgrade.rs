@@ -24,20 +24,28 @@ use crate::os::{
     deb_arch, run_cmd, write_bytes_mode, write_file_mode, OsDriver,
 };
 
-const PENDING_UPGRADE_FILE: &str = "upgrade-pending.json";
+pub(crate) const PENDING_UPGRADE_FILE: &str = "upgrade-pending.json";
 const ROLLBACK_REPORT_FILE: &str = "upgrade-rollback-report.json";
-const BACKUP_DIR_NAME: &str = "upgrade-backup";
+pub(crate) const BACKUP_DIR_NAME: &str = "upgrade-backup";
+const CURRENT_DEB_CACHE_FILE: &str = "ucloud-node.current.deb";
+const PREV_DEB_BACKUP_FILE: &str = "ucloud-node.prev.deb";
+const NEW_DEB_STAGED_FILE: &str = "ucloud-node.new.deb";
 const MAX_POST_RESTART_HB_FAILURES: u32 = 5;
 
 /// Persisted across `systemctl restart clud` so the newly started `clud`
 /// binary either commits the upgrade on its first healthy heartbeat or rolls
-/// back to the saved previous binary on repeated heartbeat failure.
+/// back to the saved previous `.deb`/binary on repeated heartbeat failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingCludUpgrade {
     pub plan_id: String,
     pub applied_versions: BTreeMap<String, String>,
     pub consecutive_hb_failures: u32,
     pub is_controller: bool,
+    /// When `true`, commit/rollback reports route to
+    /// `POST /v1/nodes/{node_id}/distro/result` instead of legacy
+    /// `/upgrade/result`.
+    #[serde(default)]
+    pub is_distro_tx: bool,
 }
 
 /// Persisted when the post-restart watchdog rolls back `clud`, so the restored
@@ -46,6 +54,8 @@ pub struct PendingCludUpgrade {
 pub struct PendingRollbackReport {
     pub plan_id: String,
     pub error: String,
+    #[serde(default)]
+    pub is_distro_tx: bool,
 }
 
 /// Outcome returned to the daemon loop after processing a heartbeat upgrade
@@ -80,8 +90,16 @@ pub fn load_rollback_report(
 }
 
 pub fn clear_pending_upgrade(state_dir: &Path) {
+    let backup_dir = state_dir.join(BACKUP_DIR_NAME);
+    let staged_deb = backup_dir.join(NEW_DEB_STAGED_FILE);
+    if staged_deb.is_file() {
+        let _ = std::fs::rename(
+            &staged_deb,
+            state_dir.join(CURRENT_DEB_CACHE_FILE),
+        );
+    }
     let _ = std::fs::remove_file(state_dir.join(PENDING_UPGRADE_FILE));
-    let _ = std::fs::remove_dir_all(state_dir.join(BACKUP_DIR_NAME));
+    let _ = std::fs::remove_dir_all(&backup_dir);
 }
 
 pub fn clear_rollback_report(state_dir: &Path) {
@@ -128,6 +146,7 @@ pub fn record_pending_upgrade_hb_failure(
              automatically rolled back",
             pending.consecutive_hb_failures
         ),
+        is_distro_tx: pending.is_distro_tx,
     };
     let _ = write_file_mode(
         &state_dir.join(ROLLBACK_REPORT_FILE),
@@ -158,6 +177,18 @@ pub async fn post_upgrade_result(
         let url = format!("{ep}/v1/nodes/{node_id}/upgrade/result");
         match client.post(&url).json(req).send().await {
             Ok(r) if r.status().is_success() => return true,
+            Ok(r)
+                if r.status() == reqwest::StatusCode::NOT_FOUND
+                    || r.status() == reqwest::StatusCode::CONFLICT =>
+            {
+                warn!(
+                    url = %url,
+                    status = %r.status(),
+                    "upgrade result rejected as stale/absent; clearing local \
+                     pending marker"
+                );
+                return true;
+            }
             Ok(r) => {
                 warn!(
                     url = %url,
@@ -245,51 +276,73 @@ pub async fn execute_upgrade_directive(
     }
 
     if let Some(target) = deb_target {
-        let art = select_arch_artifact(target, arch)?;
-        let bytes = fetch_verified_artifact(ep, manifest, state_dir, art)
-            .await
-            .map_err(|e| UpgradeFailure {
-                message: format!(
-                    "downloading ucloud-node {}: {e}",
-                    target.version
-                ),
-                rolled_back: false,
-            })?;
-        apply_ucloud_node_deb_upgrade(
-            &directive.plan_id,
-            &bytes,
-            &backup_dir,
+        return apply_legacy_deb_target(
+            ep,
             manifest,
+            state_dir,
             state,
-        )
-        .await?;
-        applied_versions
-            .insert("ucloud-node".to_string(), target.version.clone());
-        let pending = PendingCludUpgrade {
-            plan_id: directive.plan_id.clone(),
+            &directive.plan_id,
+            target,
+            arch,
+            &backup_dir,
             applied_versions,
-            consecutive_hb_failures: 0,
-            is_controller: state.role == NodeRole::Controller,
-        };
-        if let Err(err) = write_file_mode(
-            &state_dir.join(PENDING_UPGRADE_FILE),
-            &serde_json::to_string_pretty(&pending).unwrap_or_default(),
-            0o600,
-        ) {
-            let _ = restore_ucloud_binaries_from_backup(
-                &backup_dir,
-                state.role == NodeRole::Controller,
-            );
-            return Err(UpgradeFailure {
-                message: format!("writing upgrade-pending.json: {err}"),
-                rolled_back: true,
-            });
-        }
-        return Ok(UpgradeApplyOutcome::RestartCludForCommit);
+        )
+        .await;
     }
 
     let _ = std::fs::remove_dir_all(&backup_dir);
     Ok(UpgradeApplyOutcome::Completed(applied_versions))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_legacy_deb_target(
+    ep: &str,
+    manifest: &GlobalManifest,
+    state_dir: &Path,
+    state: &NodeStateFile,
+    plan_id: &str,
+    target: &UpgradeTarget,
+    arch: &str,
+    backup_dir: &Path,
+    mut applied_versions: BTreeMap<String, String>,
+) -> std::result::Result<UpgradeApplyOutcome, UpgradeFailure> {
+    let art = select_arch_artifact(target, arch)?;
+    let bytes = fetch_verified_artifact(ep, manifest, state_dir, art)
+        .await
+        .map_err(|e| UpgradeFailure {
+            message: format!(
+                "downloading ucloud-node {}: {e}",
+                target.version
+            ),
+            rolled_back: false,
+        })?;
+    apply_ucloud_node_deb_upgrade(
+        plan_id, &bytes, backup_dir, manifest, state,
+    )
+    .await?;
+    applied_versions.insert("ucloud-node".to_string(), target.version.clone());
+    let pending = PendingCludUpgrade {
+        plan_id: plan_id.to_string(),
+        applied_versions,
+        consecutive_hb_failures: 0,
+        is_controller: state.role == NodeRole::Controller,
+        is_distro_tx: false,
+    };
+    if let Err(err) = write_file_mode(
+        &state_dir.join(PENDING_UPGRADE_FILE),
+        &serde_json::to_string_pretty(&pending).unwrap_or_default(),
+        0o600,
+    ) {
+        let _ = restore_ucloud_binaries_from_backup(
+            backup_dir,
+            state.role == NodeRole::Controller,
+        );
+        return Err(UpgradeFailure {
+            message: format!("writing upgrade-pending.json: {err}"),
+            rolled_back: true,
+        });
+    }
+    Ok(UpgradeApplyOutcome::RestartCludForCommit)
 }
 
 fn select_arch_artifact<'a>(
@@ -391,7 +444,7 @@ pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
-async fn apply_ucloud_node_deb_upgrade(
+pub(crate) async fn apply_ucloud_node_deb_upgrade(
     plan_id: &str,
     deb_bytes: &[u8],
     backup_dir: &Path,
@@ -420,6 +473,14 @@ async fn apply_ucloud_node_deb_upgrade(
     }
 
     let install_res = install_deb_with_lock_retry(&deb_path);
+    if install_res.is_ok() {
+        // Retain staged .deb until commit so future rollbacks restore dpkg DB.
+        let _ = write_bytes_mode(
+            &backup_dir.join(NEW_DEB_STAGED_FILE),
+            deb_bytes,
+            0o600,
+        );
+    }
     let _ = std::fs::remove_file(&deb_path);
     if let Err(err) = install_res {
         let _ = restore_ucloud_binaries_from_backup(
@@ -485,6 +546,15 @@ async fn apply_ucloud_node_deb_upgrade(
 
 fn backup_ucloud_binaries(backup_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(backup_dir)?;
+    let prev_deb_dst = backup_dir.join(PREV_DEB_BACKUP_FILE);
+    let _ = std::fs::remove_file(&prev_deb_dst);
+    if let Some(state_dir) = backup_dir.parent() {
+        let cur_deb = state_dir.join(CURRENT_DEB_CACHE_FILE);
+        if cur_deb.is_file() && cached_deb_matches_installed_version(&cur_deb)
+        {
+            let _ = std::fs::copy(&cur_deb, &prev_deb_dst);
+        }
+    }
     for name in ["clud", "ucloud-ctl"] {
         let src = resolve_existing_bin(name);
         if let Some(p) = src {
@@ -493,6 +563,35 @@ fn backup_ucloud_binaries(backup_dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn cached_deb_matches_installed_version(deb_path: &Path) -> bool {
+    let Ok(installed_out) = Command::new("dpkg-query")
+        .args(["-W", "-f=${Version}", "ucloud-node"])
+        .output()
+    else {
+        return false;
+    };
+    if !installed_out.status.success() {
+        return false;
+    }
+    let installed_ver = String::from_utf8_lossy(&installed_out.stdout)
+        .trim()
+        .to_string();
+    if installed_ver.is_empty() {
+        return false;
+    }
+    let Ok(deb_out) = Command::new("dpkg-deb")
+        .args(["-f", &deb_path.to_string_lossy(), "Version"])
+        .output()
+    else {
+        return false;
+    };
+    if !deb_out.status.success() {
+        return false;
+    }
+    let deb_ver = String::from_utf8_lossy(&deb_out.stdout).trim().to_string();
+    !deb_ver.is_empty() && deb_ver == installed_ver
 }
 
 fn resolve_existing_bin(name: &str) -> Option<PathBuf> {
@@ -505,28 +604,47 @@ fn resolve_existing_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn restore_ucloud_binaries_from_backup(
+pub(crate) fn restore_ucloud_binaries_from_backup(
     backup_dir: &Path,
     restart_ctl: bool,
 ) -> Result<()> {
-    for name in ["clud", "ucloud-ctl"] {
-        let prev = backup_dir.join(format!("{name}.prev"));
-        if !prev.is_file() {
-            continue;
+    // Prefer restoring the cached previous .deb via dpkg so the dpkg package
+    // database stays 100% consistent with the running binaries.
+    let prev_deb = backup_dir.join(PREV_DEB_BACKUP_FILE);
+    let mut restored_via_dpkg = false;
+    if prev_deb.is_file() {
+        match install_deb_with_lock_retry(&prev_deb) {
+            Ok(()) => {
+                let _ = run_cmd("apt-mark", &["hold", "ucloud-node"]);
+                restored_via_dpkg = true;
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "dpkg rollback with cached previous .deb failed; falling \
+                     back to raw binary restore"
+                );
+            }
         }
-        let bytes = std::fs::read(&prev)?;
-        let usr_bin = PathBuf::from("/usr/bin").join(name);
-        let local_bin = PathBuf::from("/usr/local/bin").join(name);
-        if usr_bin.exists() {
-            write_bytes_mode(&usr_bin, &bytes, 0o755)?;
-        }
-        // Only overwrite /usr/local/bin/<name> directly if it is NOT a symlink
-        // pointing at /usr/bin/<name>.
-        if local_bin.exists()
-            && !std::fs::symlink_metadata(&local_bin)
-                .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            write_bytes_mode(&local_bin, &bytes, 0o755)?;
+    }
+    if !restored_via_dpkg {
+        for name in ["clud", "ucloud-ctl"] {
+            let prev = backup_dir.join(format!("{name}.prev"));
+            if !prev.is_file() {
+                continue;
+            }
+            let bytes = std::fs::read(&prev)?;
+            let usr_bin = PathBuf::from("/usr/bin").join(name);
+            let local_bin = PathBuf::from("/usr/local/bin").join(name);
+            if usr_bin.exists() {
+                write_bytes_mode(&usr_bin, &bytes, 0o755)?;
+            }
+            if local_bin.exists()
+                && !std::fs::symlink_metadata(&local_bin)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                write_bytes_mode(&local_bin, &bytes, 0o755)?;
+            }
         }
     }
     if restart_ctl {
@@ -647,7 +765,7 @@ fn extract_and_verify_etcd_tarball(
     Ok(pair)
 }
 
-async fn apply_etcd_upgrade(
+pub(crate) async fn apply_etcd_upgrade(
     tgz_bytes: &[u8],
     backup_dir: &Path,
     manifest: &GlobalManifest,
@@ -749,7 +867,7 @@ fn find_extracted_etcd_bins(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     bail!("etcd tarball did not contain expected etcd and etcdctl binaries")
 }
 
-async fn apply_k3s_upgrade(
+pub(crate) async fn apply_k3s_upgrade(
     driver: &dyn OsDriver,
     k3s_bytes: &[u8],
     backup_dir: &Path,
@@ -885,6 +1003,7 @@ mod tests {
             applied_versions: BTreeMap::new(),
             consecutive_hb_failures: 0,
             is_controller: false,
+            is_distro_tx: false,
         };
         write_file_mode(
             &tmp.join(PENDING_UPGRADE_FILE),

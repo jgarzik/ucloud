@@ -293,6 +293,8 @@ pub struct NodeHeartbeatResponse {
     pub promotion: Option<HeartbeatPromotionDirective>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<HeartbeatUpgradeDirective>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro_phase: Option<crate::distro::HeartbeatDistroDirective>,
 }
 
 /// Lifecycle phase of a zero-SSH in-place worker -> controller HA promotion.

@@ -544,23 +544,30 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   `boot_id` on heartbeats; `ucloud-ctl` enforces maintenance windows,
   concurrency limits, HA controller quorum gates, `kubectl drain`, post-boot
   `boot_id` verification, and a 15-minute circuit breaker.
-- **Packaging and lights-out zero-SSH upgrades (`clu upgrade`):** Ulti-cloud
-  builds standard Debian FHS `.deb` packages (`ucloud-node` bundling
-  `/usr/bin/clud` and `/usr/bin/ucloud-ctl`, plus `ucloud-cli` for
-  `/usr/bin/clu`) on `amd64` and `arm64` in GitHub Actions with Keyless
-  Sigstore OIDC build provenance attestations (zero stored signing keys) and
-  embeds a single-source Platform BOM (`crates/ucloud-core/platform-bom.json`,
-  mirrored into `release-manifest.json`). `ucloud-node` is held out of blind
-  `unattended-upgrades`. An elevated human `org-admin` runs a single command
-  (`clu sudo clu upgrade`, or `clu upgrade --check` read-only): `ucloud-ctl`
-  executes a durable multi-phase state machine in `ucloud-etcd` (`ucloud-node`
-  controllers-first then workers -> `ucloud-etcd` controllers-only without pod
-  drain -> automatic one-minor-at-a-time `k3s` stepping with `WaitingAddons`
-  convergence gates for `cert-manager` and `Longhorn`) over existing `wg0`
-  mTLS heartbeats while `TCP 22` remains sealed. `clud` runs pre-restart smoke
-  checks, `/v1/health` verification, and a post-restart heartbeat watchdog
-  that automatically rolls back and trips the cluster circuit breaker on any
-  failure.
+- **Cluster Distribution and zero-SSH upgrades (`clu update`, `clu upgrade`,
+  `clu pkg`):** Ulti-cloud operates a separate Debian/Ubuntu-style public
+  Cluster Distribution archive (`jgarzik/dist-ucloud`, served via GitHub
+  Pages CDN at `https://jgarzik.github.io/dist-ucloud/`) with `testing` and
+  `stable` channels. Every `Release.json` is signed automatically in GitHub
+  Actions with **Keyless Sigstore OIDC** (Fulcio + Rekor transparency log;
+  zero stored signing keys) and verified natively in Rust by `ucloud-ctl` and
+  `clu` against the embedded Sigstore Public Good trusted root (with optional
+  native ECDSA P-384 + ML-DSA-87 archive keys for private/air-gapped
+  mirrors). TUF-grade invariants enforce monotonic `serial` anti-rollback,
+  bounded `valid_until` anti-freeze (auto-refreshed weekly in CI),
+  repo/channel binding, exact `packages.json` byte size + SHA-256,
+  Ubuntu-style `phased_percent` rollouts, and emergency `yanked` recalls.
+  `ucloud-ctl` caches verified indexes in `ucloud-etcd` (polled every 6h with
+  per-org jitter and `ETag` HTTP 304, or pushed offline via `clu update
+  --from`) and serves SHA-256-verified artifacts to nodes over mTLS `wg0`. A
+  generic DAG dependency and multi-hop solver plans all layers—host Ubuntu
+  APT prereqs (`OsApt`), `ucloud-node` (`HostDeb` with cached previous `.deb`
+  for consistent `dpkg -i` rollback), `ucloud-etcd` and `k3s` (`HostBinary`),
+  verified `cert-manager` YAML (`K8sManifest`), verified `Longhorn` Helm
+  `.tgz` delivered inline via `chartContent` (`HelmChart`), and coordinated
+  `NodeReboot` phases—inside one durable HA-CAS transaction. Host drivers
+  auto-rollback failed nodes and trip the circuit breaker (`Paused`), while
+  stateful Kubernetes drivers never blindly downgrade CRDs or storage.
 
 ## Core security invariants
 

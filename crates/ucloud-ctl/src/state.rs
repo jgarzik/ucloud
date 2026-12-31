@@ -562,6 +562,21 @@ impl AppState {
             .join(format!("ucloud-ctl-upgrades-{}", self.org_id()))
     }
 
+    /// Directory on disk storing verified pull-through Cluster Distribution
+    /// artifacts (`<state_dir>/distro-cache`, or an org-scoped temp dir in
+    /// memory-only tests).
+    pub fn distro_cache_dir(&self) -> PathBuf {
+        if let Ok(guard) = self.inner.keys_path.read() {
+            if let Some(parent) =
+                guard.as_deref().and_then(std::path::Path::parent)
+            {
+                return parent.join("distro-cache");
+            }
+        }
+        std::env::temp_dir()
+            .join(format!("ucloud-ctl-distro-cache-{}", self.org_id()))
+    }
+
     pub fn identity_ca(&self) -> &CaMaterial {
         &self.inner.identity_ca
     }

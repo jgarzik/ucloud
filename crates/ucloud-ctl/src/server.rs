@@ -61,6 +61,11 @@ use ucloud_pki::{
 use uuid::Uuid;
 
 use crate::acme;
+use crate::distro::{distro_routes, spawn_distro_refresh_task};
+use crate::distro_tx::{
+    distro_tx_blocks_legacy_reconcilers, evaluate_distro_tx_for_heartbeat,
+    spawn_distro_tx_orchestrator_task,
+};
 use crate::elevation::{
     generate_totp_enrollment, hash_elevation_passphrase_async,
     verify_elevation_async, verify_totp_b32_code, StoredElevationAuth,
@@ -193,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
             post(report_upgrade_result),
         )
         .merge(upgrade_routes())
+        .merge(distro_routes())
         .route("/v1/maintenance", get(get_maintenance_status))
         .route("/v1/maintenance/pause", post(pause_maintenance))
         .route("/v1/maintenance/resume", post(resume_maintenance))
@@ -336,6 +342,9 @@ fn spawn_storage_reconcile_task(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
+            if distro_tx_blocks_legacy_reconcilers(&state).await {
+                continue;
+            }
             if let Err(err) = reconcile_cluster_storage(&state).await {
                 warn!(
                     error = %err,
@@ -451,7 +460,11 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
             .flatten();
             if crate::upgrade::upgrade_plan_blocks_addon_reconcile(
                 active_plan.as_ref(),
-            ) {
+            ) || distro_tx_blocks_legacy_reconcilers(&state).await
+                || crate::distro::load_package_record(&state, "cert-manager")
+                    .await
+                    .is_ok_and(|rec| rec.held)
+            {
                 continue;
             }
             if !try_acquire_cert_manager_lock(&state).await {
@@ -580,6 +593,8 @@ pub async fn serve_tls(
     spawn_storage_reconcile_task(state.clone());
     spawn_cert_manager_reconcile_task(state.clone());
     spawn_upgrade_orchestrator_task(state.clone());
+    spawn_distro_refresh_task(state.clone());
+    spawn_distro_tx_orchestrator_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -3353,14 +3368,15 @@ async fn node_heartbeat(
     let peer_psks = state.load_peer_psks(&node_id).await?;
     let promotion =
         load_heartbeat_promotion_directive(&state, &node_id).await?;
-    let upgrade = if promotion.is_none()
-        && !decision.lease_granted
-        && decision.lock_id.is_none()
-    {
-        evaluate_upgrade_for_heartbeat(&state, &node_id, now).await?
-    } else {
-        None
-    };
+    let (upgrade, distro_phase) = resolve_heartbeat_upgrade_directives(
+        &state,
+        &node_id,
+        now,
+        promotion.is_some()
+            || decision.lease_granted
+            || decision.lock_id.is_some(),
+    )
+    .await?;
     Ok(Json(NodeHeartbeatResponse {
         manifest,
         wireguard_peers,
@@ -3370,7 +3386,32 @@ async fn node_heartbeat(
         maintenance_policy: Some(state.config().maintenance.clone()),
         promotion,
         upgrade,
+        distro_phase,
     }))
+}
+
+async fn resolve_heartbeat_upgrade_directives(
+    state: &AppState,
+    node_id: &str,
+    now: chrono::DateTime<Utc>,
+    busy: bool,
+) -> Result<
+    (
+        Option<ucloud_api::HeartbeatUpgradeDirective>,
+        Option<ucloud_api::HeartbeatDistroDirective>,
+    ),
+    CtlError,
+> {
+    if busy {
+        return Ok((None, None));
+    }
+    let upgrade = evaluate_upgrade_for_heartbeat(state, node_id, now).await?;
+    let distro_phase = if upgrade.is_none() {
+        evaluate_distro_tx_for_heartbeat(state, node_id, now).await?
+    } else {
+        None
+    };
+    Ok((upgrade, distro_phase))
 }
 
 async fn renew_node_cert(
@@ -8084,5 +8125,688 @@ mod tests {
             .await
             .unwrap();
         assert!(del_fast.status().is_success());
+    }
+
+    fn build_signed_test_distro_bundle(
+        kp: &ucloud_pki::DualRootKeypair,
+        cert_pem: &str,
+        serial: u64,
+        os_ver: &str,
+    ) -> ucloud_api::OfflineArchiveBundle {
+        let index = ucloud_distro::PackageIndex {
+            schema_version: ucloud_distro::SCHEMA_VERSION,
+            packages: vec![ucloud_distro::PackageSpec {
+                name: "os-ubuntu-24.04".into(),
+                version: os_ver.into(),
+                summary: "Ubuntu 24.04 LTS".into(),
+                priority: ucloud_distro::PackagePriority::Essential,
+                driver: ucloud_distro::PackageDriver::OsApt,
+                target_scope: ucloud_distro::TargetScope::AllNodes,
+                drain_policy: ucloud_distro::DrainPolicy::Never,
+                quorum_gate: false,
+                triggers_reboot: false,
+                pre_depends: Vec::new(),
+                depends: Vec::new(),
+                breaks: Vec::new(),
+                step_policy: ucloud_distro::StepPolicy::Direct,
+                phased_percent: None,
+                catalog: Vec::new(),
+                os_spec: Some(ucloud_distro::OsPackageSpec {
+                    distro_id: "ubuntu".into(),
+                    codenames: vec!["noble".into()],
+                    required_apt_packages: vec!["open-iscsi".into()],
+                    kernel_modules: vec!["iscsi_tcp".into()],
+                    min_kernel: None,
+                }),
+                chart_name: None,
+                k8s_namespace: None,
+            }],
+        };
+        let idx_bytes = serde_json::to_vec(&index).unwrap();
+        let idx_sha = hex::encode(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &idx_bytes)
+                .as_ref(),
+        );
+        let rel = ucloud_distro::DistroRelease {
+            schema_version: ucloud_distro::SCHEMA_VERSION,
+            repo: "corp/dist-ucloud".into(),
+            channel: ucloud_distro::Channel::Stable,
+            release_id: format!("2026.12.31-{serial}"),
+            serial,
+            published_at: Utc::now(),
+            valid_until: Utc::now() + chrono::Duration::days(14),
+            min_ucloud_version: "0.2.2".into(),
+            phased_percent: 100,
+            packages_index_path: "packages.json".into(),
+            packages_index_sha256: idx_sha,
+            packages_index_size: u64::try_from(idx_bytes.len()).unwrap(),
+            yanked: Vec::new(),
+            advisories: Vec::new(),
+        };
+        let rel_bytes = serde_json::to_vec(&rel).unwrap();
+        let sig =
+            ucloud_distro::sign_release_dual_key(&rel_bytes, kp, cert_pem)
+                .unwrap();
+        ucloud_api::OfflineArchiveBundle {
+            source_name: "corp".into(),
+            release_json: String::from_utf8(rel_bytes).unwrap(),
+            signature_json: Some(serde_json::to_string(&sig).unwrap()),
+            dual_signature_json: None,
+            packages_index_json: String::from_utf8(idx_bytes).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn distro_e2e_zsp_dual_key_tuf_holds_and_transaction_circuit_breaker(
+    ) {
+        let srv = spawn_test_server().await;
+
+        // 1. Standing read-only allowed; mutating distro endpoints forbidden.
+        let srcs: ucloud_api::DistroSourcesResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/distro/sources", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(srcs.sources[0].source.name, "official");
+        let denied = srv
+            .standing_admin
+            .post(format!("{}/v1/distro/update", srv.base))
+            .json(&ucloud_api::DistroUpdateRequest::default())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Register dual-key corp mirror and push signed offline bundle.
+        let kp = ucloud_pki::DualRootKeypair::generate().unwrap();
+        let cert_pem = ucloud_pki::generate_self_signed_root_ca(
+            &kp,
+            &ucloud_core::OrgId::new(),
+            "corp-distro",
+            3650,
+        )
+        .unwrap();
+        let add_resp = srv
+            .admin
+            .post(format!("{}/v1/distro/sources", srv.base))
+            .json(&ucloud_api::AddDistroSourceRequest {
+                source: ucloud_distro::DistroSource {
+                    name: "corp".into(),
+                    base_url: "https://mirror.corp.invalid".into(),
+                    channel: ucloud_distro::Channel::Stable,
+                    priority: 700,
+                    enabled: true,
+                    trust: ucloud_distro::TrustPolicy::UcloudDualKey {
+                        repo: "corp/dist-ucloud".into(),
+                        public_keys: vec![kp.public_key().unwrap()],
+                    },
+                },
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(add_resp.status().is_success());
+
+        let bundle_s5 =
+            build_signed_test_distro_bundle(&kp, &cert_pem, 5, "24.04.3");
+        let upd: ucloud_api::DistroUpdateResponse = srv
+            .admin
+            .post(format!("{}/v1/distro/update", srv.base))
+            .json(&ucloud_api::DistroUpdateRequest {
+                source_name: Some("corp".into()),
+                offline_bundle: Some(bundle_s5),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd.active_release.unwrap().serial, 5);
+
+        // 3. TUF rollback rejection (serial 4 < last_seen 5).
+        let bundle_s4 =
+            build_signed_test_distro_bundle(&kp, &cert_pem, 4, "24.04.3");
+        let rollback = srv
+            .admin
+            .post(format!("{}/v1/distro/update", srv.base))
+            .json(&ucloud_api::DistroUpdateRequest {
+                source_name: Some("corp".into()),
+                offline_bundle: Some(bundle_s4),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rollback.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        verify_distro_hold_and_unhold(&srv).await;
+        verify_distro_tx_heartbeat_and_circuit_breaker(&srv).await;
+    }
+
+    async fn verify_distro_hold_and_unhold(srv: &TestServer) {
+        let _ = srv
+            .admin
+            .post(format!(
+                "{}/v1/distro/packages/os-ubuntu-24.04/hold",
+                srv.base
+            ))
+            .send()
+            .await
+            .unwrap();
+        let held_plan: ucloud_api::DistroPlanResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/distro/plan", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(held_plan.plan.phases.len(), 0);
+        assert_eq!(held_plan.plan.skipped_held, vec!["os-ubuntu-24.04"]);
+
+        let _ = srv
+            .admin
+            .post(format!(
+                "{}/v1/distro/packages/os-ubuntu-24.04/unhold",
+                srv.base
+            ))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    async fn verify_distro_tx_heartbeat_and_circuit_breaker(srv: &TestServer) {
+        let tx: ucloud_api::DistroTransaction = srv
+            .admin
+            .post(format!("{}/v1/distro/upgrade", srv.base))
+            .json(&ucloud_api::DistroUpgradeRequest::default())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tx.state, ucloud_api::DistroTransactionState::Running);
+        assert_eq!(tx.phases.len(), 1);
+        assert_eq!(tx.phases[0].package, "os-ubuntu-24.04");
+        assert_eq!(tx.current_nodes.len(), 1);
+        let node0_id = tx.current_nodes[0].node_id.clone();
+
+        let ca_bundle = srv.init.manifest.ca_bundle_pem();
+        let node0_client = ucloud_api::build_mtls_client(
+            &ca_bundle,
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let hb_resp: NodeHeartbeatResponse = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    cpu_cores: 4,
+                    memory_bytes: 8 * 1024 * 1024 * 1024,
+                    gpu_count: 0,
+                    os_pretty_name: "Ubuntu 24.04.2 LTS".into(),
+                    kernel_version: "6.8.0".into(),
+                    k3s_version: Some("v1.37.4+k3s1".into()),
+                    disks: Vec::new(),
+                    gpus: Vec::new(),
+                    arch: Some("amd64".into()),
+                    ucloud_version: Some("0.2.2".into()),
+                    etcd_version: Some("v3.5.37".into()),
+                    root_fs: None,
+                },
+                k3s_ready: true,
+                boot_id: Some("boot-1".into()),
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dir = hb_resp
+            .distro_phase
+            .expect("controller receives HeartbeatDistroDirective");
+        assert_eq!(dir.package, "os-ubuntu-24.04");
+
+        let paused: ucloud_api::DistroTransaction = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/distro/result", srv.base))
+            .json(&ucloud_api::ReportDistroPhaseResultRequest {
+                phase_token: dir.phase_token.clone(),
+                succeeded: false,
+                rolled_back: true,
+                error: Some("simulated apt failure".into()),
+                applied_versions: BTreeMap::new(),
+                reboot_required: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paused.state, ucloud_api::DistroTransactionState::Paused);
+
+        let resumed: ucloud_api::DistroTransaction = srv
+            .admin
+            .post(format!("{}/v1/distro/transactions/retry", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resumed.state, ucloud_api::DistroTransactionState::Running);
+
+        let aborted: ucloud_api::DistroTransaction = srv
+            .admin
+            .post(format!("{}/v1/distro/transactions/abort", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(aborted.state, ucloud_api::DistroTransactionState::Aborted);
+    }
+
+    fn build_signed_k3s_dual_bundle(
+        kp: &ucloud_pki::DualRootKeypair,
+        cert_pem: &str,
+        payload: &[u8],
+    ) -> (ucloud_api::OfflineArchiveBundle, String) {
+        let payload_sha = hex::encode(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload)
+                .as_ref(),
+        );
+        let mk_entry =
+            |ver: &str, url: &str| ucloud_distro::PackageReleaseEntry {
+                version: ver.into(),
+                pre_depends: Vec::new(),
+                depends: Vec::new(),
+                artifacts: BTreeMap::from([(
+                    "amd64".into(),
+                    ucloud_distro::ArtifactRef {
+                        urls: vec![url.into()],
+                        sha256: payload_sha.clone(),
+                        size: Some(u64::try_from(payload.len()).unwrap()),
+                        format: ucloud_distro::ArtifactFormat::Binary,
+                    },
+                )]),
+            };
+        let k3s_index = ucloud_distro::PackageIndex {
+            schema_version: ucloud_distro::SCHEMA_VERSION,
+            packages: vec![ucloud_distro::PackageSpec {
+                name: "k3s".into(),
+                version: "v1.33.13+k3s2".into(),
+                summary: "k3s".into(),
+                priority: ucloud_distro::PackagePriority::Essential,
+                driver: ucloud_distro::PackageDriver::HostBinary,
+                target_scope:
+                    ucloud_distro::TargetScope::ControllersFirstThenWorkers,
+                drain_policy: ucloud_distro::DrainPolicy::Always,
+                quorum_gate: true,
+                triggers_reboot: false,
+                pre_depends: Vec::new(),
+                depends: Vec::new(),
+                breaks: Vec::new(),
+                step_policy: ucloud_distro::StepPolicy::MinorByMinor,
+                phased_percent: None,
+                catalog: vec![
+                    mk_entry("v1.32.10+k3s1", "https://example.invalid/1.32"),
+                    mk_entry("v1.33.13+k3s2", "https://example.invalid/1.33"),
+                ],
+                os_spec: None,
+                chart_name: None,
+                k8s_namespace: None,
+            }],
+        };
+        let idx_bytes = serde_json::to_vec(&k3s_index).unwrap();
+        let idx_sha = hex::encode(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &idx_bytes)
+                .as_ref(),
+        );
+        let rel = ucloud_distro::DistroRelease {
+            schema_version: ucloud_distro::SCHEMA_VERSION,
+            repo: "corp/dist-ucloud".into(),
+            channel: ucloud_distro::Channel::Stable,
+            release_id: "2026.12.31-10".into(),
+            serial: 10,
+            published_at: Utc::now(),
+            valid_until: Utc::now() + chrono::Duration::days(14),
+            min_ucloud_version: "0.2.2".into(),
+            phased_percent: 100,
+            packages_index_path: "packages.json".into(),
+            packages_index_sha256: idx_sha,
+            packages_index_size: u64::try_from(idx_bytes.len()).unwrap(),
+            yanked: Vec::new(),
+            advisories: Vec::new(),
+        };
+        let rel_bytes = serde_json::to_vec(&rel).unwrap();
+        let dual_sig =
+            ucloud_distro::sign_release_dual_key(&rel_bytes, kp, cert_pem)
+                .unwrap();
+        let bundle = ucloud_api::OfflineArchiveBundle {
+            source_name: "corp".into(),
+            release_json: String::from_utf8(rel_bytes).unwrap(),
+            signature_json: Some("{\"not\":\"dual-sig\"}".into()),
+            dual_signature_json: Some(
+                serde_json::to_string(&dual_sig).unwrap(),
+            ),
+            packages_index_json: String::from_utf8(idx_bytes).unwrap(),
+        };
+        (bundle, payload_sha)
+    }
+
+    async fn register_test_dual_key_source(
+        srv: &TestServer,
+    ) -> (ucloud_pki::DualRootKeypair, String) {
+        let kp = ucloud_pki::DualRootKeypair::generate().unwrap();
+        let cert_pem = ucloud_pki::generate_self_signed_root_ca(
+            &kp,
+            &ucloud_core::OrgId::new(),
+            "corp-distro",
+            3650,
+        )
+        .unwrap();
+        let add_resp = srv
+            .admin
+            .post(format!("{}/v1/distro/sources", srv.base))
+            .json(&ucloud_api::AddDistroSourceRequest {
+                source: ucloud_distro::DistroSource {
+                    name: "corp".into(),
+                    base_url: "https://mirror.corp.invalid".into(),
+                    channel: ucloud_distro::Channel::Stable,
+                    priority: 700,
+                    enabled: true,
+                    trust: ucloud_distro::TrustPolicy::UcloudDualKey {
+                        repo: "corp/dist-ucloud".into(),
+                        public_keys: vec![kp.public_key().unwrap()],
+                    },
+                },
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(add_resp.status().is_success());
+        (kp, cert_pem)
+    }
+
+    #[tokio::test]
+    async fn distro_e2e_review_hardening_guards() {
+        let srv = spawn_test_server().await;
+        let (kp, cert_pem) = register_test_dual_key_source(&srv).await;
+
+        // Finding #24 + #14: dual-key selection + air-gap artifact upload.
+        let payload = b"airgap-k3s-binary-bytes";
+        let (dual_bundle, payload_sha) =
+            build_signed_k3s_dual_bundle(&kp, &cert_pem, payload);
+        let upd_resp = srv
+            .admin
+            .post(format!("{}/v1/distro/update", srv.base))
+            .json(&ucloud_api::DistroUpdateRequest {
+                source_name: Some("corp".into()),
+                offline_bundle: Some(dual_bundle),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(upd_resp.status().is_success());
+
+        let upload_resp = srv
+            .admin
+            .post(format!("{}/v1/distro/artifacts/{payload_sha}", srv.base))
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(upload_resp.status().is_success());
+        let dl_bytes = srv
+            .admin
+            .get(format!("{}/v1/distro/artifacts/{payload_sha}", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes.as_ref(), payload);
+
+        // Finding #2: refuse planning unknown k3s, then solve MinorByMinor
+        // once heartbeat reports v1.31.6+k3s1 into /ucloud/node-status/.
+        let unknown_plan = srv
+            .standing_admin
+            .get(format!("{}/v1/distro/plan", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_plan.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let node0_id = srv.init.bootstrap_bundle.node0_id.clone();
+        let node0_client = ucloud_api::build_mtls_client(
+            &srv.init.manifest.ca_bundle_pem(),
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        send_k3s_heartbeat(&srv.base, &node0_client, &node0_id).await;
+
+        let plan_resp: ucloud_api::DistroPlanResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/distro/plan", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan_resp.plan.phases.len(), 2);
+        assert_eq!(
+            plan_resp.plan.phases[0].to_version.as_deref(),
+            Some("v1.32.10+k3s1")
+        );
+        assert_eq!(
+            plan_resp.plan.phases[1].to_version.as_deref(),
+            Some("v1.33.13+k3s2")
+        );
+
+        verify_distro_config_merge_and_unset(&srv).await;
+        verify_distro_tx_legacy_conflict_and_retry(
+            &srv,
+            &node0_client,
+            &node0_id,
+        )
+        .await;
+    }
+
+    async fn send_k3s_heartbeat(
+        base: &str,
+        node_client: &reqwest::Client,
+        node_id: &NodeId,
+    ) -> NodeHeartbeatResponse {
+        let resp = node_client
+            .post(format!("{base}/v1/nodes/{node_id}/heartbeat"))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    cpu_cores: 4,
+                    memory_bytes: 8 * 1024 * 1024 * 1024,
+                    gpu_count: 0,
+                    os_pretty_name: "Ubuntu 24.04.2 LTS".into(),
+                    kernel_version: "6.8.0".into(),
+                    k3s_version: Some("v1.31.6+k3s1".into()),
+                    disks: Vec::new(),
+                    gpus: Vec::new(),
+                    arch: Some("amd64".into()),
+                    ucloud_version: Some("0.2.2".into()),
+                    etcd_version: Some("v3.5.37".into()),
+                    root_fs: None,
+                },
+                k3s_ready: true,
+                boot_id: Some("boot-1".into()),
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        resp.json().await.unwrap()
+    }
+
+    async fn verify_distro_config_merge_and_unset(srv: &TestServer) {
+        let url = format!("{}/v1/distro/packages/longhorn/config", srv.base);
+        let resp1 = srv
+            .admin
+            .post(&url)
+            .json(&ucloud_api::SetPackageConfigRequest {
+                values: BTreeMap::from([(
+                    "defaultSettings.defaultReplicaCount".into(),
+                    serde_json::json!(3),
+                )]),
+                unset: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp1.status().is_success());
+        let cfg1: ucloud_api::DistroPackageDetailResponse =
+            resp1.json().await.unwrap();
+        assert_eq!(cfg1.config["defaultSettings"]["defaultReplicaCount"], 3);
+
+        let resp2 = srv
+            .admin
+            .post(&url)
+            .json(&ucloud_api::SetPackageConfigRequest {
+                values: BTreeMap::from([(
+                    "defaultSettings.storageMinimalAvailablePercentage".into(),
+                    serde_json::json!(10),
+                )]),
+                unset: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp2.status().is_success());
+        let cfg2: ucloud_api::DistroPackageDetailResponse =
+            resp2.json().await.unwrap();
+        assert_eq!(cfg2.config["defaultSettings"]["defaultReplicaCount"], 3);
+        assert_eq!(
+            cfg2.config["defaultSettings"]
+                ["storageMinimalAvailablePercentage"],
+            10
+        );
+
+        let resp3 = srv
+            .admin
+            .post(&url)
+            .json(&ucloud_api::SetPackageConfigRequest {
+                values: BTreeMap::new(),
+                unset: vec!["defaultSettings.defaultReplicaCount".into()],
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp3.status().is_success());
+        let cfg3: ucloud_api::DistroPackageDetailResponse =
+            resp3.json().await.unwrap();
+        assert!(cfg3.config["defaultSettings"]
+            .get("defaultReplicaCount")
+            .is_none());
+        assert_eq!(
+            cfg3.config["defaultSettings"]
+                ["storageMinimalAvailablePercentage"],
+            10
+        );
+    }
+
+    async fn verify_distro_tx_legacy_conflict_and_retry(
+        srv: &TestServer,
+        node0_client: &reqwest::Client,
+        node0_id: &NodeId,
+    ) {
+        let tx: ucloud_api::DistroTransaction = srv
+            .admin
+            .post(format!("{}/v1/distro/upgrade", srv.base))
+            .json(&ucloud_api::DistroUpgradeRequest::default())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tx.state, ucloud_api::DistroTransactionState::Running);
+
+        let legacy_conflict = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: Vec::new(),
+                drain_nodes: None,
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+        let hb_dir =
+            send_k3s_heartbeat(&srv.base, node0_client, node0_id).await;
+        let phase_tok = hb_dir.distro_phase.unwrap().phase_token;
+        let _paused: ucloud_api::DistroTransaction = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/distro/result", srv.base))
+            .json(&ucloud_api::ReportDistroPhaseResultRequest {
+                phase_token: phase_tok,
+                succeeded: false,
+                rolled_back: false,
+                error: Some("simulated error".into()),
+                applied_versions: BTreeMap::new(),
+                reboot_required: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let retried: ucloud_api::DistroTransaction = srv
+            .admin
+            .post(format!("{}/v1/distro/transactions/retry", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            retried.current_nodes[0].phase,
+            ucloud_api::NodeUpgradePhase::Pending
+        );
+        assert!(retried.current_nodes[0].started_at.is_none());
+
+        let _ = srv
+            .admin
+            .post(format!("{}/v1/distro/transactions/abort", srv.base))
+            .send()
+            .await
+            .unwrap();
     }
 }

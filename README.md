@@ -100,16 +100,19 @@ clu bootstrap --org acme --ssh ubuntu@203.0.113.10 \
   --ha-peers ubuntu@203.0.113.11,ubuntu@203.0.113.12 --connect --seal
 ```
 
-Inspect cluster health and bare-metal inventory standing (Zero Standing
-Privileges), then elevate via `clu sudo` for mutating admin operations:
+Inspect cluster health, packages, and bare-metal inventory standing (Zero
+Standing Privileges), then elevate via `clu sudo` for mutating admin
+operations:
 
 ```bash
 clu status
 clu df
-clu node list
-clu node show
+clu pkg list
+clu upgrade --check
 
 clu sudo
+clu update
+clu upgrade
 clu user add bob --role developer
 clu node add --ssh ubuntu@203.0.113.20 --site us
 clu sudo -k

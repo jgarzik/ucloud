@@ -57,6 +57,8 @@ pub struct BootstrapCeremonyOpts {
     pub passphrase: Option<String>,
     pub shares: Vec<String>,
     pub endpoint_override: Option<String>,
+    pub distro_channel: Option<ucloud_distro::Channel>,
+    pub distro_dir: Option<PathBuf>,
 }
 
 /// Wave 2 primary `node1` bootstrap ceremony over local Ansible (with optional
@@ -158,6 +160,8 @@ pub async fn cmd_bootstrap_ceremony(
         opts.seal,
         bootstrap_lease.as_mut().map(|l| &mut l.elevated_client),
         enrolled_factor.as_ref(),
+        opts.distro_channel,
+        opts.distro_dir.as_deref(),
     )
     .await;
 
@@ -290,6 +294,8 @@ async fn run_post_bootstrap_actions(
     seal: bool,
     mut elevated_client: Option<&mut CluClient>,
     enrolled_factor: Option<&crate::sudo::EnrolledFactorInfo>,
+    distro_channel: Option<ucloud_distro::Channel>,
+    distro_dir: Option<&Path>,
 ) -> Result<()> {
     if !parsed_peers.is_empty() {
         let client = elevated_client
@@ -333,6 +339,8 @@ async fn run_post_bootstrap_actions(
         endpoint_override,
         elevated_client.as_deref(),
         enrolled_factor,
+        distro_channel,
+        distro_dir,
     )
     .await
 }
@@ -446,6 +454,28 @@ fn bootstrap_primary_node(
     Ok((node0_wg_ip, ctx_dir))
 }
 
+async fn maybe_seed_bootstrap_distro(
+    elevated_client: Option<&CluClient>,
+    distro_channel: Option<ucloud_distro::Channel>,
+    distro_dir: Option<&Path>,
+) {
+    let Some(client) = elevated_client else {
+        return;
+    };
+    if let Err(err) = crate::distro::seed_bootstrap_distro(
+        client,
+        distro_channel,
+        distro_dir,
+    )
+    .await
+    {
+        eprintln!(
+            "Warning: failed to seed Cluster Distribution cache during \
+             bootstrap ({err}); run `clu sudo clu update` later."
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_bootstrap_summary(
     cfg: &ClusterConfig,
@@ -458,6 +488,8 @@ async fn finish_bootstrap_summary(
     endpoint_override: Option<String>,
     elevated_client: Option<&CluClient>,
     enrolled_factor: Option<&crate::sudo::EnrolledFactorInfo>,
+    distro_channel: Option<ucloud_distro::Channel>,
+    distro_dir: Option<&Path>,
 ) -> Result<()> {
     println!(
         "\nCluster 0 `{}` bootstrapped in {mode} mode.",
@@ -485,6 +517,12 @@ async fn finish_bootstrap_summary(
             false,
         )
         .await?;
+        maybe_seed_bootstrap_distro(
+            elevated_client,
+            distro_channel,
+            distro_dir,
+        )
+        .await;
         if seal {
             println!(
                 "Verifying WireGuard overlay + k3s health and sealing SSH..."
@@ -523,6 +561,12 @@ async fn finish_bootstrap_summary(
             }
         }
     } else {
+        maybe_seed_bootstrap_distro(
+            elevated_client,
+            distro_channel,
+            distro_dir,
+        )
+        .await;
         if seal {
             println!(
                 "Note: `--seal` is applied only after `--connect` verifies \
@@ -2068,6 +2112,8 @@ mod tests {
             passphrase: None,
             shares: Vec::new(),
             endpoint_override: None,
+            distro_channel: None,
+            distro_dir: None,
         };
         let resolved =
             resolve_bootstrap_config(&base_empty, &loopback_opts).unwrap();

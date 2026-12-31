@@ -367,43 +367,67 @@ clu sudo clu node reboot worker-1
 clu sudo clu node reboot node2 --force
 ```
 
-## Step 8: Zero-SSH rolling cluster upgrades
+## Step 8: Cluster Distribution and zero-SSH rolling upgrades
 
-Ulti-cloud ships standard Debian `.deb` packages (`ucloud-node` and
-`ucloud-cli`) built for `amd64` and `arm64` on GitHub Releases with Keyless
-Sigstore OIDC build provenance attestations. Day-1 commands accept `--deb
-<ucloud-node.deb>` in place of `--stage-bins`, and Day-2 upgrades run strictly
-over `wg0` mTLS while `TCP 22` remains sealed:
+Ulti-cloud manages the full cluster stack—host Ubuntu prerequisites,
+`ucloud-node`, `ucloud-etcd`, `k3s`, `cert-manager`, `longhorn`, optional
+add-ons, and `ucloud-cli`—as a signed Cluster Distribution published at
+`jgarzik/dist-ucloud` (`testing` and `stable` channels). Cluster 0 verifies
+Keyless Sigstore OIDC bundles natively in Rust (no `gh` or `gpg` CLI),
+caches verified indexes in `ucloud-etcd`, and serves SHA-256-verified
+artifacts to nodes over `wg0` mTLS while `TCP 22` remains sealed:
 
 ```bash
-# Preview upgradable components (`ucloud-node`, `ucloud-etcd`, `k3s`, add-ons)
+# Refresh verified distribution index (online or air-gap directory push).
+# For air-gapped clusters, place downloaded artifacts under
+# <dir>/artifacts/<sha256>.bin so `clu update --from` stages them to all
+# controllers before `clu upgrade`.
+clu sudo clu update
+clu sudo clu update --from ./dist-ucloud-mirror/dists/stable
+
+# Inspect packages, sources, and solved multi-phase upgrade plan (standing)
+clu pkg list
+clu pkg info longhorn
+clu pkg repo list
 clu upgrade --check
 
-# Upgrade the entire cluster to the latest upstream release BOM (lights-out)
+# Converge all cluster packages (add --include-os for Ubuntu updates/reboots)
 clu sudo clu upgrade
+clu sudo clu upgrade --include-os --force-phased
 
-# Inspect progress, resume after fixing a rollback, or abort
+# Hold/unhold, configure overrides, install/remove optional packages, or
+# switch channels
+clu sudo clu pkg hold k3s
+clu sudo clu pkg unhold k3s
+clu sudo clu pkg config longhorn --set defaultSettings.defaultReplicaCount=3
+clu sudo clu pkg config longhorn --unset defaultSettings.defaultReplicaCount
+clu sudo clu pkg install longhorn
+clu sudo clu pkg repo set-channel testing
+
+# Inspect progress, resume after fixing a failure, or abort
 clu upgrade status
 clu sudo clu upgrade retry
 clu sudo clu upgrade abort
 
-# Power-user / air-gap overrides (optional):
-clu sudo clu upgrade --ucloud-only --version v0.2.1
+# Verify and download a signed workstation CLI update
+clu pkg self-update --check
+clu pkg self-update
+
+# Local developer / air-gap .deb escape hatch:
 python3 scripts/build-deb.py --bin-dir target/release --out-dir target/debian
-clu sudo clu upgrade --deb target/debian/ucloud-node_0.2.1_amd64.deb
+clu sudo clu upgrade --deb target/debian/ucloud-node_0.2.2_amd64.deb
 ```
 
-`clu sudo clu upgrade` resolves the latest GitHub Release (verifying Keyless
-Sigstore OIDC provenance and SHA-256) and hands a durable multi-phase plan to
-`ucloud-ctl`: it upgrades `ucloud-node` first (controllers one at a time,
-checking HA Raft quorum and `/v1/health`, then workers), then automatically
-converges `ucloud-etcd` (controllers only, no pod drain) and steps `k3s` one
-minor version at a time with built-in `cert-manager` and `Longhorn` readiness
-gates between hops. You can close your laptop once the plan starts and check
-progress anytime with `clu upgrade status`. If any node fails smoke checks,
-`/v1/health`, or post-restart heartbeat verification, `clud` rolls back
-automatically and trips the circuit breaker. (`clu cluster upgrade` remains an
-alias.)
+`clu sudo clu upgrade` runs the declarative DAG solver inside `ucloud-ctl`:
+if running `ucloud-node` is below `Release.min_ucloud_version`, Phase 1
+upgrades `ucloud-node` first (controllers serially with HA quorum gating,
+then workers) and the restarted controller automatically re-solves remaining
+phases (`os-apt` prereqs, `ucloud-etcd`, interleaved minor-by-minor `k3s`
+hops and verified `cert-manager`/`longhorn` phases, plus coordinated node
+reboots when `--include-os` is set). Host drivers cache the prior `.deb` for
+clean `dpkg -i` rollback and trip the circuit breaker on failure; stateful
+Kubernetes drivers pause with diagnostics rather than blindly downgrading
+CRDs or storage.
 
 ## Zero Standing Privileges (`clu sudo`) and break-glass SSH seal
 

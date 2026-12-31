@@ -3,6 +3,7 @@ mod ceremony;
 mod client;
 mod commands;
 mod context;
+mod distro;
 mod format;
 mod interview;
 mod kubeconfig;
@@ -106,8 +107,24 @@ enum Command {
     /// Display Cluster 0 health, manifest revisions, and inventory summary.
     Status,
 
-    /// Zero-SSH rolling upgrade of the entire cluster to the upstream release BOM.
+    /// Refresh verified Cluster Distribution package index (`clu pkg update`).
+    Update {
+        /// Specific configured source name to refresh (defaults to all enabled).
+        #[arg(long)]
+        source: Option<String>,
+        /// Push a signed local archive directory for air-gapped clusters.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+
+    /// Zero-SSH rolling upgrade of the entire cluster from the Cluster Distribution.
     Upgrade(UpgradeArgs),
+
+    /// Manage Cluster Distribution packages, repos, self-updates, and archives.
+    Pkg {
+        #[command(subcommand)]
+        action: PkgCmd,
+    },
 
     /// Display cluster-wide storage pool, node filesystem, and volume usage (`df`).
     Df {
@@ -237,6 +254,12 @@ struct BootstrapArgs {
     /// Shamir shares if Org Root uses M-of-N recovery.
     #[arg(long = "share")]
     shares: Vec<String>,
+    /// Cluster Distribution channel to seed (`testing` or `stable`).
+    #[arg(long)]
+    distro_channel: Option<String>,
+    /// Offline signed Cluster Distribution directory to cache at bootstrap.
+    #[arg(long)]
+    distro_dir: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -347,11 +370,152 @@ enum ClusterCmd {
     Upgrade(UpgradeArgs),
 }
 
+#[derive(Subcommand)]
+enum PkgCmd {
+    /// Refresh verified distribution index (`clu update`).
+    Update {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+    /// Plan or execute a full-stack Cluster Distribution upgrade (`clu upgrade`).
+    Upgrade(UpgradeArgs),
+    /// List packages across the active Cluster Distribution.
+    List {
+        /// Show only packages with a newer candidate available.
+        #[arg(long)]
+        upgradable: bool,
+    },
+    /// Show detailed metadata, dependencies, and config for a package.
+    Info { name: String },
+    /// Install an optional or standard package (and its dependencies).
+    Install {
+        name: String,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Remove a non-essential package after checking reverse dependencies.
+    Remove {
+        name: String,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Hold a package at its currently installed version.
+    Hold { name: String },
+    /// Remove a version hold on a package.
+    Unhold { name: String },
+    /// Set or unset per-package configuration overrides (`--set key=value`, `--unset key`).
+    Config {
+        name: String,
+        #[arg(long = "set")]
+        set: Vec<String>,
+        #[arg(long = "unset")]
+        unset: Vec<String>,
+    },
+    /// Manage Cluster Distribution archive repositories (`sources.list`).
+    Repo {
+        #[command(subcommand)]
+        action: PkgRepoCmd,
+    },
+    /// Check or download a Sigstore-verified `clu` CLI update.
+    SelfUpdate {
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Validate, verify, or dual-sign local/mirror distribution archives.
+    Archive {
+        #[command(subcommand)]
+        action: PkgArchiveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PkgRepoCmd {
+    /// List configured distribution sources and TUF health state.
+    List,
+    /// Switch a source's channel (`testing` or `stable`).
+    SetChannel {
+        channel: String,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Add or replace a custom distribution source.
+    Add {
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        #[arg(long, default_value_t = 500)]
+        priority: i32,
+        #[arg(long)]
+        sigstore_repo: Option<String>,
+        #[arg(long, default_value = ".github/workflows/publish.yml")]
+        sigstore_workflow: String,
+        #[arg(long, default_value = "refs/heads/main")]
+        sigstore_ref: String,
+        #[arg(long)]
+        dual_key_file: Option<PathBuf>,
+    },
+    /// Remove a configured distribution source by name.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum PkgArchiveCmd {
+    /// Validate a local archive directory against the Rust dependency solver.
+    Check {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "testing")]
+        channel: String,
+    },
+    /// Verify a local archive's Sigstore OIDC or P-384/ML-DSA-87 signature.
+    Verify {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "testing")]
+        channel: String,
+        #[arg(long, default_value = "jgarzik/dist-ucloud")]
+        repo: String,
+        #[arg(long, default_value = ".github/workflows/publish.yml")]
+        workflow: String,
+        #[arg(long, default_value = "refs/heads/main")]
+        git_ref: String,
+        #[arg(long)]
+        dual_key_file: Option<PathBuf>,
+    },
+    /// Dual-sign a private mirror's `Release.json` using an Org Root keypair.
+    Sign {
+        #[arg(long)]
+        release: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        kit: Option<PathBuf>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
+}
+
 #[derive(clap::Args)]
 struct UpgradeArgs {
     /// Preview upgradable cluster components without changing anything.
     #[arg(long)]
     check: bool,
+    /// Include host Ubuntu OS updates and coordinated node reboots.
+    #[arg(long)]
+    include_os: bool,
+    /// Opt in immediately when a release is rolling out gradually (`phased_percent`).
+    #[arg(long)]
+    force_phased: bool,
     /// Upgrade `ucloud-node` only (skip automatic `etcd`/`k3s` BOM convergence).
     #[arg(long)]
     ucloud_only: bool,
@@ -962,6 +1126,7 @@ async fn main() -> Result<()> {
     Box::pin(dispatch(cli)).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init {
@@ -995,8 +1160,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Status => {
             commands::cmd_status(cli.org.as_deref(), cli.endpoint).await
         }
+        Command::Update { source, from } => {
+            distro::cmd_pkg_update(
+                cli.org.as_deref(),
+                cli.endpoint,
+                source,
+                from.as_deref(),
+            )
+            .await
+        }
         Command::Upgrade(u) => {
             dispatch_upgrade_cmd(cli.org.as_deref(), cli.endpoint, u).await
+        }
+        Command::Pkg { action } => {
+            dispatch_pkg(action, cli.org.as_deref(), cli.endpoint).await
         }
         Command::Df {
             nodes,
@@ -1150,22 +1327,48 @@ async fn dispatch_upgrade_cmd(
     endpoint: Option<String>,
     u: UpgradeArgs,
 ) -> Result<()> {
+    let has_legacy_overrides = u.ucloud_only
+        || u.version.is_some()
+        || u.repo.is_some()
+        || !u.debs.is_empty()
+        || u.k3s_version.is_some()
+        || u.etcd_version.is_some();
+
     match u.action {
         Some(UpgradeCmd::Status) => {
+            if distro::try_distro_tx_status(org, endpoint.clone()).await? {
+                return Ok(());
+            }
             upgrade::cmd_cluster_upgrade_status(org, endpoint).await
         }
         Some(UpgradeCmd::Abort) => {
+            if distro::try_distro_tx_abort(org, endpoint.clone()).await? {
+                return Ok(());
+            }
             upgrade::cmd_cluster_upgrade_abort(org, endpoint).await
         }
         Some(UpgradeCmd::Retry { no_wait }) => {
-            upgrade::cmd_cluster_upgrade_retry(
-                org,
-                endpoint,
-                no_wait || u.no_wait,
-            )
-            .await
+            let nw = no_wait || u.no_wait;
+            if distro::try_distro_tx_retry(org, endpoint.clone(), nw).await? {
+                return Ok(());
+            }
+            upgrade::cmd_cluster_upgrade_retry(org, endpoint, nw).await
         }
         None => {
+            if !has_legacy_overrides
+                && distro::try_distro_upgrade(distro::DistroUpgradeOpts {
+                    org,
+                    endpoint: endpoint.clone(),
+                    check_only: u.check,
+                    include_os: u.include_os,
+                    force_phased: u.force_phased,
+                    drain: u.drain,
+                    no_wait: u.no_wait,
+                })
+                .await?
+            {
+                return Ok(());
+            }
             upgrade::cmd_cluster_upgrade(upgrade::ClusterUpgradeOpts {
                 org: org.map(str::to_string),
                 endpoint,
@@ -1186,6 +1389,139 @@ async fn dispatch_upgrade_cmd(
             })
             .await
         }
+    }
+}
+
+async fn dispatch_pkg(
+    action: PkgCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        PkgCmd::Update { source, from } => {
+            distro::cmd_pkg_update(org, endpoint, source, from.as_deref())
+                .await
+        }
+        PkgCmd::Upgrade(u) => dispatch_upgrade_cmd(org, endpoint, u).await,
+        PkgCmd::List { upgradable } => {
+            distro::cmd_pkg_list(org, endpoint, upgradable).await
+        }
+        PkgCmd::Info { name } => {
+            distro::cmd_pkg_info(org, endpoint, &name).await
+        }
+        PkgCmd::Install { name, no_wait } => {
+            distro::cmd_pkg_install(org, endpoint, &name, no_wait).await
+        }
+        PkgCmd::Remove { name, no_wait } => {
+            distro::cmd_pkg_remove(org, endpoint, &name, no_wait).await
+        }
+        PkgCmd::Hold { name } => {
+            distro::cmd_pkg_hold(org, endpoint, &name, true).await
+        }
+        PkgCmd::Unhold { name } => {
+            distro::cmd_pkg_hold(org, endpoint, &name, false).await
+        }
+        PkgCmd::Config { name, set, unset } => {
+            distro::cmd_pkg_config(org, endpoint, &name, &set, &unset).await
+        }
+        PkgCmd::Repo { action } => {
+            dispatch_pkg_repo(action, org, endpoint).await
+        }
+        PkgCmd::SelfUpdate {
+            channel,
+            base_url,
+            check,
+        } => {
+            let ch: ucloud_distro::Channel = channel.parse()?;
+            distro::cmd_pkg_self_update(ch, base_url, check).await
+        }
+        PkgCmd::Archive { action } => dispatch_pkg_archive(action, org),
+    }
+}
+
+async fn dispatch_pkg_repo(
+    action: PkgRepoCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        PkgRepoCmd::List => distro::cmd_repo_list(org, endpoint).await,
+        PkgRepoCmd::SetChannel { channel, source } => {
+            let ch: ucloud_distro::Channel = channel.parse()?;
+            distro::cmd_repo_set_channel(org, endpoint, source, ch).await
+        }
+        PkgRepoCmd::Add {
+            name,
+            url,
+            channel,
+            priority,
+            sigstore_repo,
+            sigstore_workflow,
+            sigstore_ref,
+            dual_key_file,
+        } => {
+            let ch: ucloud_distro::Channel = channel.parse()?;
+            distro::cmd_repo_add(
+                org,
+                endpoint,
+                name,
+                url,
+                ch,
+                priority,
+                sigstore_repo,
+                sigstore_workflow,
+                sigstore_ref,
+                dual_key_file.as_deref(),
+            )
+            .await
+        }
+        PkgRepoCmd::Remove { name } => {
+            distro::cmd_repo_remove(org, endpoint, &name).await
+        }
+    }
+}
+
+fn dispatch_pkg_archive(
+    action: PkgArchiveCmd,
+    org: Option<&str>,
+) -> Result<()> {
+    match action {
+        PkgArchiveCmd::Check { dir, channel } => {
+            let ch: ucloud_distro::Channel = channel.parse()?;
+            distro::cmd_archive_check(&dir, ch)
+        }
+        PkgArchiveCmd::Verify {
+            dir,
+            channel,
+            repo,
+            workflow,
+            git_ref,
+            dual_key_file,
+        } => {
+            let ch: ucloud_distro::Channel = channel.parse()?;
+            distro::cmd_archive_verify(
+                &dir,
+                ch,
+                repo,
+                workflow,
+                git_ref,
+                dual_key_file.as_deref(),
+            )
+        }
+        PkgArchiveCmd::Sign {
+            release,
+            out,
+            kit,
+            passphrase,
+            shares,
+        } => distro::cmd_archive_sign(
+            &release,
+            &out,
+            org,
+            kit.as_deref(),
+            passphrase,
+            &shares,
+        ),
     }
 }
 
@@ -1442,6 +1778,8 @@ async fn dispatch_bootstrap(
         passphrase: b.passphrase,
         shares: b.shares,
         endpoint_override: endpoint,
+        distro_channel: b.distro_channel.map(|c| c.parse()).transpose()?,
+        distro_dir: b.distro_dir,
     })
     .await
 }

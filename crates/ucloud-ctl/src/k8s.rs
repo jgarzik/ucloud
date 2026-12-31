@@ -373,7 +373,9 @@ pub async fn check_cert_manager_converged(
     Ok(())
 }
 
-async fn wait_cert_manager_rollout(kc_path: &Path) -> Result<(), String> {
+pub(crate) async fn wait_cert_manager_rollout(
+    kc_path: &Path,
+) -> Result<(), String> {
     for deploy in [
         "deployment/cert-manager",
         "deployment/cert-manager-cainjector",
@@ -506,7 +508,7 @@ pub async fn reconcile_cert_manager(
     }
 }
 
-async fn apply_cert_manager_org_ca(
+pub(crate) async fn apply_cert_manager_org_ca(
     kc_path: &Path,
     ca_bundle_pem: &str,
 ) -> Result<(), String> {

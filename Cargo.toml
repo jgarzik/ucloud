@@ -5,6 +5,7 @@ members = [
     "crates/ucloud-pki",
     "crates/ucloud-manifest",
     "crates/ucloud-bundle",
+    "crates/ucloud-distro",
     "crates/ucloud-api",
     "crates/ucloud-ctl",
     "crates/clud",
@@ -12,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.88"
@@ -61,7 +62,7 @@ p384 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8"] }
 pem = "3"
 rand = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser", "zeroize"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
@@ -90,4 +91,5 @@ ucloud-core = { path = "crates/ucloud-core" }
 ucloud-pki = { path = "crates/ucloud-pki" }
 ucloud-manifest = { path = "crates/ucloud-manifest" }
 ucloud-bundle = { path = "crates/ucloud-bundle" }
+ucloud-distro = { path = "crates/ucloud-distro" }
 ucloud-api = { path = "crates/ucloud-api" }

@@ -323,6 +323,13 @@ pub async fn create_upgrade_plan(
 async fn active_plan_revision_for_create(
     state: &AppState,
 ) -> Result<i64, CtlError> {
+    if crate::distro_tx::distro_tx_blocks_legacy_reconcilers(state).await {
+        return Err(CtlError::Conflict(
+            "a Cluster Distribution transaction is currently active; abort or \
+             wait for it to complete before starting a legacy upgrade plan"
+                .into(),
+        ));
+    }
     let Some((existing, rev)) = get_json_with_rev::<ClusterUpgradePlan>(
         state.store(),
         ACTIVE_UPGRADE_KEY,

@@ -497,7 +497,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clu"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -518,6 +518,7 @@ dependencies = [
  "ucloud-bundle",
  "ucloud-core",
  "ucloud-ctl",
+ "ucloud-distro",
  "ucloud-manifest",
  "ucloud-pki",
  "zeroize",
@@ -525,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "clud"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -542,6 +543,7 @@ dependencies = [
  "ucloud-api",
  "ucloud-bundle",
  "ucloud-core",
+ "ucloud-distro",
  "ucloud-manifest",
  "ucloud-pki",
  "zeroize",
@@ -1154,6 +1156,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1927,6 +1930,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2705,7 +2709,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ucloud-api"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "reqwest",
@@ -2717,6 +2721,7 @@ dependencies = [
  "thiserror",
  "ucloud-bundle",
  "ucloud-core",
+ "ucloud-distro",
  "ucloud-manifest",
  "ucloud-pki",
  "zeroize",
@@ -2724,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "ucloud-bundle"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2742,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "ucloud-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "ipnet",
@@ -2755,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "ucloud-ctl"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2784,6 +2789,7 @@ dependencies = [
  "ucloud-api",
  "ucloud-bundle",
  "ucloud-core",
+ "ucloud-distro",
  "ucloud-manifest",
  "ucloud-pki",
  "uuid",
@@ -2791,8 +2797,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ucloud-distro"
+version = "0.3.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "ucloud-core",
+ "ucloud-pki",
+ "x509-parser",
+]
+
+[[package]]
 name = "ucloud-manifest"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2804,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "ucloud-pki"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3018,6 +3042,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
