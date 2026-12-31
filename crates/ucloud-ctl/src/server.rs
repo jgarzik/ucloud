@@ -85,10 +85,10 @@ use crate::promote::{
 };
 use crate::state::{merge_node_status, AppState};
 use crate::storage::{
-    create_storage_pool, delete_storage_pool, ensure_auto_storage_pools,
-    get_storage_df, get_storage_pool, list_storage_pools,
-    reconcile_cluster_storage, set_default_storage_pool, set_node_site,
-    update_storage_pool,
+    create_storage_pool, delete_storage_pool, get_storage_df,
+    get_storage_pool, is_longhorn_enabled_for_fleet, list_storage_pools,
+    load_storage_pools_readonly, reconcile_cluster_storage,
+    set_default_storage_pool, set_node_site, update_storage_pool,
 };
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
@@ -829,13 +829,15 @@ async fn get_status(
         .filter(|until| manifest.bootstrap_cache.ssh_sealed && *until > now);
 
     let cap = aggregate_fleet_capacity(&nodes);
-    let pools = ensure_auto_storage_pools(&state).await.unwrap_or_default();
-    let storage_engine_ready =
-        if state.config().storage.distributed_block_engine == "longhorn" {
-            crate::storage::probe_longhorn_ready_cached(&state).await
-        } else {
-            k3s_healthy
-        };
+    let pools = load_storage_pools_readonly(&state, &nodes)
+        .await
+        .unwrap_or_default();
+    let storage_engine_ready = if is_longhorn_enabled_for_fleet(&state, &nodes)
+    {
+        crate::storage::probe_longhorn_ready_cached(&state).await
+    } else {
+        k3s_healthy
+    };
     let default_user_quota = Some(compute_auto_user_quotas(
         &nodes,
         &state.config().user_quotas,
@@ -7210,15 +7212,23 @@ mod tests {
             sample_fs_caps(1000, DiskMediaType::Nvme),
         )
         .await;
+        let east3 = join_worker_with_caps(
+            &srv,
+            "east-3",
+            sample_fs_caps(400, DiskMediaType::Nvme),
+        )
+        .await;
         let west1 = join_worker_with_caps(
             &srv,
             "west-1",
             sample_fs_caps(2000, DiskMediaType::Hdd),
         )
         .await;
-        for (nid, site) in
-            [(&east2.node.node_id, "east"), (&west1.node.node_id, "west")]
-        {
+        for (nid, site) in [
+            (&east2.node.node_id, "east"),
+            (&east3.node.node_id, "east"),
+            (&west1.node.node_id, "west"),
+        ] {
             let r = srv
                 .admin
                 .put(format!("{}/v1/nodes/{nid}/site", srv.base))
@@ -7231,7 +7241,9 @@ mod tests {
             assert!(r.status().is_success());
         }
 
-        // `east` auto-becomes default (2 ready nodes -> effective 2); `west` -> 1.
+        // `east` auto-becomes default (3 ready nodes -> effective 2); `west` -> 1.
+        // With node0=0 B, east-2=900 GiB pool, east-3=340 GiB pool @ 2x,
+        // heterogeneous placement math caps usable capacity to east-3's 340 GiB!
         let df1: StorageDfResponse = srv
             .standing_admin
             .get(format!("{}/v1/storage/df", srv.base))
@@ -7244,10 +7256,14 @@ mod tests {
         let east_pool =
             df1.pools.iter().find(|p| p.pool.name == "east").unwrap();
         assert!(east_pool.pool.is_default);
-        assert_eq!(east_pool.ready_nodes, 2);
+        assert_eq!(east_pool.ready_nodes, 3);
         assert_eq!(east_pool.effective_replicas, 2);
         assert_eq!(east_pool.storage_class, "ucloud-east");
-        assert!(east_pool.usable_capacity_bytes > 0);
+        assert_eq!(
+            east_pool.usable_capacity_bytes,
+            340 * 1024 * 1024 * 1024,
+            "heterogeneous 2x pool must cap usable capacity to 340 GiB"
+        );
         assert!(east_pool.available_bytes <= east_pool.usable_capacity_bytes);
         let west_pool =
             df1.pools.iter().find(|p| p.pool.name == "west").unwrap();
@@ -7322,7 +7338,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.storage_class, "ucloud-fast");
-        assert!(created.k8s_applied);
+        // Without a live k3s kubeconfig, the server must honestly report
+        // deferred k8s sync rather than falsely claiming k8s_applied=true (#21).
+        assert!(!created.k8s_applied);
+        assert!(created.k8s_error.is_some());
 
         let updated: StoragePoolMutationResponse = srv
             .admin

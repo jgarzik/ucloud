@@ -45,7 +45,7 @@ impl Default for StorageConfig {
             phase1_local_path: true,
             distributed_block_engine: "longhorn".to_string(),
             object_storage_engine: "garage".to_string(),
-            auto_enable_distributed_min_nodes: 2,
+            auto_enable_distributed_min_nodes: 1,
         }
     }
 }
