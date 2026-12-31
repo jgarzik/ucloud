@@ -46,6 +46,7 @@ pub struct BootstrapCeremonyOpts {
     pub org: Option<String>,
     pub ssh: SshTarget,
     pub hostname_override: Option<String>,
+    pub site: Option<String>,
     pub node_endpoint: Option<String>,
     pub ha_peers: Vec<String>,
     pub connect: bool,
@@ -700,6 +701,7 @@ async fn bootstrap_ha_peers_elevated(
             root_kp,
             cfg,
             hostname,
+            Some(&cfg.node0.site),
             alloc.wireguard_ip,
             ext_host,
             wg_endpoint,
@@ -827,6 +829,10 @@ fn resolve_bootstrap_config(
     let mut cfg = base.clone();
     if let Some(h) = &opts.hostname_override {
         cfg.node0.hostname.clone_from(h);
+    }
+    if let Some(site) = &opts.site {
+        ucloud_core::validate_site_name(site)?;
+        cfg.node0.site.clone_from(site);
     }
     if let Some(ep) = &opts.node_endpoint {
         cfg.node0.endpoint = strip_port(ep).to_string();
@@ -1424,6 +1430,7 @@ pub struct ControllerAddOpts {
     pub org: Option<String>,
     pub endpoint: Option<String>,
     pub hostname: String,
+    pub site: Option<String>,
     pub node_endpoint: Option<String>,
     pub ssh: SshTarget,
     pub stage_bins: Option<PathBuf>,
@@ -1492,6 +1499,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         &root_kp,
         &org_root.config,
         &opts.hostname,
+        opts.site.as_deref(),
         assigned_wg_ip,
         ext_host,
         wg_endpoint,
@@ -1518,6 +1526,7 @@ async fn register_ha_controller_and_build_payload(
     root_kp: &DualRootKeypair,
     cfg: &ClusterConfig,
     hostname: &str,
+    site: Option<&str>,
     assigned_wg_ip: Ipv4Addr,
     ext_host: String,
     wg_endpoint: String,
@@ -1549,6 +1558,7 @@ async fn register_ha_controller_and_build_payload(
             &RegisterControllerRequest {
                 node_id: node_id.clone(),
                 hostname: hostname.to_string(),
+                site: site.map(ToString::to_string),
                 wireguard_ip: assigned_wg_ip,
                 wireguard_pubkey: csrs.wireguard_pubkey,
                 endpoint: Some(wg_endpoint),
@@ -2030,6 +2040,7 @@ mod tests {
                 ssh_key: None,
             },
             hostname_override: None,
+            site: None,
             node_endpoint: None,
             ha_peers: Vec::new(),
             connect: false,
@@ -2111,6 +2122,7 @@ mod tests {
             hostname: host.to_string(),
             role,
             state,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
             wireguard_pubkey: "PUB".to_string(),
             endpoint: None,

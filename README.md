@@ -105,12 +105,13 @@ Privileges), then elevate via `clu sudo` for mutating admin operations:
 
 ```bash
 clu status
+clu df
 clu node list
 clu node show
 
 clu sudo
 clu user add bob --role developer
-clu node add --ssh ubuntu@203.0.113.20
+clu node add --ssh ubuntu@203.0.113.20 --site us
 clu sudo -k
 ```
 

@@ -60,7 +60,7 @@ pub async fn reconcile_user_namespace(
     Ok(())
 }
 
-fn kubectl_bin() -> &'static str {
+pub(crate) fn kubectl_bin() -> &'static str {
     if Path::new("/usr/local/bin/kubectl").exists() {
         "/usr/local/bin/kubectl"
     } else {
@@ -782,6 +782,9 @@ pub fn render_cluster_viewer_role_yaml() -> &'static str {
         "  - apiGroups: [\"storage.k8s.io\"]\n",
         "    resources: [\"storageclasses\"]\n",
         "    verbs: [\"get\", \"list\", \"watch\"]\n",
+        "  - apiGroups: [\"longhorn.io\"]\n",
+        "    resources: [\"nodes\", \"volumes\", \"replicas\"]\n",
+        "    verbs: [\"get\", \"list\", \"watch\"]\n",
     )
 }
 
@@ -1005,9 +1008,12 @@ async fn delete_user_resource_quota(
 }
 
 /// Renders `kubectl label node` arguments expressing discovered hardware
-/// capabilities under the `ucloud.io/*` label namespace.
+/// capabilities and site membership under the `ucloud.io/*` label namespace.
 #[must_use]
-pub fn render_node_capability_labels(caps: &NodeCapabilities) -> Vec<String> {
+pub fn render_node_capability_labels(
+    site: &str,
+    caps: &NodeCapabilities,
+) -> Vec<String> {
     const GIB: u64 = 1024 * 1024 * 1024;
     let mem_gib = caps.memory_bytes / GIB;
     let has_nvme = caps
@@ -1026,6 +1032,7 @@ pub fn render_node_capability_labels(caps: &NodeCapabilities) -> Vec<String> {
     let gpu_count = caps.effective_gpu_count();
 
     let mut labels = vec![
+        format!("ucloud.io/site={site}"),
         format!("ucloud.io/cpu-cores={}", caps.cpu_cores),
         format!("ucloud.io/memory-gib={mem_gib}"),
         format!("ucloud.io/storage-nvme={has_nvme}"),
@@ -1034,6 +1041,16 @@ pub fn render_node_capability_labels(caps: &NodeCapabilities) -> Vec<String> {
         format!("ucloud.io/storage-unclaimed-disks={unclaimed}"),
         format!("ucloud.io/gpu-count={gpu_count}"),
     ];
+    if let Some(root_media) = caps.root_media_type() {
+        let val = match root_media {
+            DiskMediaType::Nvme => "nvme",
+            DiskMediaType::Ssd => "ssd",
+            DiskMediaType::Hdd => "hdd",
+        };
+        labels.push(format!("ucloud.io/storage-root-media={val}"));
+    } else {
+        labels.push("ucloud.io/storage-root-media-".to_string());
+    }
     if let Some(first_gpu) = caps.gpus.first() {
         labels.push(format!("ucloud.io/gpu-vendor={}", first_gpu.vendor));
     } else if gpu_count == 0 {
@@ -1042,17 +1059,18 @@ pub fn render_node_capability_labels(caps: &NodeCapabilities) -> Vec<String> {
     labels
 }
 
-/// Applies `ucloud.io/*` hardware capability labels to a Kubernetes node.
-/// Returns `true` when `kubectl label` succeeded.
+/// Applies `ucloud.io/*` hardware capability and site labels to a Kubernetes
+/// node. Returns `true` when `kubectl label` succeeded.
 pub async fn reconcile_node_labels(
     kubeconfig: Option<&Path>,
     hostname: &str,
+    site: &str,
     caps: &NodeCapabilities,
 ) -> bool {
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
         return false;
     };
-    let label_args = render_node_capability_labels(caps);
+    let label_args = render_node_capability_labels(site, caps);
     let mut cmd = Command::new(kubectl_bin());
     cmd.env("KUBECONFIG", kc_path)
         .args([
@@ -1144,7 +1162,10 @@ fn append_user_cluster_bindings(
     }
 }
 
-async fn apply_yaml(kubeconfig: &Path, yaml: &str) -> Result<(), String> {
+pub(crate) async fn apply_yaml(
+    kubeconfig: &Path,
+    yaml: &str,
+) -> Result<(), String> {
     let mut child = Command::new(kubectl_bin())
         .env("KUBECONFIG", kubeconfig)
         .args(["apply", "-f", "-", "--request-timeout=8s"])
@@ -1287,7 +1308,8 @@ mod tests {
             ],
             ..NodeCapabilities::default()
         };
-        let labels = render_node_capability_labels(&cpu_node);
+        let labels = render_node_capability_labels("us", &cpu_node);
+        assert!(labels.contains(&"ucloud.io/site=us".to_string()));
         assert!(labels.contains(&"ucloud.io/cpu-cores=32".to_string()));
         assert!(labels.contains(&"ucloud.io/memory-gib=125".to_string()));
         assert!(labels.contains(&"ucloud.io/storage-nvme=true".to_string()));
@@ -1310,7 +1332,7 @@ mod tests {
             driver: Some("amdgpu".to_string()),
             compute_ready: true,
         }];
-        let gpu_labels = render_node_capability_labels(&gpu_node);
+        let gpu_labels = render_node_capability_labels("us", &gpu_node);
         assert!(gpu_labels.contains(&"ucloud.io/gpu-count=1".to_string()));
         assert!(gpu_labels.contains(&"ucloud.io/gpu-vendor=amd".to_string()));
     }

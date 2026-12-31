@@ -233,6 +233,43 @@ authoritative governance records from high-frequency telemetry:
   verifiers, lockout counters, and active elevation leases.
 - `/ucloud/maintenance/*`, `/ucloud/acme/*`: reboot locks, maintenance pause
   state, ACME EAB credentials, accounts, orders, and single-use nonces.
+- `/ucloud/storage/pools/{name}`: declarative cluster storage pools
+  (`site`, `media`, `replicas`, `is_default`).
+
+## Cluster storage architecture (Disks -> Pools -> Volumes)
+
+Ulti-cloud models distributed storage after single-server Linux LVM/ZFS
+(`PV -> VG -> LV` / `vdev -> zpool -> dataset`) so cluster storage stays
+legible at 1, 10, or 2,000 nodes:
+
+- **Node storage (Disks / root filesystem):** Each node contributes free
+  space from its existing root filesystem (`/var/lib/ucloud/storage`,
+  typically RAID1) with no repartitioning required. `clud` reports honest
+  `stat -f` totals (`total`, `used`, `available`), OS disk media type
+  (`nvme`/`ssd`/`hdd`), and a clamped OS/container reserve (`15%`, floored
+  at `15 GiB` or `20%` on `<40 GiB` VMs, capped at `100 GiB`) sitting safely
+  above kubelet's 5% `nodefs` eviction line. `clud` installs `open-iscsi`
+  and `nfs-common`, enables `iscsid`, and permits Longhorn replication ports
+  (`9500-9502`, `10000-32767/tcp`) strictly across cluster nodes on `wg0`.
+- **Storage Pools (`ucloud-etcd`):** Declarative selectors (`site`, `media`,
+  `replicas`, `is_default`) reconciled 1:1 into Kubernetes `StorageClass`es
+  (`ucloud` / `ucloud-<pool>`). By default, `ucloud-ctl` auto-maintains one
+  2-copy pool per active `site` (primary site marked default) plus a
+  cluster-wide 1-copy `strict-local` `scratch` pool. Admins can define custom
+  tiers (`clu sudo clu storage pool create`) for dedicated NVMe or 3-copy
+  workloads without hand-editing Longhorn YAML.
+- **Longhorn V1 reconciliation and site confinement:** `ucloud-ctl` deploys
+  pinned Longhorn (`v1.11.3`) via k3s's built-in `helm.cattle.io/v1`
+  `HelmChart`, tags Longhorn nodes (`site-<site>`) and disks
+  (`media-<media>`), sets per-node `storageReserved`, and pins each sited
+  `StorageClass` with `volumeBindingMode: WaitForFirstConsumer`,
+  `nodeSelector: site-<site>`, and optional `diskSelector: media-<media>` so
+  synchronous replicas and rebuilds stay within a single site and never cross
+  high-latency WAN links (Kubernetes nodes also carry `ucloud.io/site` and
+  `ucloud.io/storage-root-media` labels for pod co-location). On 1-node
+  pools, effective copies cap to `1` and automatically promote both the
+  `StorageClass` and existing volumes to `2` copies once a second ready node
+  joins.
 
 ## Cryptographic posture and PKI hierarchy
 

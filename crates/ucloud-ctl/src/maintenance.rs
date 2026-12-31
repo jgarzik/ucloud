@@ -567,6 +567,7 @@ mod tests {
             hostname: hostname.to_string(),
             role,
             state: NodeState::Ready,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: ip,
             wireguard_pubkey: String::new(),
             endpoint: None,

@@ -45,7 +45,7 @@ impl Default for StorageConfig {
             phase1_local_path: true,
             distributed_block_engine: "longhorn".to_string(),
             object_storage_engine: "garage".to_string(),
-            auto_enable_distributed_min_nodes: 2,
+            auto_enable_distributed_min_nodes: 1,
         }
     }
 }
@@ -559,6 +559,9 @@ pub struct Node0Config {
     pub hostname: String,
     pub endpoint: String,
     pub ssh_user: String,
+    /// Optional site/region label for Node 0 (defaults to `"default"`).
+    #[serde(default = "crate::model::default_node_site")]
+    pub site: String,
     /// Optional SSH public key to inject in Stage-1 cloud-init. Leave unset
     /// on OVH/AWS/Hetzner where the vendor injects your SSH key into `ubuntu`.
     pub ssh_pubkey: Option<String>,
@@ -573,6 +576,7 @@ impl Default for Node0Config {
             hostname: "node1".to_string(),
             endpoint: String::new(),
             ssh_user: "ubuntu".to_string(),
+            site: crate::model::default_node_site(),
             ssh_pubkey: None,
             keep_breakglass_ssh: true,
             delivery: BootstrapDelivery::CloudInit,
@@ -660,6 +664,7 @@ impl ClusterConfig {
         validate_domain_name(&self.org_domain, "org_domain")?;
         validate_dns_label(&self.admin_username, "admin_username")?;
         validate_dns_label(&self.node0.hostname, "node0.hostname")?;
+        crate::model::validate_site_name(&self.node0.site)?;
         validate_endpoint(&self.node0.endpoint)?;
         validate_cidrs(&self.network)?;
         validate_pki_policy(&self.pki)?;
@@ -782,6 +787,7 @@ fn reject_unknown_toml_keys(val: &toml::Value) -> Result<(), CoreError> {
         "hostname",
         "endpoint",
         "ssh_user",
+        "site",
         "ssh_pubkey",
         "keep_breakglass_ssh",
         "delivery",
@@ -1077,6 +1083,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(bad_section.to_string().contains("netwrok"));
+
+        assert!(ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n\
+             [node0]\nsite = \"scratch\"\n",
+        )
+        .is_err());
+        assert!(ClusterConfig::from_toml(
+            "org_name = \"home\"\nadmin_username = \"alice\"\n\
+             [node0]\nsite = \"bad\\nsite\"\n",
+        )
+        .is_err());
     }
 
     #[test]

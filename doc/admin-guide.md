@@ -177,11 +177,17 @@ Cluster 0 remains in `single-node` mode as workers join. Elevate once via
 
 ```bash
 clu sudo clu node add --ssh ubuntu@203.0.113.11
+# Optional multi-site placement (defaults to `default`):
+clu sudo clu node add --ssh ubuntu@203.0.113.11 --site us
 ```
 
 Hostnames (`worker-1`, `worker-2`, ...) and WireGuard endpoints are
 auto-inferred from `--ssh` (pass an explicit hostname or `--node-endpoint`
-only when overriding).
+only when overriding). To assign or change a site on an existing node:
+
+```bash
+clu sudo clu node set-site worker-1 us
+```
 
 ### Pull join (NATted edge nodes or cloud-init VMs)
 
@@ -194,6 +200,34 @@ clu sudo clu node add pi-edge-1 --out-dir ./pi-edge-1
 Each worker generates local WireGuard, P-384, and ML-KEM-1024 keys, joins
 `wg0` and `k3s-agent`, starts `clud.service`, and applies the cluster's SSH
 seal policy after `clud` is active.
+
+## Storage pools (`clu df` and `clu storage`)
+
+Ulti-cloud exposes distributed block storage through a three-layer Linux
+model (**Disks → Storage Pools → Volumes**) backed by Longhorn V1 on each
+node's root filesystem (`/var/lib/ucloud/storage`), with a clamped OS reserve
+(`15%`, floored at `15 GiB` / `20%` on `<40 GiB` VMs, capped at `100 GiB`)
+protecting OS daemons and `k3s`:
+
+- **Zero-config defaults:** `ucloud-ctl` auto-maintains one 2-copy pool per
+  active site (marking the primary site default, e.g. `ucloud` or
+  `ucloud-us`) plus a cluster-wide 1-copy `strict-local` `scratch` pool
+  (`ucloud-scratch`). Replicas stay strictly within one site (never
+  replicated synchronously across WAN links). Single-node pools safely cap at
+  1 copy and automatically promote both the `StorageClass` and existing
+  volumes to 2 copies when a second node joins.
+- **Inspect storage and manage custom tiers:**
+  ```bash
+  clu df                           # 1 line per pool (raw, usable, avail)
+  clu df --nodes                   # per-node root filesystem & reserve
+  clu df --volumes                 # PVCs and Longhorn replica health
+
+  clu sudo
+  clu storage pool create fast --site us --media nvme --replicas 2
+  clu storage pool set-default fast
+  clu storage pool delete fast
+  clu sudo -k
+  ```
 
 ## Step 5: Enable HA mode and promote controllers
 
@@ -343,12 +377,12 @@ over `wg0` mTLS while `TCP 22` remains sealed:
 
 ```bash
 # Upgrade ucloud-node from a GitHub Release (verifies Keyless Sigstore + SHA-256)
-clu sudo --ttl 30m clu cluster upgrade --version v0.1.1 --repo <owner>/ucloud
+clu sudo --ttl 30m clu cluster upgrade --version v0.2.0 --repo <owner>/ucloud
 
 # Upgrade ucloud-node from a locally built .deb (zero SSH, staged over mTLS)
 python3 scripts/build-deb.py --bin-dir target/release --out-dir target/debian
 clu sudo --ttl 30m clu cluster upgrade \
-  --deb target/debian/ucloud-node_0.1.1_amd64.deb
+  --deb target/debian/ucloud-node_0.2.0_amd64.deb
 
 # Upgrade k3s and/or ucloud-etcd using pinned SHA-256 digests
 clu sudo --ttl 30m clu cluster upgrade \

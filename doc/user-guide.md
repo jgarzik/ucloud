@@ -41,6 +41,8 @@ Inspect cluster health, nodes, bare-metal hardware, and principals:
 
 ```bash
 clu status             # or: clu cluster status (includes fleet capacity)
+clu df                 # storage pools, honest capacity, and StorageClasses
+clu df --volumes       # your PVCs and Longhorn replica health
 clu node list          # alias: clu node ls (add --all for revoked nodes)
 clu node show --all    # alias: clu node inspect [node]
 clu user show          # alias: clu user inspect [user] (includes quota)

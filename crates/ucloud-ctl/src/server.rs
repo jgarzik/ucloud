@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use axum::extract::{DefaultBodyLimit, Extension, Path, State};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -84,6 +84,12 @@ use crate::promote::{
     report_promotion_result, submit_promotion_csrs,
 };
 use crate::state::{merge_node_status, AppState};
+use crate::storage::{
+    create_storage_pool, delete_storage_pool, get_storage_df,
+    get_storage_pool, is_longhorn_enabled_for_fleet, list_storage_pools,
+    load_storage_pools_readonly, reconcile_cluster_storage,
+    set_default_storage_pool, set_node_site, update_storage_pool,
+};
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
     list_json, put_json,
@@ -103,9 +109,30 @@ pub struct PeerClientCert(pub Option<String>);
 #[derive(Clone, Copy)]
 pub struct PeerSocketAddr(pub SocketAddr);
 
+fn storage_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/nodes/{node_id}/site", put(set_node_site))
+        .route("/v1/storage/df", get(get_storage_df))
+        .route(
+            "/v1/storage/pools",
+            get(list_storage_pools).post(create_storage_pool),
+        )
+        .route(
+            "/v1/storage/pools/{name}",
+            get(get_storage_pool)
+                .put(update_storage_pool)
+                .delete(delete_storage_pool),
+        )
+        .route(
+            "/v1/storage/pools/{name}/default",
+            post(set_default_storage_pool),
+        )
+}
+
 /// Builds the full `ucloud-ctl` Axum router (API + ACME v2 issuer).
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(storage_routes())
         .route("/v1/health", get(health))
         .route("/v1/manifest", get(get_manifest))
         .route("/v1/status", get(get_status))
@@ -296,6 +323,20 @@ fn spawn_lease_reaper_task(state: AppState) {
     });
 }
 
+fn spawn_storage_reconcile_task(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(LEASE_REAPER_POLL_INTERVAL).await;
+            if let Err(err) = reconcile_cluster_storage(&state).await {
+                warn!(
+                    error = %err,
+                    "background storage reconciliation failed; will retry"
+                );
+            }
+        }
+    });
+}
+
 async fn reap_expired_elevation_leases(state: &AppState) {
     let Ok(leases) = list_json::<ElevationLeaseRecord>(
         state.store(),
@@ -390,6 +431,7 @@ pub async fn serve_tls(
         initial_serial,
     );
     spawn_lease_reaper_task(state.clone());
+    spawn_storage_reconcile_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -691,6 +733,54 @@ pub(crate) fn effective_node_state(
     NodeState::Ready
 }
 
+struct FleetCapacityTotals {
+    cpu_cores: u64,
+    memory_bytes: u64,
+    storage_bytes: u64,
+    unclaimed_storage_bytes: u64,
+    fs_bytes: u64,
+    available_fs_bytes: u64,
+    gpus: u32,
+}
+
+fn aggregate_fleet_capacity(nodes: &[NodeRecord]) -> FleetCapacityTotals {
+    let mut totals = FleetCapacityTotals {
+        cpu_cores: 0,
+        memory_bytes: 0,
+        storage_bytes: 0,
+        unclaimed_storage_bytes: 0,
+        fs_bytes: 0,
+        available_fs_bytes: 0,
+        gpus: 0,
+    };
+    for n in nodes.iter().filter(|n| n.state != NodeState::Revoked) {
+        totals.cpu_cores = totals
+            .cpu_cores
+            .saturating_add(u64::from(n.capabilities.cpu_cores));
+        totals.memory_bytes = totals
+            .memory_bytes
+            .saturating_add(n.capabilities.memory_bytes);
+        totals.gpus = totals
+            .gpus
+            .saturating_add(n.capabilities.effective_gpu_count());
+        if let Some(fs) = &n.capabilities.root_fs {
+            totals.fs_bytes = totals.fs_bytes.saturating_add(fs.total_bytes);
+            totals.available_fs_bytes =
+                totals.available_fs_bytes.saturating_add(fs.available_bytes);
+        }
+        for d in &n.capabilities.disks {
+            totals.storage_bytes =
+                totals.storage_bytes.saturating_add(d.size_bytes);
+            if d.is_unclaimed() {
+                totals.unclaimed_storage_bytes = totals
+                    .unclaimed_storage_bytes
+                    .saturating_add(d.size_bytes);
+            }
+        }
+    }
+    totals
+}
+
 async fn get_status(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -738,27 +828,25 @@ async fn get_status(
         .ssh_unsealed_until
         .filter(|until| manifest.bootstrap_cache.ssh_sealed && *until > now);
 
-    let mut total_cpu_cores: u64 = 0;
-    let mut total_memory_bytes: u64 = 0;
-    let mut total_storage_bytes: u64 = 0;
-    let mut unclaimed_storage_bytes: u64 = 0;
-    let mut total_gpus: u32 = 0;
-    for n in nodes.iter().filter(|n| n.state != NodeState::Revoked) {
-        total_cpu_cores = total_cpu_cores
-            .saturating_add(u64::from(n.capabilities.cpu_cores));
-        total_memory_bytes =
-            total_memory_bytes.saturating_add(n.capabilities.memory_bytes);
-        total_gpus =
-            total_gpus.saturating_add(n.capabilities.effective_gpu_count());
-        for d in &n.capabilities.disks {
-            total_storage_bytes =
-                total_storage_bytes.saturating_add(d.size_bytes);
-            if d.is_unclaimed() {
-                unclaimed_storage_bytes =
-                    unclaimed_storage_bytes.saturating_add(d.size_bytes);
-            }
-        }
-    }
+    let cap = aggregate_fleet_capacity(&nodes);
+    let pools = load_storage_pools_readonly(&state, &nodes)
+        .await
+        .unwrap_or_default();
+    let (storage_engine, storage_engine_ready) =
+        if is_longhorn_enabled_for_fleet(&state, &nodes) {
+            (
+                Some(state.config().storage.distributed_block_engine.clone()),
+                crate::storage::probe_longhorn_ready_cached(&state).await,
+            )
+        } else if state.config().storage.distributed_block_engine == "longhorn"
+        {
+            (Some("local-path".to_string()), k3s_healthy)
+        } else {
+            (
+                Some(state.config().storage.distributed_block_engine.clone()),
+                k3s_healthy,
+            )
+        };
     let default_user_quota = Some(compute_auto_user_quotas(
         &nodes,
         &state.config().user_quotas,
@@ -782,11 +870,16 @@ async fn get_status(
         cert_manager_ready,
         ssh_sealed: manifest.bootstrap_cache.ssh_sealed,
         ssh_unsealed_until,
-        total_cpu_cores,
-        total_memory_bytes,
-        total_storage_bytes,
-        unclaimed_storage_bytes,
-        total_gpus,
+        total_cpu_cores: cap.cpu_cores,
+        total_memory_bytes: cap.memory_bytes,
+        total_storage_bytes: cap.storage_bytes,
+        unclaimed_storage_bytes: cap.unclaimed_storage_bytes,
+        total_fs_bytes: cap.fs_bytes,
+        available_fs_bytes: cap.available_fs_bytes,
+        storage_pool_count: pools.len(),
+        storage_engine,
+        storage_engine_ready,
+        total_gpus: cap.gpus,
         default_user_quota,
     }))
 }
@@ -966,6 +1059,10 @@ async fn register_controller(
     if let Some(ep) = &req.endpoint {
         validate_wg_endpoint(ep)?;
     }
+    if let Some(site) = &req.site {
+        ucloud_core::validate_site_name(site)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    }
 
     let (existing_nodes, manifest_rev) =
         validate_controller_registration(&state, &req).await?;
@@ -989,6 +1086,7 @@ async fn register_controller(
         hostname: req.hostname.clone(),
         role: NodeRole::Controller,
         state: NodeState::Ready,
+        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
         wireguard_ip: req.wireguard_ip,
         wireguard_pubkey: req.wireguard_pubkey,
         endpoint: req.endpoint,
@@ -2821,6 +2919,10 @@ async fn create_node(
         )));
     }
 
+    if let Some(site) = &req.site {
+        ucloud_core::validate_site_name(site)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    }
     let node_id = NodeId::new();
     let wg_ip = state
         .allocate_wireguard_ip(&format!("node:{node_id}"))
@@ -2831,6 +2933,7 @@ async fn create_node(
         hostname: req.hostname.clone(),
         role: req.role,
         state: NodeState::Pending,
+        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
         wireguard_ip: wg_ip,
         wireguard_pubkey: String::new(),
         endpoint: req.endpoint,
@@ -3082,12 +3185,14 @@ async fn node_heartbeat(
         let bg_state = state.clone();
         let bg_node_id = node.node_id.clone();
         let bg_hostname = node.hostname.clone();
+        let bg_site = node.site.clone();
         let bg_caps = node.capabilities.clone();
         tokio::spawn(async move {
             bg_state
                 .maybe_reconcile_node_labels(
                     &bg_node_id,
                     &bg_hostname,
+                    &bg_site,
                     &bg_caps,
                 )
                 .await;
@@ -3854,6 +3959,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("192.168.77.11:51820".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -4307,6 +4413,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -4406,6 +4513,7 @@ mod tests {
                 role: NodeRole::Controller,
                 endpoint: Some("192.168.77.12:51820".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -4534,6 +4642,7 @@ mod tests {
             .json(&RegisterControllerRequest {
                 node_id: node2_id.clone(),
                 hostname: "node2".to_string(),
+                site: None,
                 wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
                 wireguard_pubkey: n2_wg.public_key_b64.clone(),
                 endpoint: Some("192.168.77.12:51820".to_string()),
@@ -4677,6 +4786,7 @@ mod tests {
             hostname: "node2".to_string(),
             role: NodeRole::Controller,
             state: NodeState::Ready,
+            site: ucloud_core::default_node_site(),
             wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
             wireguard_pubkey: String::new(),
             endpoint: None,
@@ -5169,6 +5279,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("192.168.77.20:51820\nPostUp = id".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -5188,6 +5299,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("192.168.77.21:51820".to_string()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -5443,6 +5555,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6078,6 +6191,7 @@ mod tests {
                     role: NodeRole::Worker,
                     endpoint: None,
                     keep_breakglass_ssh: false,
+                    site: None,
                 })
                 .send()
                 .await
@@ -6134,6 +6248,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: Some("203.0.113.20:51820".into()),
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6474,6 +6589,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6748,6 +6864,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -6896,6 +7013,7 @@ mod tests {
                 role: NodeRole::Worker,
                 endpoint: None,
                 keep_breakglass_ssh: false,
+                site: None,
             })
             .send()
             .await
@@ -7030,5 +7148,249 @@ mod tests {
             .unwrap();
         assert!(!q2.is_override);
         assert!(q2.effective.is_unlimited());
+    }
+
+    fn sample_fs_caps(
+        total_gib: u64,
+        media: ucloud_core::DiskMediaType,
+    ) -> NodeCapabilities {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = total_gib * GIB;
+        NodeCapabilities {
+            cpu_cores: 8,
+            memory_bytes: 32 * GIB,
+            root_fs: Some(ucloud_core::RootFilesystemStats {
+                mountpoint: "/".to_string(),
+                total_bytes: total,
+                used_bytes: 10 * GIB,
+                available_bytes: total - 10 * GIB,
+                reserved_bytes: ucloud_core::compute_storage_reserve_bytes(
+                    total,
+                ),
+                media_type: Some(media),
+            }),
+            ..NodeCapabilities::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_pools_site_assignment_and_df_auto_topology() {
+        use ucloud_api::{SetNodeSiteRequest, StorageDfResponse};
+        use ucloud_core::DiskMediaType;
+
+        let srv = spawn_test_server().await;
+
+        // Fresh 1-node cluster auto-creates `default` (effective=1/2) & `scratch`.
+        let df0: StorageDfResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/storage/df", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(df0.engine, "longhorn");
+        let default_pool =
+            df0.pools.iter().find(|p| p.pool.name == "default").unwrap();
+        assert!(default_pool.pool.is_default);
+        assert_eq!(default_pool.pool.replicas, 2);
+        assert_eq!(default_pool.effective_replicas, 1);
+        assert!(df0.pools.iter().any(|p| p.pool.name == "scratch"
+            && p.pool.replicas == 1
+            && p.pool.site == "*"));
+
+        // Move node1 to `east` and join workers in `east` (NVMe) and `west` (HDD).
+        let node0_id = srv.init.bootstrap_bundle.node0_id.clone();
+        let updated_node0: NodeRecord = srv
+            .admin
+            .put(format!("{}/v1/nodes/{node0_id}/site", srv.base))
+            .json(&SetNodeSiteRequest {
+                site: "east".to_string(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_node0.site, "east");
+
+        let east2 = join_worker_with_caps(
+            &srv,
+            "east-2",
+            sample_fs_caps(1000, DiskMediaType::Nvme),
+        )
+        .await;
+        let east3 = join_worker_with_caps(
+            &srv,
+            "east-3",
+            sample_fs_caps(400, DiskMediaType::Nvme),
+        )
+        .await;
+        let west1 = join_worker_with_caps(
+            &srv,
+            "west-1",
+            sample_fs_caps(2000, DiskMediaType::Hdd),
+        )
+        .await;
+        for (nid, site) in [
+            (&east2.node.node_id, "east"),
+            (&east3.node.node_id, "east"),
+            (&west1.node.node_id, "west"),
+        ] {
+            let r = srv
+                .admin
+                .put(format!("{}/v1/nodes/{nid}/site", srv.base))
+                .json(&SetNodeSiteRequest {
+                    site: site.to_string(),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+        }
+
+        // `east` auto-becomes default (3 ready nodes -> effective 2); `west` -> 1.
+        // With node0=0 B, east-2=900 GiB pool, east-3=340 GiB pool @ 2x,
+        // heterogeneous placement math caps usable capacity to east-3's 340 GiB!
+        let df1: StorageDfResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/storage/df", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let east_pool =
+            df1.pools.iter().find(|p| p.pool.name == "east").unwrap();
+        assert!(east_pool.pool.is_default);
+        assert_eq!(east_pool.ready_nodes, 3);
+        assert_eq!(east_pool.effective_replicas, 2);
+        assert_eq!(east_pool.storage_class, "ucloud-east");
+        assert_eq!(
+            east_pool.usable_capacity_bytes,
+            340 * 1024 * 1024 * 1024,
+            "heterogeneous 2x pool must cap usable capacity to 340 GiB"
+        );
+        assert!(east_pool.available_bytes <= east_pool.usable_capacity_bytes);
+        let west_pool =
+            df1.pools.iter().find(|p| p.pool.name == "west").unwrap();
+        assert_eq!(west_pool.ready_nodes, 1);
+        assert_eq!(west_pool.effective_replicas, 1);
+        // Empty auto-managed `default` pool is auto-pruned once all nodes move
+        // to explicit sites and zero PVCs reference it.
+        assert!(
+            !df1.pools.iter().any(|p| p.pool.name == "default"),
+            "empty auto-managed `default` pool should be auto-pruned: {:?}",
+            df1.pools
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_pool_crud_enforces_zsp_and_wan_guardrails() {
+        use ucloud_api::{
+            CreateStoragePoolRequest, StoragePoolMutationResponse,
+            UpdateStoragePoolRequest,
+        };
+        use ucloud_core::StorageMediaFilter;
+
+        let srv = spawn_test_server().await;
+
+        // Standing admin is forbidden from mutating storage pools.
+        let denied = srv
+            .standing_admin
+            .post(format!("{}/v1/storage/pools", srv.base))
+            .json(&CreateStoragePoolRequest {
+                name: "fast".to_string(),
+                site: "default".to_string(),
+                media: StorageMediaFilter::Nvme,
+                replicas: 2,
+                set_default: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Cross-site 2-copy pool is rejected (site="*" must use replicas=1).
+        let bad_wan = srv
+            .admin
+            .post(format!("{}/v1/storage/pools", srv.base))
+            .json(&CreateStoragePoolRequest {
+                name: "bad-wan".to_string(),
+                site: "*".to_string(),
+                media: StorageMediaFilter::Any,
+                replicas: 2,
+                set_default: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_wan.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Create custom NVMe pool `fast`, update it, then delete it.
+        let created: StoragePoolMutationResponse = srv
+            .admin
+            .post(format!("{}/v1/storage/pools", srv.base))
+            .json(&CreateStoragePoolRequest {
+                name: "fast".to_string(),
+                site: "default".to_string(),
+                media: StorageMediaFilter::Nvme,
+                replicas: 2,
+                set_default: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created.storage_class, "ucloud-fast");
+        // Without a live k3s kubeconfig, the server must honestly report
+        // deferred k8s sync rather than falsely claiming k8s_applied=true (#21).
+        assert!(!created.k8s_applied);
+        assert!(created.k8s_error.is_some());
+
+        let updated: StoragePoolMutationResponse = srv
+            .admin
+            .put(format!("{}/v1/storage/pools/fast", srv.base))
+            .json(&UpdateStoragePoolRequest {
+                replicas: Some(3),
+                ..UpdateStoragePoolRequest::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated.pool.replicas, 3);
+
+        // Cannot delete default pool or built-in scratch pool.
+        let del_def = srv
+            .admin
+            .delete(format!("{}/v1/storage/pools/default", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_def.status(), reqwest::StatusCode::BAD_REQUEST);
+        let del_scratch = srv
+            .admin
+            .delete(format!("{}/v1/storage/pools/scratch", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_scratch.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Deleting custom `fast` pool succeeds.
+        let del_fast = srv
+            .admin
+            .delete(format!("{}/v1/storage/pools/fast", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert!(del_fast.status().is_success());
     }
 }

@@ -74,6 +74,12 @@ struct AppStateInner {
     label_sync_backoff_until:
         tokio::sync::Mutex<BTreeMap<NodeId, std::time::Instant>>,
     quota_reconcile_lock: tokio::sync::Mutex<()>,
+    storage_reconcile_lock: tokio::sync::Mutex<()>,
+    storage_pool_lock: tokio::sync::Mutex<()>,
+    longhorn_chart_applied_version: tokio::sync::Mutex<Option<String>>,
+    builtin_defaults_unmarked: std::sync::atomic::AtomicBool,
+    storage_engine_ready_cache:
+        tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
     dirty_quota_users: tokio::sync::Mutex<HashSet<String>>,
     synced_default_quota: tokio::sync::Mutex<Option<UserQuotaDefaults>>,
 }
@@ -122,6 +128,13 @@ impl AppState {
                     BTreeMap::new(),
                 ),
                 quota_reconcile_lock: tokio::sync::Mutex::new(()),
+                storage_reconcile_lock: tokio::sync::Mutex::new(()),
+                storage_pool_lock: tokio::sync::Mutex::new(()),
+                longhorn_chart_applied_version: tokio::sync::Mutex::new(None),
+                builtin_defaults_unmarked: std::sync::atomic::AtomicBool::new(
+                    false,
+                ),
+                storage_engine_ready_cache: tokio::sync::Mutex::new(None),
                 dirty_quota_users: tokio::sync::Mutex::new(HashSet::new()),
                 synced_default_quota: tokio::sync::Mutex::new(None),
             }),
@@ -188,6 +201,13 @@ impl AppState {
                     BTreeMap::new(),
                 ),
                 quota_reconcile_lock: tokio::sync::Mutex::new(()),
+                storage_reconcile_lock: tokio::sync::Mutex::new(()),
+                storage_pool_lock: tokio::sync::Mutex::new(()),
+                longhorn_chart_applied_version: tokio::sync::Mutex::new(None),
+                builtin_defaults_unmarked: std::sync::atomic::AtomicBool::new(
+                    false,
+                ),
+                storage_engine_ready_cache: tokio::sync::Mutex::new(None),
                 dirty_quota_users: tokio::sync::Mutex::new(HashSet::new()),
                 synced_default_quota: tokio::sync::Mutex::new(None),
             }),
@@ -268,6 +288,71 @@ impl AppState {
         self.inner.quota_reconcile_lock.lock().await
     }
 
+    /// Serializes storage pool / Longhorn Kubernetes reconciliation.
+    pub async fn lock_storage_reconcile(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.storage_reconcile_lock.lock().await
+    }
+
+    /// Serializes storage pool etcd read-modify-write mutations (inner lock;
+    /// never held while acquiring `storage_reconcile_lock`).
+    pub async fn lock_storage_pool(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.storage_pool_lock.lock().await
+    }
+
+    pub async fn longhorn_chart_applied_version(&self) -> Option<String> {
+        self.inner
+            .longhorn_chart_applied_version
+            .lock()
+            .await
+            .clone()
+    }
+
+    pub async fn mark_longhorn_chart_applied(&self, version: &str) {
+        *self.inner.longhorn_chart_applied_version.lock().await =
+            Some(version.to_string());
+    }
+
+    #[must_use]
+    pub fn builtin_defaults_unmarked(&self) -> bool {
+        self.inner
+            .builtin_defaults_unmarked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn mark_builtin_defaults_unmarked(&self) {
+        self.inner
+            .builtin_defaults_unmarked
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub async fn cached_storage_engine_ready(
+        &self,
+        ttl: std::time::Duration,
+    ) -> Option<bool> {
+        let guard = self.inner.storage_engine_ready_cache.lock().await;
+        guard
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < ttl)
+            .map(|(_, ready)| *ready)
+    }
+
+    pub async fn set_storage_engine_ready(&self, ready: bool) {
+        *self.inner.storage_engine_ready_cache.lock().await =
+            Some((std::time::Instant::now(), ready));
+    }
+
+    /// Clears any heartbeat label-sync backoff for `node_id` so explicit admin
+    /// updates (e.g. `node set-site`) reconcile immediately.
+    pub async fn clear_node_label_backoff(&self, node_id: &NodeId) {
+        self.inner
+            .label_sync_backoff_until
+            .lock()
+            .await
+            .remove(node_id);
+    }
+
     /// Marks a user whose Kubernetes quota reconcile failed so the background
     /// reconciler retries them on subsequent heartbeats.
     pub async fn mark_quota_user_dirty(&self, username: &str) {
@@ -291,6 +376,7 @@ impl AppState {
         &self,
         node_id: &NodeId,
         hostname: &str,
+        site: &str,
         caps: &NodeCapabilities,
     ) {
         const LABEL_RETRY_BACKOFF: std::time::Duration =
@@ -298,7 +384,7 @@ impl AppState {
         if self.kubeconfig().is_none() || caps.cpu_cores == 0 {
             return;
         }
-        let desired = crate::k8s::render_node_capability_labels(caps);
+        let desired = crate::k8s::render_node_capability_labels(site, caps);
         {
             let guard = self.inner.synced_node_labels.lock().await;
             if guard.get(node_id) == Some(&desired) {
@@ -321,6 +407,7 @@ impl AppState {
         let ok = crate::k8s::reconcile_node_labels(
             self.kubeconfig(),
             hostname,
+            site,
             caps,
         )
         .await;
@@ -904,6 +991,7 @@ async fn seed_initial_store(
         hostname: bundle.config.node0.hostname.clone(),
         role: NodeRole::Controller,
         state: NodeState::Ready,
+        site: bundle.config.node0.site.clone(),
         wireguard_ip: bundle.node0_wg_ip,
         wireguard_pubkey: bundle.node0_wg_public_key.clone(),
         endpoint: Some(format!(

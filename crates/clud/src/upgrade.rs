@@ -477,21 +477,9 @@ async fn apply_ucloud_node_deb_upgrade(
             });
         }
     }
-    // Reconcile k3s node survival reservations drop-in on upgraded nodes (#2)
-    // and restart k3s/k3s-agent if newly installed or updated.
-    if let Ok(true) = crate::bootstrap::ensure_k3s_reservations_config() {
-        let k3s_unit = match state.role {
-            NodeRole::Controller => "k3s",
-            NodeRole::Worker => "k3s-agent",
-        };
-        if let Err(err) = run_cmd("systemctl", &["restart", k3s_unit]) {
-            warn!(
-                unit = k3s_unit,
-                error = %err,
-                "failed to restart k3s after applying reservations drop-in"
-            );
-        }
-    }
+    // Host-level k3s reservations reconciliation runs on startup of the newly
+    // installed `clud` binary (before upgrade commit) so N-1 -> N upgrades
+    // always apply the new release's drop-in config.
     Ok(())
 }
 

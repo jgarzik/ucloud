@@ -7,6 +7,7 @@ mod format;
 mod interview;
 mod kubeconfig;
 mod net;
+mod storage;
 mod sudo;
 mod sudo_cache;
 mod upgrade;
@@ -105,6 +106,25 @@ enum Command {
     /// Display Cluster 0 health, manifest revisions, and inventory summary.
     Status,
 
+    /// Display cluster-wide storage pool, node filesystem, and volume usage (`df`).
+    Df {
+        /// Show per-node root filesystem capacity, reserve, and pool membership.
+        #[arg(long, conflicts_with = "volumes")]
+        nodes: bool,
+        /// Show Kubernetes PVCs and Longhorn replica health.
+        #[arg(long)]
+        volumes: bool,
+        /// Filter output to a specific site (e.g. `us`, `eu`).
+        #[arg(long)]
+        site: Option<String>,
+    },
+
+    /// Manage declarative cluster storage pools and inspect volumes.
+    Storage {
+        #[command(subcommand)]
+        action: StorageCmd,
+    },
+
     /// Display active local principal, role, cert expiry, and WireGuard info.
     Whoami,
 
@@ -184,6 +204,9 @@ struct BootstrapArgs {
     /// Override controller hostname during Stage 2 CSR ceremony.
     #[arg(long)]
     hostname: Option<String>,
+    /// Site label for Node 0 (defaults to `default`; e.g. `us`, `eu`, `sgp`).
+    #[arg(long)]
+    site: Option<String>,
     /// Override external IP/hostname advertised in manifest and TLS SANs.
     #[arg(long)]
     node_endpoint: Option<String>,
@@ -666,43 +689,49 @@ enum WgCmd {
     Revoke { device_id: String },
 }
 
+#[derive(clap::Args)]
+struct NodeAddArgs {
+    /// Optional node hostname (auto-assigns `worker-1`, `worker-2`, ... or `node2`, ...).
+    hostname: Option<String>,
+    #[arg(long, value_enum, default_value_t = CliNodeRole::Worker)]
+    role: CliNodeRole,
+    /// Site label for this node (defaults to `default`; e.g. `us`, `sgp`).
+    #[arg(long)]
+    site: Option<String>,
+    /// Optional WireGuard endpoint (`host` or `host:port`; auto-inferred from `--ssh`, or `none` for NAT-only).
+    #[arg(long)]
+    node_endpoint: Option<String>,
+    #[arg(long)]
+    keep_breakglass_ssh: bool,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// SSH target (e.g. `ubuntu@203.0.113.11`) to join immediately.
+    #[arg(long)]
+    ssh: Option<String>,
+    #[arg(long, default_value_t = 22)]
+    ssh_port: u16,
+    #[arg(long)]
+    ssh_key: Option<PathBuf>,
+    #[arg(long)]
+    stage_bins: Option<PathBuf>,
+    /// Path to a verified `ucloud-node_<ver>_<arch>.deb` package to install.
+    #[arg(long)]
+    deb: Option<PathBuf>,
+    #[arg(long)]
+    binary_base_url: Option<String>,
+    /// Offline recovery kit path (for controller ceremonies when root is offline).
+    #[arg(long)]
+    kit: Option<PathBuf>,
+    #[arg(long)]
+    passphrase: Option<String>,
+    #[arg(long = "share")]
+    shares: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum NodeCmd {
     /// Register a new node and join via SSH (or emit pull-join artifacts).
-    Add {
-        /// Optional node hostname (auto-assigns `worker-1`, `worker-2`, ... or `node2`, ...).
-        hostname: Option<String>,
-        #[arg(long, value_enum, default_value_t = CliNodeRole::Worker)]
-        role: CliNodeRole,
-        /// Optional WireGuard endpoint (`host` or `host:port`; auto-inferred from `--ssh`, or `none` for NAT-only).
-        #[arg(long)]
-        node_endpoint: Option<String>,
-        #[arg(long)]
-        keep_breakglass_ssh: bool,
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-        /// SSH target (e.g. `ubuntu@203.0.113.11`) to join immediately.
-        #[arg(long)]
-        ssh: Option<String>,
-        #[arg(long, default_value_t = 22)]
-        ssh_port: u16,
-        #[arg(long)]
-        ssh_key: Option<PathBuf>,
-        #[arg(long)]
-        stage_bins: Option<PathBuf>,
-        /// Path to a verified `ucloud-node_<ver>_<arch>.deb` package to install.
-        #[arg(long)]
-        deb: Option<PathBuf>,
-        #[arg(long)]
-        binary_base_url: Option<String>,
-        /// Offline recovery kit path (for controller ceremonies when root is offline).
-        #[arg(long)]
-        kit: Option<PathBuf>,
-        #[arg(long)]
-        passphrase: Option<String>,
-        #[arg(long = "share")]
-        shares: Vec<String>,
-    },
+    Add(NodeAddArgs),
     /// List registered nodes, endpoints, hardware summary, and mesh IPs.
     #[command(visible_alias = "ls")]
     List {
@@ -742,6 +771,13 @@ enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Set or update a node's site label (e.g. `us`, `sgp`; requires `clu sudo`).
+    SetSite {
+        /// Node hostname or ID (`node_...`).
+        node: String,
+        /// Site label (lowercase DNS label, e.g. `us`, `eu`, `sgp`).
+        site: String,
+    },
     /// Revoke a node (workers directly; controllers via Org-Root CA revocation).
     Revoke {
         /// Node hostname or ID (`node_...`).
@@ -754,6 +790,94 @@ enum NodeCmd {
         #[arg(long = "share")]
         shares: Vec<String>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliStorageMedia {
+    Any,
+    Nvme,
+    Ssd,
+    Hdd,
+}
+
+impl From<CliStorageMedia> for ucloud_core::StorageMediaFilter {
+    fn from(m: CliStorageMedia) -> Self {
+        match m {
+            CliStorageMedia::Any => Self::Any,
+            CliStorageMedia::Nvme => Self::Nvme,
+            CliStorageMedia::Ssd => Self::Ssd,
+            CliStorageMedia::Hdd => Self::Hdd,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum StorageCmd {
+    /// Display cluster-wide storage pool, node, or volume usage (same as `clu df`).
+    Df {
+        #[arg(long, conflicts_with = "volumes")]
+        nodes: bool,
+        #[arg(long)]
+        volumes: bool,
+        #[arg(long)]
+        site: Option<String>,
+    },
+    /// List persistent volumes (PVCs) and Longhorn replica health.
+    #[command(visible_alias = "vol")]
+    Volumes {
+        #[arg(long)]
+        site: Option<String>,
+    },
+    /// List, inspect, create, update, and delete declarative storage pools.
+    Pool {
+        #[command(subcommand)]
+        action: StoragePoolCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum StoragePoolCmd {
+    /// List declarative storage pools and honest capacity.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Filter output to a specific site (e.g. `us`, `eu`).
+        #[arg(long)]
+        site: Option<String>,
+    },
+    /// Show detailed configuration and capacity for one storage pool.
+    #[command(visible_alias = "inspect")]
+    Show { name: String },
+    /// Create a custom declarative storage pool (requires `clu sudo`).
+    Create {
+        name: String,
+        /// Target site name (e.g. `us`, `eu`) or `*` (1-copy local only).
+        #[arg(long)]
+        site: String,
+        /// Media filter (`any`, `nvme`, `ssd`, `hdd`).
+        #[arg(long, value_enum, default_value_t = CliStorageMedia::Any)]
+        media: CliStorageMedia,
+        /// Target replica count (1, 2, or 3).
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
+        replicas: u8,
+        /// Make this pool the cluster default StorageClass.
+        #[arg(long = "default")]
+        set_default: bool,
+    },
+    /// Update a storage pool's media filter, replica count, or default flag (requires `clu sudo`).
+    Update {
+        name: String,
+        #[arg(long, value_enum)]
+        media: Option<CliStorageMedia>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
+        replicas: Option<u8>,
+        #[arg(long = "default")]
+        set_default: bool,
+    },
+    /// Mark a storage pool as the cluster default StorageClass (requires `clu sudo`).
+    SetDefault { name: String },
+    /// Delete a custom storage pool (requires `clu sudo`).
+    #[command(visible_aliases = ["rm", "remove"])]
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]
@@ -851,26 +975,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             force,
         }),
         Command::Bootstrap(b) => {
-            ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
-                org: cli.org,
-                ssh: SshTarget {
-                    target: b.ssh,
-                    port: b.ssh_port,
-                    ssh_key: b.ssh_key,
-                },
-                hostname_override: b.hostname,
-                node_endpoint: b.node_endpoint,
-                ha_peers: b.ha_peers,
-                connect: b.connect,
-                seal: b.seal,
-                stage_bins: b.stage_bins,
-                deb: b.deb,
-                kit: b.kit,
-                passphrase: b.passphrase,
-                shares: b.shares,
-                endpoint_override: cli.endpoint,
-            })
-            .await
+            dispatch_bootstrap(cli.org, cli.endpoint, b).await
         }
         Command::Cluster { action } => {
             dispatch_cluster(action, cli.org.as_deref(), cli.endpoint).await
@@ -880,6 +985,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Status => {
             commands::cmd_status(cli.org.as_deref(), cli.endpoint).await
+        }
+        Command::Df {
+            nodes,
+            volumes,
+            site,
+        } => {
+            storage::cmd_storage_df(
+                cli.org.as_deref(),
+                cli.endpoint,
+                nodes,
+                volumes,
+                site.as_deref(),
+            )
+            .await
+        }
+        Command::Storage { action } => {
+            dispatch_storage(action, cli.org.as_deref(), cli.endpoint).await
         }
         Command::Whoami => commands::cmd_whoami(cli.org.as_deref()),
         Command::Wg { action } => {
@@ -1274,45 +1396,59 @@ async fn dispatch_wg(
     }
 }
 
+async fn dispatch_bootstrap(
+    org: Option<String>,
+    endpoint: Option<String>,
+    b: BootstrapArgs,
+) -> Result<()> {
+    ceremony::cmd_bootstrap_ceremony(BootstrapCeremonyOpts {
+        org,
+        ssh: SshTarget {
+            target: b.ssh,
+            port: b.ssh_port,
+            ssh_key: b.ssh_key,
+        },
+        hostname_override: b.hostname,
+        site: b.site,
+        node_endpoint: b.node_endpoint,
+        ha_peers: b.ha_peers,
+        connect: b.connect,
+        seal: b.seal,
+        stage_bins: b.stage_bins,
+        deb: b.deb,
+        kit: b.kit,
+        passphrase: b.passphrase,
+        shares: b.shares,
+        endpoint_override: endpoint,
+    })
+    .await
+}
+
 async fn dispatch_node(
     action: NodeCmd,
     org: Option<String>,
     endpoint: Option<String>,
 ) -> Result<()> {
     match action {
-        NodeCmd::Add {
-            hostname,
-            role,
-            node_endpoint,
-            keep_breakglass_ssh,
-            out_dir,
-            ssh,
-            ssh_port,
-            ssh_key,
-            stage_bins,
-            deb,
-            binary_base_url,
-            kit,
-            passphrase,
-            shares,
-        } => {
+        NodeCmd::Add(a) => {
             commands::cmd_node_add(NodeAddOpts {
                 org,
                 endpoint,
-                hostname,
-                role: role.into(),
-                node_endpoint,
-                keep_breakglass_ssh,
-                out_dir,
-                ssh_target: ssh,
-                ssh_port,
-                ssh_key,
-                stage_bins_dir: stage_bins,
-                deb,
-                binary_base_url,
-                kit,
-                passphrase,
-                shares,
+                hostname: a.hostname,
+                role: a.role.into(),
+                site: a.site,
+                node_endpoint: a.node_endpoint,
+                keep_breakglass_ssh: a.keep_breakglass_ssh,
+                out_dir: a.out_dir,
+                ssh_target: a.ssh,
+                ssh_port: a.ssh_port,
+                ssh_key: a.ssh_key,
+                stage_bins_dir: a.stage_bins,
+                deb: a.deb,
+                binary_base_url: a.binary_base_url,
+                kit: a.kit,
+                passphrase: a.passphrase,
+                shares: a.shares,
             })
             .await
         }
@@ -1358,6 +1494,10 @@ async fn dispatch_node(
             )
             .await
         }
+        NodeCmd::SetSite { node, site } => {
+            storage::cmd_node_set_site(org.as_deref(), endpoint, &node, &site)
+                .await
+        }
         NodeCmd::Revoke {
             node,
             kit,
@@ -1374,6 +1514,89 @@ async fn dispatch_node(
             )
             .await
         }
+    }
+}
+
+async fn dispatch_storage(
+    action: StorageCmd,
+    org: Option<&str>,
+    endpoint: Option<String>,
+) -> Result<()> {
+    match action {
+        StorageCmd::Df {
+            nodes,
+            volumes,
+            site,
+        } => {
+            storage::cmd_storage_df(
+                org,
+                endpoint,
+                nodes,
+                volumes,
+                site.as_deref(),
+            )
+            .await
+        }
+        StorageCmd::Volumes { site } => {
+            storage::cmd_storage_df(
+                org,
+                endpoint,
+                false,
+                true,
+                site.as_deref(),
+            )
+            .await
+        }
+        StorageCmd::Pool { action } => match action {
+            StoragePoolCmd::List { site } => {
+                storage::cmd_storage_pool_list(org, endpoint, site.as_deref())
+                    .await
+            }
+            StoragePoolCmd::Show { name } => {
+                storage::cmd_storage_pool_show(org, endpoint, &name).await
+            }
+            StoragePoolCmd::Create {
+                name,
+                site,
+                media,
+                replicas,
+                set_default,
+            } => {
+                storage::cmd_storage_pool_create(
+                    org,
+                    endpoint,
+                    name,
+                    site,
+                    media.into(),
+                    replicas,
+                    set_default,
+                )
+                .await
+            }
+            StoragePoolCmd::Update {
+                name,
+                media,
+                replicas,
+                set_default,
+            } => {
+                storage::cmd_storage_pool_update(
+                    org,
+                    endpoint,
+                    &name,
+                    media.map(Into::into),
+                    replicas,
+                    if set_default { Some(true) } else { None },
+                )
+                .await
+            }
+            StoragePoolCmd::SetDefault { name } => {
+                storage::cmd_storage_pool_set_default(org, endpoint, &name)
+                    .await
+            }
+            StoragePoolCmd::Delete { name } => {
+                storage::cmd_storage_pool_delete(org, endpoint, &name).await
+            }
+        },
     }
 }
 

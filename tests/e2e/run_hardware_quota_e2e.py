@@ -550,7 +550,12 @@ def main() -> int:
         st_out = run_clu(
             bin_dir, cfg_dir, ["--endpoint", endpoint, "status"]
         ).stdout
-        assert "Capacity:" in st_out and "2.0 GiB free" in st_out, st_out
+        assert (
+            "Capacity:" in st_out
+            and "fs (" in st_out
+            and "avail)" in st_out
+            and "2.0 GiB free" in st_out
+        ), st_out
         assert "0 GPUs" in st_out, st_out
         assert "User Quota:   unlimited" in st_out, st_out
 

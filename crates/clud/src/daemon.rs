@@ -61,6 +61,92 @@ pub struct NodeStateFile {
     pub applied_allow_breakglass_ssh: Option<bool>,
 }
 
+#[derive(Default)]
+struct HostStartupTasks {
+    k3s_reservations_done: bool,
+    storage_prereqs_done: bool,
+    last_prereqs_attempt: Option<std::time::Instant>,
+    storage_prereqs_task: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+/// Polls or spawns Longhorn OS prerequisites (`open-iscsi`, `nfs-common`,
+/// `iscsid`) completely off the heartbeat loop so slow `apt-get` runs never
+/// stall heartbeats, SSH seal enforcement, or upgrade watchdogs.
+async fn poll_background_storage_prereqs(
+    tasks: &mut HostStartupTasks,
+    retry_cooldown: Duration,
+    spawn_fn: impl FnOnce() -> tokio::task::JoinHandle<Result<()>>,
+) {
+    if let Some(handle) = tasks.storage_prereqs_task.as_ref() {
+        if !handle.is_finished() {
+            return;
+        }
+    }
+    if let Some(handle) = tasks.storage_prereqs_task.take() {
+        match handle.await {
+            Ok(Ok(())) => tasks.storage_prereqs_done = true,
+            Ok(Err(err)) => warn!(
+                error = %err,
+                "failed to reconcile Longhorn host storage prerequisites; \
+                 will retry"
+            ),
+            Err(err) => warn!(
+                error = %err,
+                "storage prerequisites worker panicked; will retry"
+            ),
+        }
+    }
+    let retry_due = tasks
+        .last_prereqs_attempt
+        .is_none_or(|t| t.elapsed() >= retry_cooldown);
+    if !tasks.storage_prereqs_done && retry_due {
+        tasks.last_prereqs_attempt = Some(std::time::Instant::now());
+        tasks.storage_prereqs_task = Some(spawn_fn());
+    }
+}
+
+/// Reconciles k3s reservations drop-in BEFORE upgrade commit (preserving
+/// serial HA controller ordering) and waits briefly for k3s to become active
+/// again when a restart occurred.
+async fn reconcile_k3s_reservations_before_commit(
+    driver: &dyn OsDriver,
+    role: NodeRole,
+    done: &mut bool,
+) -> bool {
+    if *done {
+        return true;
+    }
+    match driver.reconcile_k3s_reservations(role) {
+        Ok(restarted) => {
+            if restarted {
+                for _ in 0..30 {
+                    if driver.is_k3s_active(role) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            if driver.is_k3s_active(role) {
+                *done = true;
+                true
+            } else {
+                warn!(
+                    "k3s not yet active after reservations restart; deferring \
+                     upgrade commit until next heartbeat"
+                );
+                false
+            }
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to reconcile k3s reservations drop-in; will retry"
+            );
+            false
+        }
+    }
+}
+
 /// Runs the continuous node reconciliation and heartbeat loop.
 pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     let driver = UbuntuLtsDriver;
@@ -76,6 +162,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     );
 
     let mut needs_startup_reconcile = true;
+    let mut startup_tasks = HostStartupTasks::default();
     loop {
         if let Err(err) = reconcile_local_ssh_policy(
             &driver,
@@ -91,12 +178,23 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             &state_path,
             &mut state,
             needs_startup_reconcile,
+            &mut startup_tasks.k3s_reservations_done,
         )
         .await
         {
             Ok(reconciled) => {
                 if reconciled {
                     needs_startup_reconcile = false;
+                    poll_background_storage_prereqs(
+                        &mut startup_tasks,
+                        Duration::from_secs(60),
+                        || {
+                            tokio::task::spawn_blocking(|| {
+                                UbuntuLtsDriver.ensure_storage_host_prereqs()
+                            })
+                        },
+                    )
+                    .await;
                 } else {
                     record_pending_upgrade_hb_failure(
                         state_dir,
@@ -154,12 +252,32 @@ fn reconcile_local_ssh_policy(
     Ok(())
 }
 
+fn build_heartbeat_request(
+    driver: &dyn OsDriver,
+    role: NodeRole,
+) -> NodeHeartbeatRequest {
+    let capabilities = driver.collect_capabilities();
+    let k3s_ready =
+        capabilities.k3s_version.is_some() && driver.is_k3s_active(role);
+    let boot_id = driver.read_boot_id();
+    let (reboot_required, reboot_required_pkgs) =
+        driver.detect_reboot_required();
+    NodeHeartbeatRequest {
+        capabilities,
+        k3s_ready,
+        boot_id,
+        reboot_required,
+        reboot_required_pkgs,
+    }
+}
+
 async fn heartbeat_once(
     driver: &dyn OsDriver,
     state_dir: &Path,
     state_path: &Path,
     state: &mut NodeStateFile,
     force_reconcile: bool,
+    k3s_reservations_done: &mut bool,
 ) -> Result<bool> {
     let manifest_path = state_dir.join("manifest.json");
     let current_manifest =
@@ -173,19 +291,7 @@ async fn heartbeat_once(
         &key_pem,
     )?;
 
-    let capabilities = driver.collect_capabilities();
-    let k3s_ready =
-        capabilities.k3s_version.is_some() && driver.is_k3s_active(state.role);
-    let boot_id = driver.read_boot_id();
-    let (reboot_required, reboot_required_pkgs) =
-        driver.detect_reboot_required();
-    let req = NodeHeartbeatRequest {
-        capabilities,
-        k3s_ready,
-        boot_id,
-        reboot_required,
-        reboot_required_pkgs,
-    };
+    let req = build_heartbeat_request(driver, state.role);
 
     for ep in &current_manifest.bootstrap_cache.cluster0_endpoints {
         let url = format!(
@@ -213,16 +319,29 @@ async fn heartbeat_once(
             body,
             force_reconcile,
         )?;
-        // Deliver any pending post-restart upgrade commit or rollback report
-        // before processing new directives so we never re-apply the same plan.
-        let committed_plan_id = flush_upgrade_watchdog_state(
-            &client,
-            ep,
-            &updated_manifest,
-            state_dir,
-            &state.node_id,
+        // Reconcile k3s reservations drop-in (and any k3s restart) BEFORE
+        // committing a pending rolling upgrade so HA controllers never restart
+        // k3s concurrently across the quorum gate.
+        let k3s_ready_for_commit = reconcile_k3s_reservations_before_commit(
+            driver,
+            state.role,
+            k3s_reservations_done,
         )
         .await;
+        // Deliver any pending post-restart upgrade commit or rollback report
+        // before processing new directives so we never re-apply the same plan.
+        let committed_plan_id = if k3s_ready_for_commit {
+            flush_upgrade_watchdog_state(
+                &client,
+                ep,
+                &updated_manifest,
+                state_dir,
+                &state.node_id,
+            )
+            .await
+        } else {
+            None
+        };
         if let Some(directive) = promotion {
             Box::pin(handle_promotion_directive(
                 driver, &client, ep, state_dir, state, directive,
@@ -639,6 +758,46 @@ async fn renew_node_cert(
     Ok(())
 }
 
+fn reconcile_heartbeat_firewall(
+    driver: &dyn OsDriver,
+    state: &mut NodeStateFile,
+    body: &NodeHeartbeatResponse,
+    force_reconcile: bool,
+    manifest_advanced: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    let desired_ssh = body
+        .manifest
+        .bootstrap_cache
+        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
+    let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
+    if !(force_reconcile || manifest_advanced || ssh_changed) {
+        return false;
+    }
+    let (controller_wg_ips, cluster_node_wg_ips) =
+        firewall_peer_sets(&body.wireguard_peers);
+    match driver.apply_firewall(&FirewallSpec {
+        wireguard_port: state.wireguard_port,
+        api_port: state.api_port,
+        expose_api_port: state.expose_api_port,
+        expose_public_ingress: state.expose_public_ingress,
+        allow_breakglass_ssh: desired_ssh,
+        controller_wg_ips,
+        cluster_node_wg_ips,
+    }) {
+        Ok(()) => {
+            if ssh_changed {
+                state.applied_allow_breakglass_ssh = Some(desired_ssh);
+                return true;
+            }
+        }
+        Err(err) => {
+            errors.push(format!("firewall reconcile failed: {err}"));
+        }
+    }
+    false
+}
+
 fn apply_heartbeat_response(
     driver: &dyn OsDriver,
     manifest_path: &Path,
@@ -659,38 +818,15 @@ fn apply_heartbeat_response(
     // Apply firewall/SSH policy FIRST and independently of WireGuard and
     // unattended-upgrades so an unrelated `wg syncconf` or apt failure can
     // NEVER block an emergency `clu cluster unseal` (or `clu cluster seal`).
-    let desired_ssh = body
-        .manifest
-        .bootstrap_cache
-        .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
-    let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
-
     let mut errors: Vec<String> = Vec::new();
-    let mut state_dirty = false;
-
-    if force_reconcile || manifest_advanced || ssh_changed {
-        let (controller_wg_ips, cluster_node_wg_ips) =
-            firewall_peer_sets(&body.wireguard_peers);
-        match driver.apply_firewall(&FirewallSpec {
-            wireguard_port: state.wireguard_port,
-            api_port: state.api_port,
-            expose_api_port: state.expose_api_port,
-            expose_public_ingress: state.expose_public_ingress,
-            allow_breakglass_ssh: desired_ssh,
-            controller_wg_ips,
-            cluster_node_wg_ips,
-        }) {
-            Ok(()) => {
-                if ssh_changed {
-                    state.applied_allow_breakglass_ssh = Some(desired_ssh);
-                    state_dirty = true;
-                }
-            }
-            Err(err) => {
-                errors.push(format!("firewall reconcile failed: {err}"));
-            }
-        }
-    }
+    let mut state_dirty = reconcile_heartbeat_firewall(
+        driver,
+        state,
+        &body,
+        force_reconcile,
+        manifest_advanced,
+        &mut errors,
+    );
 
     let policy_changed = body
         .maintenance_policy
@@ -777,6 +913,9 @@ mod tests {
         wg_calls: AtomicUsize,
         fail_wg_calls: AtomicUsize,
         fw_calls: AtomicUsize,
+        k3s_res_calls: AtomicUsize,
+        storage_prereq_calls: AtomicUsize,
+        fail_storage_prereq_calls: AtomicUsize,
         last_ssh_allowed: std::sync::Mutex<Option<bool>>,
     }
 
@@ -786,6 +925,9 @@ mod tests {
                 wg_calls: AtomicUsize::new(0),
                 fail_wg_calls: AtomicUsize::new(fail_wg_calls),
                 fw_calls: AtomicUsize::new(0),
+                k3s_res_calls: AtomicUsize::new(0),
+                storage_prereq_calls: AtomicUsize::new(0),
+                fail_storage_prereq_calls: AtomicUsize::new(0),
                 last_ssh_allowed: std::sync::Mutex::new(None),
             }
         }
@@ -824,6 +966,19 @@ mod tests {
             Ok(())
         }
         fn install_systemd_unit(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reconcile_k3s_reservations(&self, _: NodeRole) -> Result<bool> {
+            self.k3s_res_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn ensure_storage_host_prereqs(&self) -> Result<()> {
+            self.storage_prereq_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_storage_prereq_calls.load(Ordering::SeqCst) > 0 {
+                self.fail_storage_prereq_calls
+                    .fetch_sub(1, Ordering::SeqCst);
+                anyhow::bail!("simulated apt lock contention");
+            }
             Ok(())
         }
         fn collect_capabilities(&self) -> NodeCapabilities {
@@ -1201,5 +1356,60 @@ mod tests {
         assert_eq!(driver.wg_calls.load(Ordering::SeqCst), 2);
         assert_eq!(state.peer_psks, next_psks);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_applies_and_retries_host_tasks_on_upgraded_node(
+    ) {
+        let driver = CountingDriver::new(0);
+        let mut tasks = HostStartupTasks::default();
+
+        // 1. k3s reservations run synchronously before upgrade commit.
+        assert!(
+            reconcile_k3s_reservations_before_commit(
+                &driver,
+                NodeRole::Worker,
+                &mut tasks.k3s_reservations_done,
+            )
+            .await
+        );
+        assert_eq!(driver.k3s_res_calls.load(Ordering::SeqCst), 1);
+        assert!(tasks.k3s_reservations_done);
+
+        // 2. Background storage prereqs spawn non-blockingly, retry after a
+        // transient failure, and stop retrying once completed.
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let a1 = attempts.clone();
+        poll_background_storage_prereqs(
+            &mut tasks,
+            Duration::ZERO,
+            move || {
+                tokio::spawn(async move {
+                    a1.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("simulated apt lock contention")
+                })
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let a2 = attempts.clone();
+        poll_background_storage_prereqs(
+            &mut tasks,
+            Duration::ZERO,
+            move || {
+                tokio::spawn(async move {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        poll_background_storage_prereqs(&mut tasks, Duration::ZERO, || {
+            tokio::spawn(async { Ok(()) })
+        })
+        .await;
+        assert!(tasks.storage_prereqs_done);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

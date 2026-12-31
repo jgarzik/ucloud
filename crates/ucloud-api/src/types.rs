@@ -5,10 +5,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
 use ucloud_core::{
-    ClusterConfig, ElevationFactorKind, ElevationLeaseRecord, HaMode,
-    MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId, NodeRecord,
-    NodeRole, OrgId, PolicyConstraints, PrincipalKind, PrincipalRecord,
-    RebootLockRecord, Role, UserQuotaDefaults, WgDeviceRecord, WireGuardPeer,
+    ClusterConfig, DiskMediaType, ElevationFactorKind, ElevationLeaseRecord,
+    HaMode, MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId,
+    NodeRecord, NodeRole, NodeState, OrgId, PolicyConstraints, PrincipalKind,
+    PrincipalRecord, RebootLockRecord, Role, StorageMediaFilter,
+    StoragePoolRecord, UserQuotaDefaults, WgDeviceRecord, WireGuardPeer,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{DualCmsSignature, IssuedCertBundle};
@@ -124,6 +125,116 @@ pub struct CreateNodeRequest {
     pub role: NodeRole,
     pub endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+/// Request to update a node's site label (`PUT /v1/nodes/{id}/site`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetNodeSiteRequest {
+    pub site: String,
+}
+
+/// Request to create a declarative cluster storage pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateStoragePoolRequest {
+    pub name: String,
+    pub site: String,
+    #[serde(default)]
+    pub media: StorageMediaFilter,
+    pub replicas: u8,
+    #[serde(default)]
+    pub set_default: bool,
+}
+
+/// Request to update an existing declarative storage pool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateStoragePoolRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<StorageMediaFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_default: Option<bool>,
+}
+
+/// Response from mutating a storage pool (create/update/set-default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePoolMutationResponse {
+    pub pool: StoragePoolRecord,
+    pub storage_class: String,
+    #[serde(default = "default_true")]
+    pub k8s_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_error: Option<String>,
+}
+
+/// Aggregated capacity and health for one declarative storage pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePoolStatus {
+    pub pool: StoragePoolRecord,
+    pub storage_class: String,
+    pub eligible_nodes: usize,
+    pub ready_nodes: usize,
+    pub effective_replicas: u8,
+    pub raw_capacity_bytes: u64,
+    pub usable_capacity_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub volume_count: usize,
+}
+
+/// Per-node honest filesystem summary returned by `GET /v1/storage/df`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStorageSummary {
+    pub node_id: NodeId,
+    pub hostname: String,
+    pub role: NodeRole,
+    pub state: NodeState,
+    pub site: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<DiskMediaType>,
+    pub fs_total_bytes: u64,
+    pub fs_used_bytes: u64,
+    pub fs_available_bytes: u64,
+    pub reserved_bytes: u64,
+    pub pool_available_bytes: u64,
+    #[serde(default)]
+    pub pools: Vec<String>,
+}
+
+/// Volume/PVC summary returned by `GET /v1/storage/df`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeSummary {
+    pub namespace: String,
+    pub pvc_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pv_name: Option<String>,
+    pub storage_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_name: Option<String>,
+    pub size_bytes: u64,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_replicas: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthy_replicas: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub robustness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_node: Option<String>,
+    #[serde(default)]
+    pub access_modes: Vec<String>,
+}
+
+/// Cluster-wide storage inventory returned by `GET /v1/storage/df`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDfResponse {
+    pub engine: String,
+    pub engine_ready: bool,
+    pub pools: Vec<StoragePoolStatus>,
+    pub nodes: Vec<NodeStorageSummary>,
+    pub volumes: Vec<VolumeSummary>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -358,6 +469,8 @@ pub struct RevokeControllerRequest {
 pub struct RegisterControllerRequest {
     pub node_id: NodeId,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
     pub wireguard_ip: Ipv4Addr,
     pub wireguard_pubkey: String,
     pub endpoint: Option<String>,
@@ -761,5 +874,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fresh.user_quotas.mode, UserQuotaMode::Unlimited);
+
+        // Legacy v0.1.0/v0.1.1 NodeRecord JSON without `site` or `root_fs`
+        // must default to site="default" and root_fs=None.
+        let legacy_node = r#"{
+            "node_id": "node_01a2c59a-94a8-765f-bd0c-d09f92383eaa",
+            "cluster_id": "clu_01a2c589-ca1a-7336-a57e-c3cc06c38542",
+            "hostname": "node1",
+            "role": "controller",
+            "state": "ready",
+            "wireguard_ip": "10.81.0.1",
+            "wireguard_pubkey": "pk",
+            "endpoint": null,
+            "capabilities": {
+                "cpu_cores": 8,
+                "memory_bytes": 34359738368,
+                "gpu_count": 0,
+                "os_pretty_name": "Ubuntu 24.04 LTS",
+                "kernel_version": "6.8.0",
+                "k3s_version": "v1.31.6+k3s1",
+                "disks": []
+            },
+            "enrolled_at": "2026-12-30T00:00:00Z",
+            "last_seen": "2026-12-30T00:00:00Z"
+        }"#;
+        let node: ucloud_core::NodeRecord =
+            serde_json::from_str(legacy_node).unwrap();
+        assert_eq!(node.site, "default");
+        assert!(node.capabilities.root_fs.is_none());
     }
 }

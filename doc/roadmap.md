@@ -2,15 +2,19 @@
 
 Open milestones and planned phases.
 
-## Phase 2: Shared storage and cluster services
+## Phase 2B: Shared POSIX, object storage, and off-cluster backups
 
-- Automatic activation of Longhorn (distributed block and RWX shared
-  filesystem) and Garage or SeaweedFS (S3-compatible object storage) once
-  two or more storage-eligible nodes join.
-- Automated wiping, formatting, and claiming of unclaimed non-OS-root block
-  devices under the total node ownership contract, plus automatic AMD/NVIDIA
-  Kubernetes GPU device plugin deployment and optional GPU node taints
-  building on `clud` storage/GPU discovery and `ucloud.io/*` node labels.
+*(Phase 2A shipped Longhorn V1 distributed block storage, declarative
+site-confined Storage Pools, `clu df` / `clu storage`, clamped OS reserves,
+and automatic 1 -> 2 replica promotion.)*
+
+- S3-compatible object storage via Garage (Rust, CRDT-based multi-site
+  replication) or SeaweedFS, plus optional multi-node shared POSIX `/home`
+  filesystems and off-site Longhorn snapshot backups.
+- Optional automated wiping, formatting, and claiming of unclaimed raw
+  non-OS block devices as extra Longhorn disks under the total node
+  ownership contract, plus automatic AMD/NVIDIA Kubernetes GPU device plugin
+  deployment and optional GPU node taints.
 - Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
   in Global Manifest recovery metadata.
 
@@ -18,9 +22,9 @@ Open milestones and planned phases.
 
 - Cluster-wide user workload commands in `clu` replicating single-server
   Linux ergonomics (`clu run`, `clu ps`, `clu top`, `clu logs`, `clu kill`,
-  `clu df`, `clu ulimit`, `clu service`), plus cluster-wide fair-share
-  queueing (Kueue `FairSharing`) and `PriorityClass` tiers for multi-user
-  batch and GPU contention.
+  `clu ulimit`, `clu service`), plus cluster-wide fair-share queueing (Kueue
+  `FairSharing`) and `PriorityClass` tiers for multi-user batch and GPU
+  contention.
 - Kubernetes `exec` credential plugin (`clu kube-credential`) so bare
   `kubectl` dynamically honors active per-terminal `clu sudo` leases without
   modifying `~/.kube/config`.
