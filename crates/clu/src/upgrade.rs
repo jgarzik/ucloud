@@ -267,11 +267,15 @@ async fn run_explicit_upgrade(
     // `--ucloud-only` is passed.
     let converge_platform =
         opts.debs.is_empty() && !explicit_components && !opts.ucloud_only;
-    let legacy_ctrl = converge_platform
-        && client
+    let bom_opt = if converge_platform {
+        client
             .try_get_json_standing::<ClusterBomResponse>("/v1/upgrades/bom")
             .await?
-            .is_none();
+    } else {
+        None
+    };
+    let legacy_ctrl =
+        converge_platform && controllers_need_legacy_handoff(bom_opt.as_ref());
 
     let plan: ClusterUpgradePlan = client
         .post_json(
@@ -285,6 +289,26 @@ async fn run_explicit_upgrade(
         .await?;
 
     submit_and_watch_plan(client, &plan, opts, legacy_ctrl).await
+}
+
+/// First `ucloud-node` release whose controllers persist `converge_platform`
+/// and `drain_override` on `ClusterUpgradePlan` during heartbeats.
+const MULTI_PHASE_MIN_VERSION: &str = "0.2.2";
+
+/// Returns `true` when the CLI must use the two-step legacy handoff (upgrade
+/// `ucloud-node` first, then trigger platform convergence) because the
+/// responding controller lacks `/v1/upgrades/bom` OR the fleet still has any
+/// pre-`0.2.2` controller/node that could strip `converge_platform` if it
+/// rewrote the plan during a heartbeat.
+fn controllers_need_legacy_handoff(
+    bom_opt: Option<&ClusterBomResponse>,
+) -> bool {
+    let Some(bom) = bom_opt else {
+        return true;
+    };
+    bom.current_ucloud_versions
+        .iter()
+        .any(|v| !is_version_at_least(v, MULTI_PHASE_MIN_VERSION))
 }
 
 async fn run_lights_out_upgrade(
@@ -302,7 +326,7 @@ async fn run_lights_out_upgrade(
     let latest_ver = latest_tag.trim_start_matches('v').to_string();
     print_local_cli_version_hint(&latest_tag);
 
-    let legacy_ctrl = bom_opt.is_none();
+    let legacy_ctrl = controllers_need_legacy_handoff(bom_opt.as_ref());
     let ucloud_already_current = bom_opt.as_ref().is_some_and(|b| {
         !b.current_ucloud_versions.is_empty()
             && b.current_ucloud_versions
@@ -1263,5 +1287,29 @@ mod tests {
         assert!(active_plan_terminal_outcome(&plan)
             .expect("aborted active plan is terminal")
             .is_err());
+
+        // Finding 10: mixed fleets containing any pre-0.2.2 node must trigger
+        // the two-step legacy handoff so an old controller cannot strip
+        // `converge_platform` during a heartbeat rewrite.
+        assert!(controllers_need_legacy_handoff(None));
+        let mut bom = ClusterBomResponse {
+            default_release_repo: "jgarzik/ucloud".into(),
+            target_bom: ucloud_core::platform_bom::platform_bom()
+                .summary("0.2.2"),
+            current_ucloud_versions: vec!["0.2.1".into(), "0.2.2".into()],
+            current_etcd_versions: vec!["v3.5.37".into()],
+            current_k3s_versions: vec!["v1.36.8+k3s1".into()],
+            current_cert_manager_version: None,
+            current_longhorn_version: None,
+            active_node_count: 2,
+            active_controller_count: 2,
+            k3s_steps_remaining: vec!["v1.37.4+k3s1".into()],
+            platform_converged: false,
+        };
+        assert!(controllers_need_legacy_handoff(Some(&bom)));
+        bom.current_ucloud_versions = vec!["0.2.2".into()];
+        assert!(!controllers_need_legacy_handoff(Some(&bom)));
+        bom.current_ucloud_versions = vec!["0.3.0".into()];
+        assert!(!controllers_need_legacy_handoff(Some(&bom)));
     }
 }

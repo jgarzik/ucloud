@@ -1027,26 +1027,102 @@ fn build_drain_args(
     force: bool,
     timeout_secs: u64,
 ) -> Vec<String> {
-    // `--force` allows evicting standalone unmanaged pods (such as Longhorn's
-    // transient discovery pods or bare pods) while still respecting
-    // PodDisruptionBudgets. Only `force == true` bypasses PDBs via
-    // `--disable-eviction`.
+    // Routine drains (`force == false`) protect user bare pods and respect
+    // PodDisruptionBudgets. Only an explicit admin `force == true` passes
+    // `--force` and `--disable-eviction`.
     let mut args = vec![
         "drain".to_string(),
         hostname.to_string(),
         "--ignore-daemonsets".to_string(),
         "--delete-emptydir-data".to_string(),
-        "--force".to_string(),
         format!("--timeout={timeout_secs}s"),
     ];
     if force {
+        args.push("--force".to_string());
         args.push("--disable-eviction".to_string());
     }
     args
 }
 
+fn is_transient_longhorn_discovery_pod(
+    name: &str,
+    has_owner_refs: bool,
+) -> bool {
+    !has_owner_refs && name.starts_with("discover-proc-")
+}
+
+/// Removes Longhorn's transient unmanaged `discover-proc-*` pods in
+/// `longhorn-system` on `hostname` so routine drains (without `--force`) are
+/// never blocked while user bare pods stay protected.
+async fn delete_longhorn_discovery_pods_on_node(
+    kc_path: &Path,
+    hostname: &str,
+) {
+    let field_sel = format!("spec.nodeName={hostname}");
+    let Ok(out) = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            "longhorn-system",
+            "get",
+            "pods",
+            "--field-selector",
+            &field_sel,
+            "-o",
+            "json",
+            "--request-timeout=10s",
+        ])
+        .output()
+        .await
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    else {
+        return;
+    };
+    let Some(items) = val.get("items").and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for pod in items {
+        let Some(name) = pod
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let has_owners = pod
+            .pointer("/metadata/ownerReferences")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if !is_transient_longhorn_discovery_pod(name, has_owners) {
+            continue;
+        }
+        let _ = Command::new(kubectl_bin())
+            .env("KUBECONFIG", kc_path)
+            .args([
+                "-n",
+                "longhorn-system",
+                "delete",
+                "pod",
+                name,
+                "--ignore-not-found",
+                "--request-timeout=10s",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
 /// Drains evictable workloads off `hostname` while honoring PodDisruptionBudgets
-/// unless `force` is set by an explicit admin override.
+/// and protecting bare user pods unless `force` is set by an explicit admin
+/// override.
 pub async fn drain_k8s_node(
     kubeconfig: Option<&Path>,
     hostname: &str,
@@ -1056,6 +1132,9 @@ pub async fn drain_k8s_node(
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
         return Ok(());
     };
+    if !force {
+        delete_longhorn_discovery_pods_on_node(kc_path, hostname).await;
+    }
     let args = build_drain_args(hostname, force, timeout_secs);
     let out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
@@ -2032,14 +2111,13 @@ mod tests {
     }
 
     #[test]
-    fn drain_args_evict_unmanaged_pods_while_respecting_pdbs_unless_forced() {
+    fn drain_args_protect_bare_pods_and_pdbs_unless_forced() {
         let normal = build_drain_args("worker-1", false, 120);
         assert!(normal.iter().any(|a| a == "--ignore-daemonsets"));
         assert!(normal.iter().any(|a| a == "--delete-emptydir-data"));
         assert!(
-            normal.iter().any(|a| a == "--force"),
-            "normal drain must pass --force to evict standalone pods while \
-             still respecting PodDisruptionBudgets"
+            !normal.iter().any(|a| a == "--force"),
+            "routine drain must not pass --force so bare user pods survive"
         );
         assert!(
             !normal.iter().any(|a| a == "--disable-eviction"),
@@ -2049,6 +2127,22 @@ mod tests {
         let forced = build_drain_args("worker-1", true, 120);
         assert!(forced.iter().any(|a| a == "--force"));
         assert!(forced.iter().any(|a| a == "--disable-eviction"));
+
+        // Transient Longhorn discovery pod matcher only targets unowned
+        // `discover-proc-*` pods, never user bare pods or owned Longhorn pods.
+        assert!(is_transient_longhorn_discovery_pod(
+            "discover-proc-kubelet-cmdline",
+            false
+        ));
+        assert!(is_transient_longhorn_discovery_pod(
+            "discover-proc-k3s-cmdline",
+            false
+        ));
+        assert!(!is_transient_longhorn_discovery_pod(
+            "discover-proc-kubelet-cmdline",
+            true
+        ));
+        assert!(!is_transient_longhorn_discovery_pod("my-bare-job", false));
     }
 
     #[tokio::test]

@@ -368,19 +368,19 @@ struct UpgradeArgs {
     #[arg(long)]
     k3s_version: Option<String>,
     /// Explicit SHA-256 hex digest for `k3s` (`amd64`) when outside built-in catalog.
-    #[arg(long)]
+    #[arg(long, requires = "k3s_version")]
     k3s_sha256_amd64: Option<String>,
     /// Explicit SHA-256 hex digest for `k3s` (`arm64`) when outside built-in catalog.
-    #[arg(long)]
+    #[arg(long, requires = "k3s_version")]
     k3s_sha256_arm64: Option<String>,
     /// Explicit target `ucloud-etcd` version override (e.g. `v3.5.37`).
     #[arg(long)]
     etcd_version: Option<String>,
     /// Explicit SHA-256 hex digest for `etcd` tarball (`amd64`) when outside catalog.
-    #[arg(long)]
+    #[arg(long, requires = "etcd_version")]
     etcd_sha256_amd64: Option<String>,
     /// Explicit SHA-256 hex digest for `etcd` tarball (`arm64`) when outside catalog.
-    #[arg(long)]
+    #[arg(long, requires = "etcd_version")]
     etcd_sha256_arm64: Option<String>,
     /// Override Kubernetes node draining (`true` or `false`).
     #[arg(long)]
@@ -1663,5 +1663,53 @@ async fn dispatch_cert(
         CertCmd::Revoke { serial } => {
             commands::cmd_cert_revoke(org, endpoint, &serial).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_digest_flags_require_matching_component_version() {
+        assert!(
+            Cli::try_parse_from([
+                "clu",
+                "upgrade",
+                "--k3s-sha256-amd64",
+                "abc"
+            ])
+            .is_err(),
+            "--k3s-sha256-amd64 without --k3s-version must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "clu",
+                "cluster",
+                "upgrade",
+                "--etcd-sha256-arm64",
+                "def",
+            ])
+            .is_err(),
+            "--etcd-sha256-arm64 without --etcd-version must be rejected"
+        );
+        assert!(Cli::try_parse_from([
+            "clu",
+            "upgrade",
+            "--k3s-version",
+            "v1.37.4+k3s1",
+            "--k3s-sha256-amd64",
+            "abc",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "clu",
+            "upgrade",
+            "--etcd-version",
+            "v3.5.37",
+            "--etcd-sha256-arm64",
+            "def",
+        ])
+        .is_ok());
     }
 }
