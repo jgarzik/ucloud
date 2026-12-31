@@ -17,11 +17,11 @@ use crate::os::{
     FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
 
-const ETCD_VERSION: &str = "v3.5.17";
+const ETCD_VERSION: &str = "v3.5.37";
 const ETCD_SHA256_AMD64: &str =
-    "eff6ac621d41711085d0f38fab17d8fa3705f6326c3ff11301a1f5a71fc94edd";
+    "0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974";
 const ETCD_SHA256_ARM64: &str =
-    "7d717a62520bf39fa1115dfbb1df79479ff74b5eda0914f4132bfa60a48b9549";
+    "36cb9db788a32623dcdd2695d2f69eed46ea308907e00d37fe057710bf841aa0";
 const K3S_VERSION: &str = "v1.31.6+k3s1";
 const K3S_VERSION_URL: &str = "v1.31.6%2Bk3s1";
 const K3S_SHA256_AMD64: &str =
@@ -239,6 +239,7 @@ pub fn setup_ucloud_etcd_unit(
            --initial-cluster={cluster} \\\n\
            --initial-cluster-state={state} \\\n\
            --client-cert-auth=true \\\n\
+           --tls-min-version=TLS1.3 \\\n\
            --trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt \\\n\
            --cert-file=/var/lib/ucloud/etcd/tls/server.crt \\\n\
            --key-file=/var/lib/ucloud/etcd/tls/server.key \\\n\
@@ -260,6 +261,32 @@ pub fn setup_ucloud_etcd_unit(
     );
     driver.install_systemd_unit("ucloud-etcd.service", &unit)?;
     Ok(())
+}
+
+/// Ensures an existing `ucloud-etcd.service` systemd unit enforces
+/// `--tls-min-version=TLS1.3`. Returns `Ok(true)` when the unit file was
+/// updated so callers can run `systemctl daemon-reload` before restarting.
+pub fn ensure_etcd_unit_tls13(unit_path: &Path) -> Result<bool> {
+    if !unit_path.is_file() {
+        return Ok(false);
+    }
+    let current = std::fs::read_to_string(unit_path)
+        .with_context(|| format!("reading {}", unit_path.display()))?;
+    if current.contains("--tls-min-version=TLS1.3") {
+        return Ok(false);
+    }
+    let needle = "--client-cert-auth=true \\\n";
+    let Some(updated) = current.contains(needle).then(|| {
+        current.replacen(
+            needle,
+            "--client-cert-auth=true \\\n  --tls-min-version=TLS1.3 \\\n",
+            1,
+        )
+    }) else {
+        return Ok(false);
+    };
+    write_file_mode(unit_path, &updated, 0o644)?;
+    Ok(true)
 }
 
 /// Downloads upstream `etcd` and verifies its pinned SHA-256 digest.
@@ -1164,6 +1191,27 @@ mod tests {
             std::fs::read_to_string(&dropin).unwrap(),
             render_k3s_reservations_config()
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_etcd_unit_tls13_patches_legacy_unit_idempotently() {
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-etcd-tls13-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let unit = tmp.join("ucloud-etcd.service");
+        std::fs::write(
+            &unit,
+            "[Service]\nExecStart=/usr/local/bin/etcd \\\n  --client-cert-auth=true \\\n  --trusted-ca-file=/var/lib/ucloud/etcd/tls/ca.crt\n",
+        )
+        .unwrap();
+
+        assert!(ensure_etcd_unit_tls13(&unit).unwrap());
+        let patched = std::fs::read_to_string(&unit).unwrap();
+        assert!(patched.contains("--tls-min-version=TLS1.3"));
+        assert!(!ensure_etcd_unit_tls13(&unit).unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

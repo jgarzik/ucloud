@@ -567,27 +567,22 @@ fn smoke_test_installed_ucloud(role: NodeRole) -> Result<()> {
     Ok(())
 }
 
-async fn apply_etcd_upgrade(
+fn extract_and_verify_etcd_tarball(
     tgz_bytes: &[u8],
-    backup_dir: &Path,
-    manifest: &GlobalManifest,
-    state: &NodeStateFile,
-) -> std::result::Result<(), UpgradeFailure> {
-    let work = backup_dir.join("etcd-stage");
-    let _ = std::fs::remove_dir_all(&work);
-    if let Err(err) = std::fs::create_dir_all(&work) {
-        return Err(UpgradeFailure {
-            message: format!("creating etcd stage dir: {err}"),
-            rolled_back: false,
-        });
-    }
+    work: &Path,
+) -> std::result::Result<(PathBuf, PathBuf), UpgradeFailure> {
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).map_err(|err| UpgradeFailure {
+        message: format!("creating etcd stage dir: {err}"),
+        rolled_back: false,
+    })?;
     let tgz_path = work.join("etcd.tgz");
-    if let Err(err) = write_bytes_mode(&tgz_path, tgz_bytes, 0o644) {
-        return Err(UpgradeFailure {
+    write_bytes_mode(&tgz_path, tgz_bytes, 0o644).map_err(|err| {
+        UpgradeFailure {
             message: format!("writing etcd tarball: {err}"),
             rolled_back: false,
-        });
-    }
+        }
+    })?;
     if let Err(err) = run_cmd(
         "tar",
         &[
@@ -597,30 +592,38 @@ async fn apply_etcd_upgrade(
             &work.to_string_lossy(),
         ],
     ) {
-        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(work);
         return Err(UpgradeFailure {
             message: format!("extracting etcd tarball: {err}"),
             rolled_back: false,
         });
     }
-
-    let (new_etcd, new_etcdctl) = match find_extracted_etcd_bins(&work) {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&work);
-            return Err(UpgradeFailure {
-                message: err.to_string(),
-                rolled_back: false,
-            });
+    let pair = find_extracted_etcd_bins(work).map_err(|err| {
+        let _ = std::fs::remove_dir_all(work);
+        UpgradeFailure {
+            message: err.to_string(),
+            rolled_back: false,
         }
-    };
-    if let Err(err) = run_cmd(&new_etcd.to_string_lossy(), &["--version"]) {
-        let _ = std::fs::remove_dir_all(&work);
+    })?;
+    if let Err(err) = run_cmd(&pair.0.to_string_lossy(), &["--version"]) {
+        let _ = std::fs::remove_dir_all(work);
         return Err(UpgradeFailure {
             message: format!("new etcd failed --version smoke check: {err}"),
             rolled_back: false,
         });
     }
+    Ok(pair)
+}
+
+async fn apply_etcd_upgrade(
+    tgz_bytes: &[u8],
+    backup_dir: &Path,
+    manifest: &GlobalManifest,
+    state: &NodeStateFile,
+) -> std::result::Result<(), UpgradeFailure> {
+    let work = backup_dir.join("etcd-stage");
+    let (new_etcd, new_etcdctl) =
+        extract_and_verify_etcd_tarball(tgz_bytes, &work)?;
 
     // Backup current etcd/etcdctl binaries.
     let _ = std::fs::copy("/usr/local/bin/etcd", backup_dir.join("etcd.prev"));
@@ -652,6 +655,12 @@ async fn apply_etcd_upgrade(
             message: format!("installing new etcd binary: {err}"),
             rolled_back: true,
         });
+    }
+
+    if let Ok(true) = crate::bootstrap::ensure_etcd_unit_tls13(Path::new(
+        "/etc/systemd/system/ucloud-etcd.service",
+    )) {
+        let _ = run_cmd("systemctl", &["daemon-reload"]);
     }
 
     let restarted = run_cmd("systemctl", &["restart", "ucloud-etcd"]).is_ok();

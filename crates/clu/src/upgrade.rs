@@ -26,11 +26,18 @@ const PINNED_K3S_CATALOG: &[(&str, &str, &str)] = &[(
 )];
 
 /// Pinned official `etcd` releases `(version, sha256_amd64, sha256_arm64)`.
-const PINNED_ETCD_CATALOG: &[(&str, &str, &str)] = &[(
-    "v3.5.17",
-    "eff6ac621d41711085d0f38fab17d8fa3705f6326c3ff11301a1f5a71fc94edd",
-    "7d717a62520bf39fa1115dfbb1df79479ff74b5eda0914f4132bfa60a48b9549",
-)];
+const PINNED_ETCD_CATALOG: &[(&str, &str, &str)] = &[
+    (
+        "v3.5.37",
+        "0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974",
+        "36cb9db788a32623dcdd2695d2f69eed46ea308907e00d37fe057710bf841aa0",
+    ),
+    (
+        "v3.5.17",
+        "eff6ac621d41711085d0f38fab17d8fa3705f6326c3ff11301a1f5a71fc94edd",
+        "7d717a62520bf39fa1115dfbb1df79479ff74b5eda0914f4132bfa60a48b9549",
+    ),
+];
 
 #[derive(Debug, Deserialize)]
 struct ReleaseManifest {
@@ -667,8 +674,11 @@ mod tests {
         .unwrap();
         assert_eq!(custom.artifacts.len(), 1);
 
-        let etcd = build_etcd_upgrade_target("v3.5.17", None, None).unwrap();
+        let etcd = build_etcd_upgrade_target("v3.5.37", None, None).unwrap();
         assert_eq!(etcd.artifacts.len(), 2);
+        let etcd_old =
+            build_etcd_upgrade_target("v3.5.17", None, None).unwrap();
+        assert_eq!(etcd_old.artifacts.len(), 2);
         assert!(build_etcd_upgrade_target("v3.99.0", None, None).is_err());
     }
 
