@@ -970,7 +970,7 @@ pub fn is_longhorn_enabled_for_fleet(
 /// Distinguishes `NotFound` (`Ok(None)`) from transient `kubectl` failures
 /// (`Err`) so an API hiccup can never misclassify an existing cluster as a
 /// fresh install.
-async fn probe_longhorn_manager_version(
+pub async fn probe_longhorn_manager_version(
     kc_path: &Path,
 ) -> Result<Option<(u32, u32, u32)>, String> {
     let out = Command::new(kubectl_bin())
@@ -1099,18 +1099,20 @@ async fn reconcile_longhorn_chart_version(
     let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
         return Ok(());
     };
-    // Never trigger a Day-2 Longhorn chart upgrade while a rolling k3s/etcd
-    // upgrade plan is in flight.
+    // Never trigger a Day-2 Longhorn chart upgrade while a rolling binary
+    // upgrade phase is actively running across nodes (allow during
+    // `WaitingAddons` so multi-phase upgrades converge add-ons cleanly!).
     if installed_mgr.is_some() {
-        let upgrade_active = get_json::<ucloud_api::ClusterUpgradePlan>(
-            state.store(),
-            ACTIVE_UPGRADE_KEY,
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-        if upgrade_active {
+        let rolling_upgrade_active =
+            get_json::<ucloud_api::ClusterUpgradePlan>(
+                state.store(),
+                ACTIVE_UPGRADE_KEY,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.state == ucloud_api::UpgradePlanState::Running);
+        if rolling_upgrade_active {
             return Ok(());
         }
     }
@@ -1140,6 +1142,49 @@ async fn reconcile_longhorn_chart_version(
         let chart_yaml = render_longhorn_helmchart_yaml_for_version(desired);
         apply_yaml(kc_path, &chart_yaml).await?;
         state.mark_longhorn_chart_applied(desired).await;
+    }
+    Ok(())
+}
+
+/// Checks whether Longhorn has converged to the expected chart version for
+/// `k8s_ver` with full `longhorn-manager` DaemonSet rollout convergence and no
+/// active `helm-install-longhorn` Job. Returns `Err(reason)` while waiting.
+pub async fn check_longhorn_converged(
+    state: &AppState,
+    nodes: &[NodeRecord],
+    k8s_ver: (u32, u32),
+) -> Result<(), String> {
+    let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    if !is_longhorn_enabled_for_fleet(state, nodes) {
+        return Ok(());
+    }
+    let installed = probe_longhorn_manager_version(kc_path)
+        .await
+        .map_err(|e| format!("probing longhorn-manager: {e}"))?;
+    if let Some(desired) = select_longhorn_chart_version(installed, k8s_ver) {
+        let desired_semver = parse_semver_triple(desired);
+        if installed.zip(desired_semver).is_none_or(|(c, d)| c < d) {
+            let cur_label = installed.map_or_else(
+                || "not-installed".to_string(),
+                |v| format!("v{}.{}.{}", v.0, v.1, v.2),
+            );
+            return Err(format!(
+                "Longhorn {cur_label} -> v{desired} upgrade pending"
+            ));
+        }
+    }
+    if longhorn_helm_job_active(kc_path).await {
+        return Err("Longhorn helm-install job still running".to_string());
+    }
+    if !longhorn_manager_rollout_converged(kc_path).await {
+        return Err(
+            "longhorn-manager DaemonSet rollout still converging".to_string()
+        );
+    }
+    if !probe_longhorn_ready(Some(kc_path)).await {
+        return Err("Longhorn storage pods not yet ready".to_string());
     }
     Ok(())
 }

@@ -95,6 +95,7 @@ pub async fn cmd_cluster_upgrade(opts: ClusterUpgradeOpts) -> Result<()> {
             &CreateUpgradePlanRequest {
                 targets,
                 drain_nodes: opts.drain,
+                converge_platform: false,
             },
         )
         .await?;

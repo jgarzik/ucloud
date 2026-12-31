@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::{NodeJoinBundle, UserInviteBundle};
+use ucloud_core::platform_bom::PlatformBomSummary;
 use ucloud_core::{
     ClusterConfig, DiskMediaType, ElevationFactorKind, ElevationLeaseRecord,
     HaMode, MaintenancePolicy, MaintenanceState, NodeCapabilities, NodeId,
@@ -706,6 +707,7 @@ pub struct UpgradeTarget {
 #[serde(rename_all = "kebab-case")]
 pub enum UpgradePlanState {
     Running,
+    WaitingAddons,
     Paused,
     Completed,
     Aborted,
@@ -715,11 +717,21 @@ impl std::fmt::Display for UpgradePlanState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Running => f.write_str("running"),
+            Self::WaitingAddons => f.write_str("waiting-addons"),
             Self::Paused => f.write_str("paused"),
             Self::Completed => f.write_str("completed"),
             Self::Aborted => f.write_str("aborted"),
         }
     }
+}
+
+/// Queued phase inside a multi-phase `ClusterUpgradePlan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradePhaseSpec {
+    pub label: String,
+    pub targets: Vec<UpgradeTarget>,
+    #[serde(default)]
+    pub drain_nodes: bool,
 }
 
 /// Per-node execution phase inside a `ClusterUpgradePlan`.
@@ -778,6 +790,29 @@ pub struct ClusterUpgradePlan {
     pub pause_reason: Option<String>,
     #[serde(default)]
     pub drain_nodes: bool,
+    /// When `true`, `ucloud-ctl` automatically converges any lagging platform
+    /// components (`etcd`, `k3s` minor steps, `cert-manager`, `Longhorn`) to
+    /// its embedded Platform BOM after the initial target phase completes.
+    #[serde(default)]
+    pub converge_platform: bool,
+    /// 1-indexed active phase number for multi-phase plans (0 = legacy).
+    #[serde(default)]
+    pub phase_index: usize,
+    /// Total planned phases across the current plan (0 = legacy single phase).
+    #[serde(default)]
+    pub total_phases: usize,
+    /// Human-readable label for the current phase (e.g. `k3s v1.34.13+k3s1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_label: Option<String>,
+    /// Remaining queued phases executed serially after the active phase.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_phases: Vec<UpgradePhaseSpec>,
+    /// Timestamp when the plan entered [`UpgradePlanState::WaitingAddons`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon_wait_started_at: Option<DateTime<Utc>>,
+    /// Human-readable explanation of which add-on convergence gate is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon_wait_reason: Option<String>,
 }
 
 /// Directive Piggybacked on `NodeHeartbeatResponse` telling `clud` to execute
@@ -799,9 +834,37 @@ pub struct StageUpgradeArtifactResponse {
 /// Request body for `POST /v1/upgrades/plan`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUpgradePlanRequest {
+    #[serde(default)]
     pub targets: Vec<UpgradeTarget>,
     #[serde(default)]
     pub drain_nodes: Option<bool>,
+    /// Converge all lagging platform components (`etcd`, `k3s`, `cert-manager`,
+    /// `Longhorn`) to the controller's embedded Platform BOM automatically.
+    #[serde(default)]
+    pub converge_platform: bool,
+}
+
+/// Live cluster software versions vs. the controller's embedded Platform BOM,
+/// returned by `GET /v1/upgrades/bom` (powers `clu upgrade --check`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterBomResponse {
+    pub default_release_repo: String,
+    pub target_bom: PlatformBomSummary,
+    #[serde(default)]
+    pub current_ucloud_versions: Vec<String>,
+    #[serde(default)]
+    pub current_etcd_versions: Vec<String>,
+    #[serde(default)]
+    pub current_k3s_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cert_manager_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_longhorn_version: Option<String>,
+    pub active_node_count: usize,
+    pub active_controller_count: usize,
+    #[serde(default)]
+    pub k3s_steps_remaining: Vec<String>,
+    pub platform_converged: bool,
 }
 
 /// Response body for `GET /v1/upgrades/status`.

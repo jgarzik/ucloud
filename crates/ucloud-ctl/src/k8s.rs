@@ -244,6 +244,96 @@ async fn cert_manager_has_org_ca_patch(kc_path: &Path) -> bool {
             .any(|name| name == "SSL_CERT_FILE")
 }
 
+async fn cert_manager_deployments_ready(kc_path: &Path) -> bool {
+    for deploy in [
+        "cert-manager",
+        "cert-manager-cainjector",
+        "cert-manager-webhook",
+    ] {
+        let Ok(out) = Command::new(kubectl_bin())
+            .env("KUBECONFIG", kc_path)
+            .args([
+                "-n",
+                "cert-manager",
+                "get",
+                "deployment",
+                deploy,
+                "-o",
+                "json",
+                "--request-timeout=5s",
+            ])
+            .output()
+            .await
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        else {
+            return false;
+        };
+        let desired = val
+            .pointer("/spec/replicas")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(1);
+        let ready = val
+            .pointer("/status/readyReplicas")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let updated = val
+            .pointer("/status/updatedReplicas")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let gen = val
+            .pointer("/metadata/generation")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let obs = val
+            .pointer("/status/observedGeneration")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        if gen == 0 || obs != gen || updated < desired || ready < desired {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether `cert-manager` is converged for the current Kubernetes
+/// version (returns `Ok(())` if not installed, or if k8s `< min_minor` and
+/// ready, or if installed `>= target`, CA patch present, and all 3
+/// deployments are fully rolled out). Returns `Err(reason)` while waiting.
+pub async fn check_cert_manager_converged(
+    kubeconfig: Option<&Path>,
+    k8s_ver: (u32, u32),
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let Some(installed) = probe_cert_manager_version(Some(kc_path)).await
+    else {
+        return Ok(());
+    };
+    let target_ver = cert_manager_version();
+    if should_upgrade_cert_manager(k8s_ver, installed, target_ver) {
+        return Err(format!(
+            "cert-manager v{}.{}.{} -> {target_ver} upgrade pending",
+            installed.0, installed.1, installed.2
+        ));
+    }
+    if !cert_manager_has_org_ca_patch(kc_path).await {
+        return Err(
+            "cert-manager missing SSL_CERT_FILE Org Root CA patch".to_string()
+        );
+    }
+    if !cert_manager_deployments_ready(kc_path).await {
+        return Err("cert-manager deployments still rolling out".to_string());
+    }
+    Ok(())
+}
+
 async fn wait_cert_manager_rollout(kc_path: &Path) -> Result<(), String> {
     for deploy in [
         "deployment/cert-manager",
