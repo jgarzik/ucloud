@@ -405,11 +405,13 @@ enum PkgCmd {
     Hold { name: String },
     /// Remove a version hold on a package.
     Unhold { name: String },
-    /// Set per-package configuration overrides (`--set key=value`).
+    /// Set or unset per-package configuration overrides (`--set key=value`, `--unset key`).
     Config {
         name: String,
-        #[arg(long = "set", required = true)]
+        #[arg(long = "set")]
         set: Vec<String>,
+        #[arg(long = "unset")]
+        unset: Vec<String>,
     },
     /// Manage Cluster Distribution archive repositories (`sources.list`).
     Repo {
@@ -1419,8 +1421,8 @@ async fn dispatch_pkg(
         PkgCmd::Unhold { name } => {
             distro::cmd_pkg_hold(org, endpoint, &name, false).await
         }
-        PkgCmd::Config { name, set } => {
-            distro::cmd_pkg_config(org, endpoint, &name, &set).await
+        PkgCmd::Config { name, set, unset } => {
+            distro::cmd_pkg_config(org, endpoint, &name, &set, &unset).await
         }
         PkgCmd::Repo { action } => {
             dispatch_pkg_repo(action, org, endpoint).await

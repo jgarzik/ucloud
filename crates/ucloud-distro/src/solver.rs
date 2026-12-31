@@ -55,13 +55,18 @@ pub struct ClusterPackageState {
     /// installed, matching `apt-mark hold`).
     #[serde(default)]
     pub held_packages: BTreeSet<String>,
+    /// Host packages whose live installed version is unknown on one or more
+    /// active nodes. Planning refuses to upgrade or install them rather than
+    /// skipping `MinorByMinor` steps or planning accidental downgrades.
+    #[serde(default)]
+    pub unknown_host_packages: BTreeSet<String>,
     /// Hostnames currently reporting `/var/run/reboot-required`.
     #[serde(default)]
     pub reboot_required_nodes: Vec<String>,
 }
 
 /// Requested package operation mode for the solver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SolveMode {
     /// Converge all installed essential/standard/optional packages (excluding
     /// workstation-only CLI and optional OS reboot unless needed).
@@ -197,6 +202,73 @@ pub fn merge_sources(
         }
     }
     merged
+}
+
+/// Combines release metadata across multiple enabled [`DistroSource`]s so a
+/// higher-priority overlay mirror can never disable official recalls or weaken
+/// TUF / rollout constraints.
+///
+/// The highest-priority source provides identity fields (`release_id`,
+/// `channel`, `serial`, `repo`), while safety fields combine conservatively:
+/// - `yanked` is the deduplicated union across every enabled source;
+/// - `min_ucloud_version` is the highest required version across all sources;
+/// - `phased_percent` is the lowest percentage across all sources;
+/// - `valid_until` is the earliest expiration timestamp across all sources;
+/// - `advisories` is the deduplicated union by advisory `id`.
+#[must_use]
+pub fn combine_source_releases(
+    sources: &[(&DistroSource, &DistroRelease)],
+) -> Option<DistroRelease> {
+    let mut ordered: Vec<(&DistroSource, &DistroRelease)> = sources
+        .iter()
+        .copied()
+        .filter(|(src, _)| src.enabled)
+        .collect();
+    ordered.sort_by(|(a, _), (b, _)| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let (_, first) = ordered.first()?;
+    let mut combined = (*first).clone();
+
+    let mut seen_yanked: BTreeSet<(String, String)> = combined
+        .yanked
+        .iter()
+        .map(|y| (y.package.clone(), y.version.clone()))
+        .collect();
+    let mut seen_advisories: BTreeSet<String> =
+        combined.advisories.iter().map(|a| a.id.clone()).collect();
+
+    for (_, rel) in ordered.iter().skip(1) {
+        if compare_versions(
+            &rel.min_ucloud_version,
+            &combined.min_ucloud_version,
+        ) == Ordering::Greater
+        {
+            combined
+                .min_ucloud_version
+                .clone_from(&rel.min_ucloud_version);
+        }
+        if rel.phased_percent < combined.phased_percent {
+            combined.phased_percent = rel.phased_percent;
+        }
+        if rel.valid_until < combined.valid_until {
+            combined.valid_until = rel.valid_until;
+        }
+        for y in &rel.yanked {
+            if seen_yanked.insert((y.package.clone(), y.version.clone())) {
+                combined.yanked.push(y.clone());
+            }
+        }
+        for adv in &rel.advisories {
+            if seen_advisories.insert(adv.id.clone()) {
+                combined.advisories.push(adv.clone());
+            }
+        }
+    }
+    Some(combined)
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +421,13 @@ fn collect_step_nodes(
             skipped_held.push(pkg_name.clone());
             continue;
         }
+        if state.unknown_host_packages.contains(pkg_name) {
+            return Err(DistroError::PolicyViolation(format!(
+                "cannot plan host package '{pkg_name}': live installed \
+                 version is unknown on one or more active nodes; wait for \
+                 node heartbeats to report capabilities before upgrading"
+            )));
+        }
 
         if let Some(pkg_pct) = spec.phased_percent {
             if phased == PhasedPolicy::Enforce && bucket >= pkg_pct {
@@ -454,6 +533,15 @@ fn maybe_plan_self_upgrade_first(
     skipped_held: &mut Vec<String>,
     blocked_yanked: &mut Vec<String>,
 ) -> Result<Option<SolvePlan>, DistroError> {
+    if state.unknown_host_packages.contains("ucloud-node")
+        && !state.held_packages.contains("ucloud-node")
+    {
+        return Err(DistroError::PolicyViolation(
+            "cannot plan ucloud-node self-upgrade: live ucloud-node version \
+             is unknown on one or more active nodes; wait for heartbeats"
+                .into(),
+        ));
+    }
     let Some(cur_ucloud) = state.installed.get("ucloud-node") else {
         return Ok(None);
     };
@@ -706,23 +794,21 @@ fn expand_package_steps(
 
     if let Some(cur) = installed {
         match compare_versions(cur, &spec.version) {
-            Ordering::Equal => {
+            Ordering::Equal | Ordering::Greater => {
                 // In UpgradeIncludeOs mode, re-run OsApt driver to apply
-                // security updates even when OS release version matches.
+                // Ubuntu security updates and kernel upgrades even when the
+                // host is at or ahead of the catalog's point release.
                 if spec.driver == PackageDriver::OsApt
                     && matches!(mode, SolveMode::UpgradeIncludeOs)
                 {
                     return Ok(vec![(
                         Some(cur.to_string()),
-                        spec.version.clone(),
+                        cur.to_string(),
                         spec.target_release().cloned(),
                         "reconcile Ubuntu OS security updates and host prereqs"
                             .into(),
                     )]);
                 }
-                return Ok(Vec::new());
-            }
-            Ordering::Greater => {
                 // Never silently downgrade an already newer installed version.
                 return Ok(Vec::new());
             }
@@ -1451,5 +1537,119 @@ mod tests {
             ),
             Err(DistroError::DependencyError(msg)) if msg.contains("circular")
         ));
+    }
+
+    #[test]
+    fn include_os_plans_apt_reconcile_on_newer_ubuntu_point_release() {
+        let catalog = full_stack_catalog();
+        let release = sample_release("0.3.0", 100);
+        let mut state = ClusterPackageState {
+            org_id: "org-1".into(),
+            ..Default::default()
+        };
+        for (pkg, ver) in [
+            ("os-ubuntu-24.04", "24.04.3"),
+            ("ucloud-node", "0.3.0"),
+            ("ucloud-etcd", "v3.5.37"),
+            ("k3s", "v1.35.12+k3s1"),
+            ("cert-manager", "v1.22.0"),
+            ("longhorn", "1.13.1"),
+        ] {
+            state.installed.insert(
+                pkg.into(),
+                InstalledPackageInfo {
+                    version: ver.into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let plan = solve_plan(
+            &release,
+            &catalog,
+            &state,
+            &SolveMode::UpgradeIncludeOs,
+            PhasedPolicy::ForceOptIn,
+        )
+        .expect("include-os should reconcile newer Ubuntu point releases");
+        assert!(
+            plan.phases.iter().any(|p| p.package == "os-ubuntu-24.04"),
+            "expected OsApt phase even when host 24.04.3 > catalog 24.04.2: \
+             {:?}",
+            plan.phases
+        );
+        assert!(
+            plan.phases.iter().any(|p| p.package == "node-reboot"),
+            "expected coordinated node-reboot phase after OsApt"
+        );
+    }
+
+    #[test]
+    fn combine_source_releases_preserves_official_yanks_under_higher_overlay()
+    {
+        let overlay_src = DistroSource {
+            name: "overlay".into(),
+            base_url: "https://overlay.example.invalid".into(),
+            channel: Channel::Stable,
+            priority: 700,
+            enabled: true,
+            trust: crate::TrustPolicy::InsecureLocalTest {
+                repo: "overlay/dist".into(),
+            },
+        };
+        let official_src = crate::default_official_source(Channel::Stable);
+
+        let overlay_rel = sample_release("0.2.2", 100);
+        let mut official_rel = sample_release("0.3.0", 50);
+        official_rel.yanked.push(YankedVersion {
+            package: "k3s".into(),
+            version: "v1.35.12+k3s1".into(),
+            reason: "CVE regression".into(),
+        });
+
+        let combined = combine_source_releases(&[
+            (&overlay_src, &overlay_rel),
+            (&official_src, &official_rel),
+        ])
+        .expect("combined release");
+        assert_eq!(combined.min_ucloud_version, "0.3.0");
+        assert_eq!(combined.phased_percent, 50);
+        assert!(
+            combined
+                .yanked
+                .iter()
+                .any(|y| y.package == "k3s" && y.version == "v1.35.12+k3s1"),
+            "higher-priority overlay must not erase official yanks"
+        );
+    }
+
+    #[test]
+    fn refuses_planning_host_package_when_live_version_is_unknown() {
+        let catalog = full_stack_catalog();
+        let release = sample_release("0.3.0", 100);
+        let mut state = ClusterPackageState {
+            org_id: "org-1".into(),
+            ..Default::default()
+        };
+        state.installed.insert(
+            "ucloud-node".into(),
+            InstalledPackageInfo {
+                version: "0.3.0".into(),
+                ..Default::default()
+            },
+        );
+        state.unknown_host_packages.insert("k3s".into());
+
+        let res = solve_plan(
+            &release,
+            &catalog,
+            &state,
+            &SolveMode::UpgradeAll,
+            PhasedPolicy::ForceOptIn,
+        );
+        assert!(
+            matches!(res, Err(DistroError::PolicyViolation(ref m)) if m.contains("k3s")),
+            "expected PolicyViolation refusing unknown k3s version, got {res:?}"
+        );
     }
 }

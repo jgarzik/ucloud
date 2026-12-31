@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use aws_lc_rs::digest::{digest, SHA256};
-use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -20,20 +20,20 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use ucloud_api::{
     build_public_https_client, AddDistroSourceRequest,
-    DistroPackageDetailResponse, DistroPackagesResponse, DistroPlanResponse,
-    DistroSourceEntry, DistroSourcesResponse, DistroUpdateRequest,
-    DistroUpdateResponse, DistroUpgradeRequest, OfflineArchiveBundle,
-    PackageSummaryItem, SetDistroChannelRequest, SetPackageConfigRequest,
+    DistroArtifactUploadResponse, DistroPackageDetailResponse,
+    DistroPackagesResponse, DistroPlanResponse, DistroSourceEntry,
+    DistroSourcesResponse, DistroUpdateRequest, DistroUpdateResponse,
+    DistroUpgradeRequest, OfflineArchiveBundle, PackageSummaryItem,
+    SetDistroChannelRequest, SetPackageConfigRequest,
 };
-use ucloud_core::{
-    authorize, Action, NodeRecord, NodeState, NodeStatusRecord, Role,
-};
+use ucloud_core::{authorize, Action, NodeRole, NodeState, Role};
 use ucloud_distro::{
-    compare_versions, default_official_source, merge_sources, solve_plan,
-    verify_release_and_index, verify_release_only, ArtifactRef, Channel,
-    ClusterPackageState, DistroRelease, DistroSource, DistroSourceState,
-    InstalledPackageInfo, MergedPackageEntry, PackageIndex, PhasedPolicy,
-    ReleaseSignature, SigstoreBundle, SolveMode, TrustPolicy, VerifyOptions,
+    combine_source_releases, compare_versions, default_official_source,
+    merge_sources, solve_plan, verify_release_and_index, verify_release_only,
+    ArtifactRef, Channel, ClusterPackageState, DistroRelease, DistroSource,
+    DistroSourceState, InstalledPackageInfo, MergedPackageEntry, PackageIndex,
+    PhasedPolicy, ReleaseSignature, SigstoreBundle, SolveMode, TrustPolicy,
+    VerifyOptions,
 };
 use ucloud_pki::DualCmsSignature;
 
@@ -148,7 +148,12 @@ pub fn distro_routes() -> Router<AppState> {
         )
         .route(
             "/v1/distro/artifacts/{sha256}",
-            get(download_distro_artifact),
+            get(download_distro_artifact)
+                .post(upload_distro_artifact)
+                .layer(DefaultBodyLimit::max(
+                    usize::try_from(MAX_DISTRO_ARTIFACT_BYTES)
+                        .unwrap_or(256 * 1024 * 1024),
+                )),
         )
         .route(
             "/v1/nodes/{node_id}/distro/result",
@@ -271,11 +276,13 @@ pub async fn load_active_catalog(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let active_release = pairs.first().map(|(_, c)| c.release.clone());
+    let release_pairs: Vec<(&DistroSource, &DistroRelease)> =
+        pairs.iter().map(|(s, c)| (s, &c.release)).collect();
+    let active_release = combine_source_releases(&release_pairs);
     let last_updated_at = pairs.iter().map(|(_, c)| c.fetched_at).max();
-    let ref_pairs: Vec<(&DistroSource, &PackageIndex)> =
+    let index_pairs: Vec<(&DistroSource, &PackageIndex)> =
         pairs.iter().map(|(s, c)| (s, &c.index)).collect();
-    let merged = merge_sources(&ref_pairs);
+    let merged = merge_sources(&index_pairs);
 
     Ok((active_release, merged, last_updated_at, warnings))
 }
@@ -329,9 +336,17 @@ async fn refresh_single_source(
         build_public_https_client(https_only, Duration::from_secs(30))
             .map_err(|e| CtlError::Internal(e.to_string()))?;
 
+    let arch_key = format!("{DISTRO_ARCHIVE_PREFIX}{}", source.name);
+    let has_matching_cache =
+        get_json::<CachedSourceArchive>(state.store(), &arch_key)
+            .await?
+            .is_some_and(|c| c.release.channel == source.channel);
+
     let mut req = client.get(source.release_url());
-    if let Some(etag) = &src_state.etag {
-        req = req.header(header::IF_NONE_MATCH, etag);
+    if has_matching_cache {
+        if let Some(etag) = &src_state.etag {
+            req = req.header(header::IF_NONE_MATCH, etag);
+        }
     }
     let resp = req.send().await.map_err(|e| {
         CtlError::Internal(format!("fetching {}: {e}", source.release_url()))
@@ -492,12 +507,24 @@ pub async fn ingest_offline_bundle(
     let mut src_state: DistroSourceState =
         get_json(state.store(), &st_key).await?.unwrap_or_default();
 
+    let sig_bytes = match &source.trust {
+        TrustPolicy::UcloudDualKey { .. } => bundle
+            .dual_signature_json
+            .as_deref()
+            .or(bundle.signature_json.as_deref())
+            .map(str::as_bytes),
+        TrustPolicy::SigstoreOidc { .. } => {
+            bundle.signature_json.as_deref().map(str::as_bytes)
+        }
+        TrustPolicy::InsecureLocalTest { .. } => None,
+    };
+
     verify_and_persist_archive(
         state,
         source,
         &mut src_state,
         bundle.release_json.as_bytes(),
-        bundle.signature_json.as_deref().map(str::as_bytes),
+        sig_bytes,
         bundle.packages_index_json.as_bytes(),
         None,
         allow_insecure_local_test,
@@ -780,14 +807,21 @@ pub async fn hydrate_cluster_package_state(
         }
     };
 
-    set_observed(
-        "ucloud-node",
-        observed
-            .min_ucloud
-            .or_else(|| Some(env!("CARGO_PKG_VERSION").to_string())),
-    );
-    set_observed("ucloud-etcd", observed.min_etcd);
-    set_observed("k3s", observed.min_k3s);
+    let unknown_host_packages = observed.unknown_host_packages;
+    if !unknown_host_packages.contains("ucloud-node") {
+        set_observed(
+            "ucloud-node",
+            observed
+                .min_ucloud
+                .or_else(|| Some(env!("CARGO_PKG_VERSION").to_string())),
+        );
+    }
+    if !unknown_host_packages.contains("ucloud-etcd") {
+        set_observed("ucloud-etcd", observed.min_etcd);
+    }
+    if !unknown_host_packages.contains("k3s") {
+        set_observed("k3s", observed.min_k3s);
+    }
     set_observed("os-ubuntu-24.04", observed.min_os);
 
     if let Some((maj, min, pat)) =
@@ -807,6 +841,7 @@ pub async fn hydrate_cluster_package_state(
         org_id: state.org_id().to_string(),
         installed,
         held_packages,
+        unknown_host_packages,
         reboot_required_nodes: observed.reboot_required_nodes,
     })
 }
@@ -817,20 +852,14 @@ struct ObservedHostVersions {
     min_etcd: Option<String>,
     min_k3s: Option<String>,
     min_os: Option<String>,
+    unknown_host_packages: BTreeSet<String>,
     reboot_required_nodes: Vec<String>,
 }
 
 async fn collect_observed_host_versions(
     state: &AppState,
 ) -> Result<ObservedHostVersions, CtlError> {
-    let nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
-    let statuses: Vec<NodeStatusRecord> =
-        list_json(state.store(), "/ucloud/node-status/").await?;
-    let status_by_id: BTreeMap<String, NodeStatusRecord> = statuses
-        .into_iter()
-        .map(|s| (s.node_id.to_string(), s))
-        .collect();
+    let nodes = state.load_merged_nodes().await?;
     let local_id = state.local_node_id();
     let now = Utc::now();
     let mut out = ObservedHostVersions::default();
@@ -839,22 +868,27 @@ async fn collect_observed_host_versions(
         if effective_node_state(node, now, local_id) == NodeState::Revoked {
             continue;
         }
-        if status_by_id
-            .get(&node.node_id.to_string())
-            .is_some_and(|st| st.reboot_required)
-        {
+        if node.reboot_required {
             out.reboot_required_nodes.push(node.hostname.clone());
         }
         if let Some(v) = &node.capabilities.ucloud_version {
             update_min_version(&mut out.min_ucloud, v);
+        } else if local_id == Some(&node.node_id) {
+            update_min_version(&mut out.min_ucloud, env!("CARGO_PKG_VERSION"));
+        } else {
+            out.unknown_host_packages.insert("ucloud-node".into());
         }
-        if node.role == ucloud_core::NodeRole::Controller {
+        if node.role == NodeRole::Controller {
             if let Some(v) = &node.capabilities.etcd_version {
                 update_min_version(&mut out.min_etcd, v);
+            } else {
+                out.unknown_host_packages.insert("ucloud-etcd".into());
             }
         }
         if let Some(k3s_ver) = &node.capabilities.k3s_version {
             update_min_version(&mut out.min_k3s, k3s_ver);
+        } else {
+            out.unknown_host_packages.insert("k3s".into());
         }
         if let Some(ubuntu_ver) =
             extract_ubuntu_2404_version(&node.capabilities.os_pretty_name)
@@ -971,9 +1005,30 @@ async fn add_distro_source(
     }
 
     let mut sources = ensure_sources(&state).await?;
+    let prev = sources.iter().find(|s| s.name == req.source.name).cloned();
     sources.retain(|s| s.name != req.source.name);
-    sources.push(req.source);
+    let new_src = req.source;
+    sources.push(new_src.clone());
     put_json(state.store(), DISTRO_SOURCES_KEY, &sources).await?;
+
+    if let Some(old_src) = prev {
+        let _ = state
+            .store()
+            .delete(&format!("{DISTRO_ARCHIVE_PREFIX}{}", new_src.name))
+            .await;
+        let reset_serial = old_src.base_url != new_src.base_url
+            || old_src.trust != new_src.trust;
+        let st_key = source_state_key(&new_src);
+        if let Some(mut st) =
+            get_json::<DistroSourceState>(state.store(), &st_key).await?
+        {
+            st.etag = None;
+            if reset_serial {
+                st.last_seen_serial = 0;
+            }
+            put_json(state.store(), &st_key, &st).await?;
+        }
+    }
 
     get_distro_sources(State(state), Extension(peer)).await
 }
@@ -1031,11 +1086,19 @@ async fn set_distro_channel(
     };
     if src.channel != req.channel {
         src.channel = req.channel;
+        let target_st_key = source_state_key(src);
         put_json(state.store(), DISTRO_SOURCES_KEY, &sources).await?;
         let _ = state
             .store()
             .delete(&format!("{DISTRO_ARCHIVE_PREFIX}{target_name}"))
             .await;
+        if let Some(mut st) =
+            get_json::<DistroSourceState>(state.store(), &target_st_key)
+                .await?
+        {
+            st.etag = None;
+            put_json(state.store(), &target_st_key, &st).await?;
+        }
     }
     get_distro_sources(State(state), Extension(peer)).await
 }
@@ -1138,7 +1201,11 @@ async fn get_distro_package_detail(
     let pkg_state = hydrate_cluster_package_state(&state).await?;
     let persisted = load_package_record(&state, &name).await?;
     let entry = merged.get(&name);
-    if entry.is_none() && !pkg_state.installed.contains_key(&name) {
+    if entry.is_none()
+        && !pkg_state.installed.contains_key(&name)
+        && !persisted.held
+        && persisted.config.is_empty()
+    {
         return Err(CtlError::NotFound(format!("package '{name}'")));
     }
     Ok(Json(DistroPackageDetailResponse {
@@ -1181,6 +1248,87 @@ async fn set_package_hold_state(
         .await
 }
 
+/// Recursively merges JSON `overlay` into `base`, preserving unspecified keys
+/// inside nested objects while replacing scalars and arrays.
+pub(crate) fn deep_merge_json(
+    base: &mut serde_json::Value,
+    overlay: &serde_json::Value,
+) {
+    match (base, overlay) {
+        (
+            serde_json::Value::Object(base_map),
+            serde_json::Value::Object(ov_map),
+        ) => {
+            for (k, v) in ov_map {
+                if let Some(existing) = base_map.get_mut(k) {
+                    deep_merge_json(existing, v);
+                } else {
+                    base_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (slot, v) => {
+            *slot = v.clone();
+        }
+    }
+}
+
+fn set_dotted_config_value(
+    root: &mut BTreeMap<String, serde_json::Value>,
+    key: &str,
+    val: serde_json::Value,
+) -> Result<(), CtlError> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(CtlError::BadRequest(format!(
+            "invalid config key '{key}'"
+        )));
+    }
+    let mut nested = val;
+    for seg in parts[1..].iter().rev() {
+        let mut obj = serde_json::Map::new();
+        obj.insert((*seg).to_string(), nested);
+        nested = serde_json::Value::Object(obj);
+    }
+    let top = parts[0].to_string();
+    if let Some(existing) = root.get_mut(&top) {
+        deep_merge_json(existing, &nested);
+    } else {
+        root.insert(top, nested);
+    }
+    Ok(())
+}
+
+fn unset_dotted_config_value(
+    root: &mut BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Result<(), CtlError> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(CtlError::BadRequest(format!(
+            "invalid config key '{key}'"
+        )));
+    }
+    if parts.len() == 1 {
+        root.remove(parts[0]);
+        return Ok(());
+    }
+    let Some(mut cur) = root.get_mut(parts[0]) else {
+        return Ok(());
+    };
+    for seg in &parts[1..parts.len() - 1] {
+        let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(*seg))
+        else {
+            return Ok(());
+        };
+        cur = next;
+    }
+    if let Some(map) = cur.as_object_mut() {
+        map.remove(parts[parts.len() - 1]);
+    }
+    Ok(())
+}
+
 async fn set_distro_package_config(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -1191,7 +1339,12 @@ async fn set_distro_package_config(
     authorize(&caller, &Action::UpgradeCluster)?;
     validate_package_name(&name)?;
     let mut rec = load_package_record(&state, &name).await?;
-    rec.config = req.values;
+    for (k, v) in req.values {
+        set_dotted_config_value(&mut rec.config, &k, v)?;
+    }
+    for k in &req.unset {
+        unset_dotted_config_value(&mut rec.config, k)?;
+    }
     save_package_record(&state, &rec).await?;
     get_distro_package_detail(State(state), Extension(peer), AxumPath(name))
         .await
@@ -1295,6 +1448,51 @@ async fn remove_distro_package(
     )
     .await?;
     Ok(Json(tx))
+}
+
+/// `POST /v1/distro/artifacts/{sha256}` — air-gapped artifact pre-seeding by an
+/// elevated `OrgAdmin` (`clu update --from DIR`). Verifies the digest matches a
+/// verified artifact referenced by the active catalog or transaction before
+/// storing it in `state.distro_cache_dir()`.
+async fn upload_distro_artifact(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    AxumPath(sha256): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<DistroArtifactUploadResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::UpgradeCluster)?;
+    if !is_valid_sha256_hex(&sha256) {
+        return Err(CtlError::BadRequest(
+            "invalid artifact sha256 (expected 64 lowercase hex chars)".into(),
+        ));
+    }
+    let Some(art) = find_known_artifact_by_sha256(&state, &sha256).await?
+    else {
+        return Err(CtlError::NotFound(format!(
+            "artifact `{sha256}` is not referenced by any verified distro \
+             catalog or active transaction"
+        )));
+    };
+    verify_artifact_bytes(&body, &art).map_err(CtlError::BadRequest)?;
+    let dest = state.distro_cache_dir().join(format!("{sha256}.bin"));
+    let size = u64::try_from(body.len()).unwrap_or(0);
+    let write_bytes = body.to_vec();
+    tokio::task::spawn_blocking(move || {
+        write_cache_atomic(&dest, &write_bytes)
+    })
+    .await
+    .map_err(|e| CtlError::Internal(format!("cache write join: {e}")))?
+    .map_err(|e| {
+        CtlError::Internal(format!("caching uploaded artifact: {e}"))
+    })?;
+    info!(
+        sha256 = %sha256,
+        size,
+        by = %caller.username,
+        "cached air-gapped Cluster Distribution artifact"
+    );
+    Ok(Json(DistroArtifactUploadResponse { sha256, size }))
 }
 
 /// `GET /v1/distro/artifacts/{sha256}` — serves a SHA-256-verified cached

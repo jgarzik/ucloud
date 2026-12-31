@@ -352,6 +352,7 @@ async fn heartbeat_once(
                 &updated_manifest,
                 state_dir,
                 state,
+                distro_phase.as_ref().map(|d| d.phase_token.as_str()),
             )
             .await;
             from_upgrade.or(from_reboot)

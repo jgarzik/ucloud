@@ -378,7 +378,10 @@ caches verified indexes in `ucloud-etcd`, and serves SHA-256-verified
 artifacts to nodes over `wg0` mTLS while `TCP 22` remains sealed:
 
 ```bash
-# Refresh verified distribution index (online or air-gap directory push)
+# Refresh verified distribution index (online or air-gap directory push).
+# For air-gapped clusters, place downloaded artifacts under
+# <dir>/artifacts/<sha256>.bin so `clu update --from` stages them to all
+# controllers before `clu upgrade`.
 clu sudo clu update
 clu sudo clu update --from ./dist-ucloud-mirror/dists/stable
 
@@ -392,9 +395,12 @@ clu upgrade --check
 clu sudo clu upgrade
 clu sudo clu upgrade --include-os --force-phased
 
-# Hold/unhold, install/remove optional packages, or switch channels
+# Hold/unhold, configure overrides, install/remove optional packages, or
+# switch channels
 clu sudo clu pkg hold k3s
 clu sudo clu pkg unhold k3s
+clu sudo clu pkg config longhorn --set defaultSettings.defaultReplicaCount=3
+clu sudo clu pkg config longhorn --unset defaultSettings.defaultReplicaCount
 clu sudo clu pkg install longhorn
 clu sudo clu pkg repo set-channel testing
 

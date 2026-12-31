@@ -89,9 +89,12 @@ pub async fn evaluate_reboot_for_heartbeat(
     // 3. Determine whether this node is eligible to reboot right now.
     let policy = &state.config().maintenance;
     let explicit_request = node.reboot_requested_at.is_some();
+    let distro_tx_active =
+        crate::distro_tx::distro_tx_blocks_legacy_reconcilers(state).await;
     let auto_eligible = node.reboot_required
         && policy.auto_reboot
         && !maint_state.paused
+        && !distro_tx_active
         && policy.is_in_window(now);
     let manual_eligible =
         explicit_request && (!maint_state.paused || node.reboot_force);

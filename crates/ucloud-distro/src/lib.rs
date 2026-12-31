@@ -22,9 +22,9 @@ pub use sigstore::{
     VerifiedSigstoreIdentity,
 };
 pub use solver::{
-    merge_sources, phased_bucket, solve_plan, ClusterPackageState,
-    InstalledPackageInfo, MergedPackageEntry, PhasedPolicy, PlannedPhase,
-    SolveMode, SolvePlan,
+    combine_source_releases, merge_sources, phased_bucket, solve_plan,
+    ClusterPackageState, InstalledPackageInfo, MergedPackageEntry,
+    PhasedPolicy, PlannedPhase, SolveMode, SolvePlan,
 };
 pub use trust::{
     sign_release_dual_key, validate_safe_relative_filename,

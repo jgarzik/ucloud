@@ -53,10 +53,24 @@ pub async fn cmd_pkg_update(
 
     let req = DistroUpdateRequest {
         source_name: source,
-        offline_bundle,
+        offline_bundle: offline_bundle.clone(),
     };
     let resp: DistroUpdateResponse =
         client.post_json("/v1/distro/update", &req).await?;
+
+    if let (Some(dir), Some(bundle)) = (from_dir, &offline_bundle) {
+        let uploaded = upload_offline_artifacts(
+            &client,
+            dir,
+            &bundle.packages_index_json,
+        )
+        .await?;
+        if uploaded > 0 {
+            println!(
+                "Uploaded {uploaded} offline artifact(s) to Cluster 0 cache."
+            );
+        }
+    }
 
     for src in &resp.updated_sources {
         println!("Hit/Updated source: {src}");
@@ -256,8 +270,12 @@ pub async fn cmd_pkg_config(
     endpoint: Option<String>,
     name: &str,
     pairs: &[String],
+    unset: &[String],
 ) -> Result<()> {
     validate_cli_pkg_name(name)?;
+    if pairs.is_empty() && unset.is_empty() {
+        bail!("specify at least one --set key=value or --unset key");
+    }
     let ctx = load_active_context(org)?;
     let client = CluClient::connect(ctx, endpoint).await?;
     let mut values = BTreeMap::new();
@@ -270,10 +288,19 @@ pub async fn cmd_pkg_config(
         values.insert(k.to_string(), parsed);
     }
     let path = format!("/v1/distro/packages/{name}/config");
-    let _detail: DistroPackageDetailResponse = client
-        .post_json(&path, &SetPackageConfigRequest { values })
+    let detail: DistroPackageDetailResponse = client
+        .post_json(
+            &path,
+            &SetPackageConfigRequest {
+                values,
+                unset: unset.to_vec(),
+            },
+        )
         .await?;
     println!("Updated config overrides for `{name}`.");
+    if !detail.config.is_empty() {
+        println!("{}", serde_json::to_string_pretty(&detail.config)?);
+    }
     Ok(())
 }
 
@@ -488,6 +515,18 @@ pub async fn try_distro_tx_status(
         print_transaction(tx, "Active");
         return Ok(true);
     }
+    // If a legacy upgrade plan is currently active, let the legacy status
+    // handler display it rather than hiding it behind a finished distro tx.
+    if let Ok(Some(legacy)) = client
+        .try_get_json_standing::<ucloud_api::UpgradeStatusResponse>(
+            "/v1/upgrades/status",
+        )
+        .await
+    {
+        if legacy.active_plan.is_some() {
+            return Ok(false);
+        }
+    }
     if let Some(tx) = &resp.last {
         print_transaction(tx, "Last");
         return Ok(true);
@@ -506,7 +545,7 @@ pub async fn try_distro_tx_retry(
     let tx: DistroTransaction =
         match client.post_empty("/v1/distro/transactions/retry").await {
             Ok(t) => t,
-            Err(err) if is_not_found_err(&err) => return Ok(false),
+            Err(err) if is_no_active_distro_tx_err(&err) => return Ok(false),
             Err(err) => return Err(err),
         };
     println!("Resumed transaction {}.", tx.tx_id);
@@ -526,7 +565,7 @@ pub async fn try_distro_tx_abort(
     let tx: DistroTransaction =
         match client.post_empty("/v1/distro/transactions/abort").await {
             Ok(t) => t,
-            Err(err) if is_not_found_err(&err) => return Ok(false),
+            Err(err) if is_no_active_distro_tx_err(&err) => return Ok(false),
             Err(err) => return Err(err),
         };
     println!("Aborted transaction {}.", tx.tx_id);
@@ -560,10 +599,15 @@ pub async fn seed_bootstrap_distro(
             "/v1/distro/update",
             &DistroUpdateRequest {
                 source_name: Some("official".into()),
-                offline_bundle,
+                offline_bundle: offline_bundle.clone(),
             },
         )
         .await?;
+    if let (Some(dir), Some(bundle)) = (distro_dir, &offline_bundle) {
+        let _ =
+            upload_offline_artifacts(client, dir, &bundle.packages_index_json)
+                .await?;
+    }
     Ok(())
 }
 
@@ -833,6 +877,7 @@ fn build_scenario_state(
         org_id: format!("ci-{label}"),
         installed,
         held_packages: std::collections::BTreeSet::new(),
+        unknown_host_packages: std::collections::BTreeSet::new(),
         reboot_required_nodes: Vec::new(),
     }
 }
@@ -1094,19 +1139,88 @@ fn read_offline_bundle(
             })?;
     let sig_sigstore = dir.join("Release.json.sigstore.json");
     let sig_dual = dir.join("Release.json.ucloud-sig.json");
-    let signature_json = if sig_sigstore.is_file() {
-        Some(std::fs::read_to_string(sig_sigstore)?)
-    } else if sig_dual.is_file() {
+    let dual_signature_json = if sig_dual.is_file() {
         Some(std::fs::read_to_string(sig_dual)?)
     } else {
         None
+    };
+    let signature_json = if sig_sigstore.is_file() {
+        Some(std::fs::read_to_string(sig_sigstore)?)
+    } else {
+        dual_signature_json.clone()
     };
     Ok(OfflineArchiveBundle {
         source_name: source_name.to_string(),
         release_json,
         signature_json,
+        dual_signature_json,
         packages_index_json,
     })
+}
+
+async fn upload_offline_artifacts(
+    client: &CluClient,
+    dir: &Path,
+    packages_index_json: &str,
+) -> Result<usize> {
+    let index: PackageIndex = serde_json::from_str(packages_index_json)
+        .context("parsing offline packages.json")?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut uploaded = 0usize;
+    for pkg in &index.packages {
+        for entry in &pkg.catalog {
+            for art in entry.artifacts.values() {
+                if !seen.insert(art.sha256.clone()) {
+                    continue;
+                }
+                let candidates = [
+                    dir.join("artifacts").join(format!("{}.bin", art.sha256)),
+                    dir.join("artifacts").join(&art.sha256),
+                    dir.join(format!("{}.bin", art.sha256)),
+                ];
+                let Some(path) = candidates.into_iter().find(|p| p.is_file())
+                else {
+                    continue;
+                };
+                let bytes = std::fs::read(&path).with_context(|| {
+                    format!("reading offline artifact {}", path.display())
+                })?;
+                let actual_sha = hex::encode(Sha256::digest(&bytes));
+                if actual_sha != art.sha256 {
+                    bail!(
+                        "offline artifact {} SHA-256 mismatch: expected {}, \
+                         got {actual_sha}",
+                        path.display(),
+                        art.sha256
+                    );
+                }
+                if let Some(expected_size) = art.size {
+                    if u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+                        != expected_size
+                    {
+                        bail!(
+                            "offline artifact {} size mismatch: expected \
+                             {expected_size}, got {}",
+                            path.display(),
+                            bytes.len()
+                        );
+                    }
+                }
+                let api_path = format!("/v1/distro/artifacts/{}", art.sha256);
+                let _: ucloud_api::DistroArtifactUploadResponse = client
+                    .post_bytes_all_controllers(&api_path, &bytes)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "uploading offline artifact {} to Cluster 0",
+                            art.sha256
+                        )
+                    })?;
+                uploaded += 1;
+            }
+        }
+    }
+    Ok(uploaded)
 }
 
 fn resolve_channel_dir(dir: &Path, channel: Channel) -> std::path::PathBuf {
@@ -1140,9 +1254,17 @@ fn local_deb_arch() -> &'static str {
 fn is_not_found_err(err: &anyhow::Error) -> bool {
     let s = err.to_string();
     // Distinguish route-missing on pre-0.3.0 controllers from a 0.3.0
-    // "active Cluster Distribution transaction not found" domain error.
+    // domain 404 (such as missing distro source or missing transaction).
     (s.contains("404") || s.contains("Not Found"))
         && !s.contains("Cluster Distribution transaction")
+        && !s.contains("distro source")
+}
+
+fn is_no_active_distro_tx_err(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    // Both pre-0.3.0 route 404 and 0.3.0 "no active Cluster Distribution
+    // transaction" 404 should fall through to legacy upgrade retry/abort.
+    (s.contains("404") || s.contains("Not Found"))
         && !s.contains("distro source")
 }
 
@@ -1171,4 +1293,81 @@ fn validate_cli_version_token(ver: &str) -> Result<()> {
         bail!("unsafe version string '{ver}'");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_no_active_distro_tx_404_for_legacy_fallback() {
+        let no_tx = anyhow::anyhow!(
+            "https://10.90.0.1:8443/v1/distro/transactions/retry returned \
+             404 Not Found: active Cluster Distribution transaction not found"
+        );
+        assert!(
+            is_no_active_distro_tx_err(&no_tx),
+            "retry/abort must fall back to legacy plan on missing distro tx"
+        );
+        assert!(
+            !is_not_found_err(&no_tx),
+            "domain 404 remains distinct from pre-0.3.0 missing route"
+        );
+
+        let missing_src = anyhow::anyhow!(
+            "https://10.90.0.1:8443/v1/distro/update returned 404 Not Found: \
+             distro source 'corp' not found"
+        );
+        assert!(!is_no_active_distro_tx_err(&missing_src));
+    }
+
+    #[test]
+    fn read_offline_bundle_preserves_both_sigstore_and_dual_signatures() {
+        let dir = std::env::temp_dir()
+            .join(format!("ucloud-cli-offline-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rel = DistroRelease {
+            schema_version: ucloud_distro::SCHEMA_VERSION,
+            repo: "corp/dist-ucloud".into(),
+            channel: Channel::Stable,
+            release_id: "2026.12.31-1".into(),
+            serial: 1,
+            published_at: Utc::now(),
+            valid_until: Utc::now() + chrono::Duration::days(7),
+            min_ucloud_version: "0.2.2".into(),
+            phased_percent: 100,
+            packages_index_path: "packages.json".into(),
+            packages_index_sha256: "0".repeat(64),
+            packages_index_size: 2,
+            yanked: Vec::new(),
+            advisories: Vec::new(),
+        };
+        std::fs::write(
+            dir.join("Release.json"),
+            serde_json::to_string(&rel).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("packages.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("Release.json.sigstore.json"),
+            "{\"sigstore\":true}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Release.json.ucloud-sig.json"),
+            "{\"dual\":true}",
+        )
+        .unwrap();
+
+        let bundle = read_offline_bundle(&dir, "corp").unwrap();
+        assert_eq!(
+            bundle.signature_json.as_deref(),
+            Some("{\"sigstore\":true}")
+        );
+        assert_eq!(
+            bundle.dual_signature_json.as_deref(),
+            Some("{\"dual\":true}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

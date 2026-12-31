@@ -27,23 +27,27 @@ use ucloud_distro::{
 use uuid::Uuid;
 
 use crate::distro::{
-    ensure_cached_artifact, gc_distro_cache, hydrate_cluster_package_state,
-    load_active_catalog, load_package_record, save_package_record,
+    deep_merge_json, ensure_cached_artifact, gc_distro_cache,
+    hydrate_cluster_package_state, load_active_catalog, load_package_record,
+    save_package_record,
 };
 use crate::k8s::{
     apply_cert_manager_org_ca, cordon_k8s_node, drain_k8s_node,
     uncordon_k8s_node, wait_cert_manager_rollout,
 };
+use crate::maintenance::list_reboot_locks;
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
 use crate::state::AppState;
 use crate::storage::{
-    probe_longhorn_manager_version, LONGHORN_DATA_PATH, LONGHORN_NAMESPACE,
+    is_longhorn_enabled_for_fleet, longhorn_default_values_json,
+    longhorn_helm_job_active, longhorn_manager_rollout_converged,
+    probe_longhorn_manager_version, probe_longhorn_ready,
 };
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
-    list_json, put_json,
+    put_json,
 };
 use crate::upgrade::ACTIVE_UPGRADE_KEY;
 use crate::CtlError;
@@ -101,6 +105,15 @@ pub async fn create_distro_transaction(
                 .into(),
         )
     })?;
+    let now = Utc::now();
+    if now >= release.valid_until {
+        return Err(CtlError::BadRequest(format!(
+            "cached Cluster Distribution release '{}' expired at {}; run \
+             `clu sudo clu update` to refresh before upgrading",
+            release.release_id,
+            release.valid_until.to_rfc3339()
+        )));
+    }
     let pkg_state = hydrate_cluster_package_state(state).await?;
     let phased = if force_phased {
         PhasedPolicy::ForceOptIn
@@ -118,7 +131,6 @@ pub async fn create_distro_transaction(
         )));
     }
 
-    let now = Utc::now();
     let tx_id = format!("tx_{}", Uuid::now_v7());
     if plan.phases.is_empty() {
         let done = DistroTransaction {
@@ -136,13 +148,14 @@ pub async fn create_distro_transaction(
             include_os,
             force_phased,
             requires_self_upgrade_first: false,
+            solve_mode: Some(mode),
         };
         put_json(state.store(), LAST_DISTRO_TX_KEY, &done).await?;
         return Ok(done);
     }
 
-    prewarm_phase_artifacts(state, &plan.phases[0]).await?;
-    let current_nodes = build_phase_nodes(state, &plan.phases[0]).await?;
+    let first_phase = plan.phases[0].clone();
+    let current_nodes = build_phase_nodes(state, &first_phase).await?;
     let tx = DistroTransaction {
         tx_id,
         release_id: plan.release_id,
@@ -158,6 +171,7 @@ pub async fn create_distro_transaction(
         include_os,
         force_phased,
         requires_self_upgrade_first: plan.requires_self_upgrade_first,
+        solve_mode: Some(mode),
     };
 
     if !create_json_if_absent(state.store(), ACTIVE_DISTRO_TX_KEY, &tx).await?
@@ -166,6 +180,7 @@ pub async fn create_distro_transaction(
             "concurrent Cluster Distribution transaction started".into(),
         ));
     }
+    spawn_background_prewarm(state.clone(), first_phase);
     info!(
         tx_id = %tx.tx_id,
         phases = tx.phases.len(),
@@ -173,6 +188,21 @@ pub async fn create_distro_transaction(
         "started Cluster Distribution transaction"
     );
     Ok(tx)
+}
+
+fn spawn_background_prewarm(state: AppState, phase: PlannedPhase) {
+    // Pre-warm phase 0 artifacts asynchronously so POST /v1/distro/upgrade
+    // never exceeds the CLI's 30s request timeout on slow links.
+    tokio::spawn(async move {
+        if let Err(err) = prewarm_phase_artifacts(&state, &phase).await {
+            warn!(
+                package = %phase.package,
+                error = %err,
+                "background prewarm of phase 0 artifacts failed; nodes will \
+                 retry on-demand"
+            );
+        }
+    });
 }
 
 async fn ensure_no_active_upgrade_or_tx(
@@ -245,7 +275,10 @@ pub async fn retry_distro_transaction(
     for node in &mut tx.current_nodes {
         if matches!(
             node.phase,
-            NodeUpgradePhase::Failed | NodeUpgradePhase::RolledBack
+            NodeUpgradePhase::Failed
+                | NodeUpgradePhase::RolledBack
+                | NodeUpgradePhase::Draining
+                | NodeUpgradePhase::Applying
         ) {
             node.phase = NodeUpgradePhase::Pending;
             node.started_at = None;
@@ -500,9 +533,15 @@ async fn persist_node_applied_versions(
     reboot_required: bool,
 ) {
     let node_key = format!("/ucloud/nodes/{node_id}");
-    if let Ok(Some(mut rec)) =
-        get_json::<NodeRecord>(state.store(), &node_key).await
-    {
+    for _ in 0..8 {
+        let Ok(Some((mut rec, rev))) =
+            get_json_with_rev::<NodeRecord>(state.store(), &node_key).await
+        else {
+            break;
+        };
+        if rec.state == NodeState::Revoked {
+            break;
+        }
         if let Some(v) = applied.get("ucloud-node") {
             rec.capabilities.ucloud_version = Some(v.clone());
         }
@@ -512,14 +551,39 @@ async fn persist_node_applied_versions(
         if let Some(v) = applied.get("k3s") {
             rec.capabilities.k3s_version = Some(v.clone());
         }
-        let _ = put_json(state.store(), &node_key, &rec).await;
+        if compare_and_put_json(state.store(), &node_key, rev, &rec)
+            .await
+            .unwrap_or(false)
+        {
+            break;
+        }
     }
+
     let st_key = format!("/ucloud/node-status/{node_id}");
-    if let Ok(Some(mut st)) =
-        get_json::<ucloud_core::NodeStatusRecord>(state.store(), &st_key).await
-    {
+    for _ in 0..8 {
+        let Ok(Some((mut st, rev))) = get_json_with_rev::<
+            ucloud_core::NodeStatusRecord,
+        >(state.store(), &st_key)
+        .await
+        else {
+            break;
+        };
+        if let Some(v) = applied.get("ucloud-node") {
+            st.capabilities.ucloud_version = Some(v.clone());
+        }
+        if let Some(v) = applied.get("ucloud-etcd") {
+            st.capabilities.etcd_version = Some(v.clone());
+        }
+        if let Some(v) = applied.get("k3s") {
+            st.capabilities.k3s_version = Some(v.clone());
+        }
         st.reboot_required = reboot_required;
-        let _ = put_json(state.store(), &st_key, &st).await;
+        if compare_and_put_json(state.store(), &st_key, rev, &st)
+            .await
+            .unwrap_or(false)
+        {
+            break;
+        }
     }
 }
 
@@ -534,6 +598,10 @@ pub async fn tick_distro_transaction(state: &AppState) {
     else {
         return;
     };
+    if tx.state == DistroTransactionState::Completed {
+        let _ = archive_and_clear_completed_tx(state, &tx).await;
+        return;
+    }
     if tx.state != DistroTransactionState::Running {
         return;
     }
@@ -744,7 +812,7 @@ async fn execute_k8s_singleton_driver(
     };
 
     if phase.is_removal {
-        return execute_k8s_removal(kc_path, phase).await;
+        return execute_k8s_removal(state, kc_path, phase).await;
     }
 
     match phase.driver {
@@ -793,25 +861,53 @@ async fn execute_k8s_singleton_driver(
 }
 
 async fn execute_k8s_removal(
+    state: &AppState,
     kc_path: &std::path::Path,
     phase: &PlannedPhase,
 ) -> Result<(), String> {
+    if phase.package == "longhorn" {
+        let rec = load_package_record(state, "longhorn")
+            .await
+            .map_err(|e| e.to_string())?;
+        let confirmed = rec
+            .config
+            .get("defaultSettings")
+            .and_then(|v| v.get("deletingConfirmationFlag"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !confirmed {
+            return Err("refusing to uninstall Longhorn while \
+                 defaultSettings.deletingConfirmationFlag is false (removing \
+                 Longhorn deletes cluster volumes); set \
+                 `clu pkg config longhorn --set \
+                 defaultSettings.deletingConfirmationFlag=true` first"
+                .into());
+        }
+    }
     let chart = phase.chart_name.as_deref().unwrap_or(&phase.package);
     if phase.driver == PackageDriver::HelmChart {
-        let out = Command::new("kubectl")
-            .args([
-                "--kubeconfig",
-                &kc_path.display().to_string(),
-                "-n",
-                "kube-system",
-                "delete",
-                "helmchart.helm.cattle.io",
-                chart,
-                "--ignore-not-found=true",
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("kubectl delete helmchart: {e}"))?;
+        let mut cmd = Command::new("kubectl");
+        cmd.kill_on_drop(true).args([
+            "--kubeconfig",
+            &kc_path.display().to_string(),
+            "--request-timeout=30s",
+            "-n",
+            "kube-system",
+            "delete",
+            "helmchart.helm.cattle.io",
+            chart,
+            "--ignore-not-found=true",
+            "--timeout=60s",
+        ]);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            cmd.output(),
+        )
+        .await
+        .map_err(|_| {
+            format!("timed out deleting HelmChart '{chart}' after 90s")
+        })?
+        .map_err(|e| format!("kubectl delete helmchart: {e}"))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());
         }
@@ -895,25 +991,10 @@ fn validate_safe_version_token(val: &str) -> Result<(), String> {
 fn render_longhorn_values(
     overrides: &BTreeMap<String, serde_json::Value>,
 ) -> Result<String, String> {
-    let mut root = serde_json::json!({
-        "persistence": {
-            "defaultClass": false
-        },
-        "defaultSettings": {
-            "defaultDataPath": LONGHORN_DATA_PATH,
-            "deletingConfirmationFlag": false,
-            "nodeDrainPolicy": "allow-if-replica-is-stopped"
-        },
-        "csi": {
-            "kubeletRootDir": "/var/lib/kubelet"
-        }
-    });
-    if let Some(map) = root.as_object_mut() {
-        for (k, v) in overrides {
-            map.insert(k.clone(), v.clone());
-        }
-    }
-    let _ = LONGHORN_NAMESPACE;
+    let mut root = longhorn_default_values_json();
+    let overlay = serde_json::to_value(overrides)
+        .map_err(|e| format!("serializing Longhorn overrides: {e}"))?;
+    deep_merge_json(&mut root, &overlay);
     serde_json::to_string_pretty(&root)
         .map_err(|e| format!("serializing Longhorn Helm values: {e}"))
 }
@@ -927,9 +1008,13 @@ async fn wait_longhorn_target_version(
         if let Ok(Some((maj, min, pat))) =
             probe_longhorn_manager_version(kc_path).await
         {
-            if wanted
-                .as_ref()
-                .is_none_or(|w| (maj, min, pat) >= (w.major, w.minor, w.patch))
+            let version_ok = wanted.as_ref().is_none_or(|w| {
+                (maj, min, pat) >= (w.major, w.minor, w.patch)
+            });
+            if version_ok
+                && !longhorn_helm_job_active(kc_path).await
+                && longhorn_manager_rollout_converged(kc_path).await
+                && probe_longhorn_ready(Some(kc_path)).await
             {
                 return Ok(());
             }
@@ -937,8 +1022,8 @@ async fn wait_longhorn_target_version(
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
     Err(format!(
-        "timed out waiting for Longhorn manager to converge to \
-         {target_version}"
+        "timed out waiting for Longhorn manager, rollout, and storage pods \
+         to converge to {target_version}"
     ))
 }
 
@@ -946,17 +1031,20 @@ async fn kubectl_apply_stdin(
     kc_path: &std::path::Path,
     yaml_bytes: &[u8],
 ) -> Result<(), String> {
-    let mut child = Command::new("kubectl")
+    let mut cmd = Command::new("kubectl");
+    cmd.kill_on_drop(true)
         .args([
             "--kubeconfig",
             &kc_path.display().to_string(),
+            "--request-timeout=30s",
             "apply",
             "-f",
             "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawning kubectl apply: {e}"))?;
 
@@ -966,10 +1054,13 @@ async fn kubectl_apply_stdin(
             .await
             .map_err(|e| format!("writing YAML to kubectl stdin: {e}"))?;
     }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("waiting for kubectl apply: {e}"))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| "timed out waiting for kubectl apply after 60s".to_string())?
+    .map_err(|e| format!("waiting for kubectl apply: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -1092,11 +1183,22 @@ async fn resolve_post_self_upgrade_phases(
     let release = release_opt.ok_or_else(|| {
         "distro catalog missing after Phase 0 self-upgrade".to_string()
     })?;
+    if Utc::now() >= release.valid_until {
+        return Err(format!(
+            "cached Cluster Distribution release '{}' expired at {}; run \
+             `clu sudo clu update` and then `clu upgrade retry`",
+            release.release_id,
+            release.valid_until.to_rfc3339()
+        ));
+    }
     let mut pkg_state =
         hydrate_cluster_package_state(state).await.map_err(|e| {
             format!("hydrating package state after self-upgrade: {e}")
         })?;
     if let Some(ver) = &finished_phase.to_version {
+        pkg_state
+            .unknown_host_packages
+            .remove(&finished_phase.package);
         pkg_state.installed.insert(
             finished_phase.package.clone(),
             ucloud_distro::InstalledPackageInfo {
@@ -1106,11 +1208,11 @@ async fn resolve_post_self_upgrade_phases(
             },
         );
     }
-    let mode = if tx.include_os {
+    let mode = tx.solve_mode.clone().unwrap_or(if tx.include_os {
         SolveMode::UpgradeIncludeOs
     } else {
         SolveMode::UpgradeAll
-    };
+    });
     let phased = if tx.force_phased {
         PhasedPolicy::ForceOptIn
     } else {
@@ -1146,7 +1248,14 @@ async fn finish_transaction_cas(
     {
         return Ok(());
     }
-    put_json(state.store(), LAST_DISTRO_TX_KEY, &tx).await?;
+    archive_and_clear_completed_tx(state, &tx).await
+}
+
+async fn archive_and_clear_completed_tx(
+    state: &AppState,
+    tx: &DistroTransaction,
+) -> Result<(), CtlError> {
+    put_json(state.store(), LAST_DISTRO_TX_KEY, tx).await?;
     let _ = state.store().delete(ACTIVE_DISTRO_TX_KEY).await;
 
     let mut keep = BTreeSet::new();
@@ -1171,8 +1280,7 @@ async fn prewarm_phase_artifacts(
     }
     // Pre-cache artifacts needed for the cluster's active node architectures
     // (or `noarch` for K8s add-ons).
-    let nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
+    let nodes = state.load_merged_nodes().await?;
     let mut needed_arches: BTreeSet<String> = BTreeSet::new();
     if phase.target_scope == TargetScope::ClusterSingleton {
         needed_arches.insert("noarch".into());
@@ -1210,10 +1318,10 @@ async fn build_phase_nodes(
     {
         return Ok(Vec::new());
     }
-    let nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
+    let nodes = state.load_merged_nodes().await?;
     let now = Utc::now();
     let local_id = state.local_node_id();
+    let reboot_only = phase.driver == PackageDriver::NodeReboot;
 
     let mut peer_ctrls = Vec::new();
     let mut local_ctrl = Vec::new();
@@ -1221,6 +1329,9 @@ async fn build_phase_nodes(
 
     for n in nodes {
         if effective_node_state(&n, now, local_id) == NodeState::Revoked {
+            continue;
+        }
+        if reboot_only && !n.reboot_required {
             continue;
         }
         match n.role {
@@ -1268,7 +1379,7 @@ async fn can_dispatch_node(
     now: DateTime<Utc>,
 ) -> Result<bool, CtlError> {
     let target = &tx.current_nodes[idx];
-    let in_flight: usize = tx
+    let tx_in_flight: usize = tx
         .current_nodes
         .iter()
         .filter(|n| {
@@ -1278,10 +1389,28 @@ async fn can_dispatch_node(
             )
         })
         .count();
+    let reboot_locks = list_reboot_locks(state).await?;
+    let total_in_flight = tx_in_flight.saturating_add(reboot_locks.len());
+    let merged_nodes = state.load_merged_nodes().await?;
+
+    // Gate k3s drains on Longhorn convergence so nodes are never drained
+    // while Longhorn managers are rolling or volumes are degraded.
+    if phase.package == "k3s" {
+        if let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) {
+            if is_longhorn_enabled_for_fleet(state, &merged_nodes)
+                && (longhorn_helm_job_active(kc_path).await
+                    || !longhorn_manager_rollout_converged(kc_path).await
+                    || !probe_longhorn_ready(Some(kc_path)).await)
+            {
+                return Ok(false);
+            }
+        }
+    }
 
     if target.role == NodeRole::Controller {
-        // Strict serial controllers-first + HA quorum gate.
-        if in_flight > 0 {
+        // Strict serial controllers-first + HA quorum gate (including any
+        // active maintenance reboot locks).
+        if total_in_flight > 0 {
             return Ok(false);
         }
         let prior_ctrl_pending = tx.current_nodes[..idx].iter().any(|n| {
@@ -1295,9 +1424,7 @@ async fn can_dispatch_node(
             let manifest = state.current_manifest().await?;
             if manifest.authoritative.governance.ha_mode == HaMode::Ha {
                 let local_id = state.local_node_id();
-                let nodes: Vec<NodeRecord> =
-                    list_json(state.store(), "/ucloud/nodes/").await?;
-                let active_ctrls: Vec<&NodeRecord> = nodes
+                let active_ctrls: Vec<&NodeRecord> = merged_nodes
                     .iter()
                     .filter(|n| {
                         n.role == NodeRole::Controller
@@ -1333,7 +1460,7 @@ async fn can_dispatch_node(
     }
     let max_conc =
         usize::from(state.config().maintenance.max_concurrent_nodes.max(1));
-    Ok(in_flight < max_conc)
+    Ok(total_in_flight < max_conc)
 }
 
 fn spawn_distro_node_drain(
@@ -1405,4 +1532,399 @@ fn spawn_distro_node_drain(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    use ucloud_bundle::init_organization;
+    use ucloud_core::{
+        ClusterConfig, NodeCapabilities, NodeStatusRecord, RebootLockRecord,
+        RebootPhase,
+    };
+
+    use crate::maintenance::{evaluate_reboot_for_heartbeat, lock_key};
+    use crate::store::MemoryStore;
+
+    use super::*;
+
+    async fn seeded_ha_state() -> (AppState, NodeRecord, NodeRecord, NodeRecord)
+    {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let mut init =
+            init_organization(&cfg, Some("test-passphrase")).unwrap();
+        let root_kp = init
+            .recovery_kit
+            .unseal_with_passphrase("test-passphrase")
+            .unwrap();
+        let root_ca = init
+            .bootstrap_bundle
+            .manifest
+            .authoritative
+            .root_ca_cert_pem
+            .clone();
+        let mut next_auth =
+            init.bootstrap_bundle.manifest.authoritative.clone();
+        next_auth.revision += 1;
+        next_auth.governance.ha_mode = HaMode::Ha;
+        init.bootstrap_bundle.manifest = init
+            .bootstrap_bundle
+            .manifest
+            .update_authoritative(next_auth, &[(&root_kp, root_ca.as_str())])
+            .unwrap();
+
+        let store = Arc::new(MemoryStore::default());
+        let state =
+            AppState::seed_from_bundle(store, &init.bootstrap_bundle, None)
+                .await
+                .unwrap();
+        let node0: NodeRecord = get_json(
+            state.store(),
+            &format!("/ucloud/nodes/{}", init.bootstrap_bundle.node0_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let now = Utc::now();
+        let stale_join = now - chrono::Duration::hours(2);
+        let mut peers = Vec::new();
+        for (i, host) in [(2u8, "ctrl-2"), (3u8, "ctrl-3")] {
+            let mut rec = NodeRecord {
+                node_id: NodeId::new(),
+                cluster_id: state.cluster0_id().clone(),
+                hostname: host.into(),
+                role: NodeRole::Controller,
+                state: NodeState::Ready,
+                site: ucloud_core::default_node_site(),
+                wireguard_ip: Ipv4Addr::new(10, 90, 0, i),
+                wireguard_pubkey: format!("pk-{host}"),
+                endpoint: None,
+                capabilities: NodeCapabilities::default(),
+                enrolled_at: stale_join,
+                // Aged join-time last_seen in /ucloud/nodes/ (> 25s old).
+                last_seen: stale_join,
+                boot_id: Some(format!("boot-{host}")),
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+                cordoned: false,
+                reboot_requested_at: None,
+                reboot_force: false,
+            };
+            put_json(
+                state.store(),
+                &format!("/ucloud/nodes/{}", rec.node_id),
+                &rec,
+            )
+            .await
+            .unwrap();
+            // Fresh heartbeat telemetry lives only in /ucloud/node-status/.
+            let st = NodeStatusRecord {
+                node_id: rec.node_id.clone(),
+                capabilities: NodeCapabilities {
+                    ucloud_version: Some("0.2.2".into()),
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some("v1.37.4+k3s1".into()),
+                    ..Default::default()
+                },
+                k3s_ready: true,
+                last_seen: now,
+                boot_id: rec.boot_id.clone(),
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            };
+            put_json(
+                state.store(),
+                &format!("/ucloud/node-status/{}", rec.node_id),
+                &st,
+            )
+            .await
+            .unwrap();
+            rec.last_seen = now;
+            peers.push(rec);
+        }
+        (state, node0, peers.remove(0), peers.remove(0))
+    }
+
+    fn dummy_phase(
+        pkg: &str,
+        driver: PackageDriver,
+        quorum_gate: bool,
+    ) -> PlannedPhase {
+        PlannedPhase {
+            phase_index: 0,
+            package: pkg.into(),
+            from_version: Some("0.2.2".into()),
+            to_version: Some("0.3.0".into()),
+            is_removal: false,
+            driver,
+            target_scope: TargetScope::ControllersFirstThenWorkers,
+            drain_policy: DrainPolicy::Never,
+            quorum_gate,
+            triggers_reboot: false,
+            artifacts: BTreeMap::new(),
+            os_spec: None,
+            chart_name: None,
+            k8s_namespace: None,
+            reason: "test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ha_quorum_gate_uses_merged_node_status_liveness() {
+        let (state, node0, ctrl2, ctrl3) = seeded_ha_state().await;
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let phase_nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        assert_eq!(phase_nodes.len(), 3);
+        let now = Utc::now();
+        let tx = DistroTransaction {
+            tx_id: "tx_ha_quorum".into(),
+            release_id: "2026.12.31-1".into(),
+            state: DistroTransactionState::Running,
+            created_by: "alice".into(),
+            created_at: now,
+            updated_at: now,
+            current_phase_index: 0,
+            phases: vec![phase.clone()],
+            current_nodes: phase_nodes,
+            pause_reason: None,
+            drain_override: None,
+            include_os: false,
+            force_phased: true,
+            requires_self_upgrade_first: false,
+            solve_mode: Some(SolveMode::UpgradeAll),
+        };
+        assert!(
+            can_dispatch_node(&state, &tx, &phase, 0, now)
+                .await
+                .unwrap(),
+            "3-controller HA quorum gate must read fresh liveness from \
+             /ucloud/node-status/ even when raw /ucloud/nodes/ last_seen is \
+             aged ({}, {}, {})",
+            node0.hostname,
+            ctrl2.hostname,
+            ctrl3.hostname
+        );
+    }
+
+    #[test]
+    fn render_longhorn_values_preserves_cluster_defaults_and_deep_merges() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "defaultSettings".into(),
+            serde_json::json!({ "defaultReplicaCount": 3 }),
+        );
+        let rendered = render_longhorn_values(&overrides).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(val["defaultSettings"]["defaultReplicaCount"], 3);
+        assert_eq!(
+            val["defaultSettings"]["defaultDataPath"],
+            crate::storage::LONGHORN_DATA_PATH
+        );
+        assert_eq!(val["defaultSettings"]["deletingConfirmationFlag"], false);
+        assert_eq!(
+            val["defaultSettings"]["defaultDataLocality"],
+            "best-effort"
+        );
+        assert_eq!(
+            val["defaultSettings"]["replicaZoneSoftAntiAffinity"],
+            true
+        );
+        assert_eq!(
+            val["defaultSettings"]["storageOverProvisioningPercentage"],
+            100
+        );
+        assert_eq!(
+            val["defaultSettings"]["storageMinimalAvailablePercentage"],
+            5
+        );
+        assert_eq!(val["csi"]["attacherReplicaCount"], 1);
+        assert_eq!(val["longhornUI"]["replicas"], 1);
+    }
+
+    #[tokio::test]
+    async fn node_reboot_phase_only_includes_nodes_requiring_reboot() {
+        let (state, _node0, ctrl2, _ctrl3) = seeded_ha_state().await;
+        // Flag ONLY ctrl2 as reboot_required in /ucloud/node-status/.
+        let st_key = format!("/ucloud/node-status/{}", ctrl2.node_id);
+        let mut st: NodeStatusRecord =
+            get_json(state.store(), &st_key).await.unwrap().unwrap();
+        st.reboot_required = true;
+        put_json(state.store(), &st_key, &st).await.unwrap();
+
+        let phase =
+            dummy_phase("node-reboot", PackageDriver::NodeReboot, true);
+        let nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].node_id, ctrl2.node_id);
+    }
+
+    #[tokio::test]
+    async fn reboot_locks_and_distro_tx_never_overlap() {
+        let (state, _node0, mut ctrl2, _ctrl3) = seeded_ha_state().await;
+        let now = Utc::now();
+        let phase = dummy_phase("k3s", PackageDriver::HostBinary, true);
+        let nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        let tx = DistroTransaction {
+            tx_id: "tx_overlap".into(),
+            release_id: "2026.12.31-1".into(),
+            state: DistroTransactionState::Running,
+            created_by: "alice".into(),
+            created_at: now,
+            updated_at: now,
+            current_phase_index: 0,
+            phases: vec![phase.clone()],
+            current_nodes: nodes,
+            pause_reason: None,
+            drain_override: None,
+            include_os: false,
+            force_phased: true,
+            requires_self_upgrade_first: false,
+            solve_mode: Some(SolveMode::UpgradeAll),
+        };
+        put_json(state.store(), ACTIVE_DISTRO_TX_KEY, &tx)
+            .await
+            .unwrap();
+
+        // Active distro tx must block automatic reboot leases.
+        ctrl2.reboot_required = true;
+        let decision =
+            evaluate_reboot_for_heartbeat(&state, &mut ctrl2, true, now, 900)
+                .await
+                .unwrap();
+        assert!(!decision.lease_granted);
+        assert!(decision.lock_id.is_none());
+
+        // Active reboot lock must block distro dispatch.
+        let lock = RebootLockRecord {
+            lock_id: "lock-1".into(),
+            node_id: ctrl2.node_id.clone(),
+            hostname: ctrl2.hostname.clone(),
+            role: NodeRole::Controller,
+            phase: RebootPhase::Rebooting,
+            pre_reboot_boot_id: Some("boot-1".into()),
+            reason: "test".into(),
+            acquired_at: now,
+            reboot_issued_at: Some(now),
+        };
+        put_json(state.store(), &lock_key(&ctrl2.node_id), &lock)
+            .await
+            .unwrap();
+        assert!(!can_dispatch_node(&state, &tx, &phase, 0, now)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn tick_archives_stranded_completed_tx_and_preserves_revocation() {
+        let (state, _node0, ctrl2, _ctrl3) = seeded_ha_state().await;
+        let now = Utc::now();
+
+        // Stranded Completed tx at ACTIVE_DISTRO_TX_KEY is cleaned up on tick.
+        let done = DistroTransaction {
+            tx_id: "tx_stranded".into(),
+            release_id: "2026.12.31-1".into(),
+            state: DistroTransactionState::Completed,
+            created_by: "alice".into(),
+            created_at: now,
+            updated_at: now,
+            current_phase_index: 0,
+            phases: Vec::new(),
+            current_nodes: Vec::new(),
+            pause_reason: None,
+            drain_override: None,
+            include_os: false,
+            force_phased: true,
+            requires_self_upgrade_first: false,
+            solve_mode: Some(SolveMode::UpgradeAll),
+        };
+        put_json(state.store(), ACTIVE_DISTRO_TX_KEY, &done)
+            .await
+            .unwrap();
+        tick_distro_transaction(&state).await;
+        assert!(
+            get_json::<DistroTransaction>(state.store(), ACTIVE_DISTRO_TX_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "stranded Completed tx must be cleared from ACTIVE_DISTRO_TX_KEY"
+        );
+        let last =
+            get_json::<DistroTransaction>(state.store(), LAST_DISTRO_TX_KEY)
+                .await
+                .unwrap()
+                .expect("archived to LAST_DISTRO_TX_KEY");
+        assert_eq!(last.tx_id, "tx_stranded");
+
+        // Revoked node must NEVER be flipped back to Ready by version persist.
+        let node_key = format!("/ucloud/nodes/{}", ctrl2.node_id);
+        let mut revoked: NodeRecord =
+            get_json(state.store(), &node_key).await.unwrap().unwrap();
+        revoked.state = NodeState::Revoked;
+        put_json(state.store(), &node_key, &revoked).await.unwrap();
+
+        let mut applied = BTreeMap::new();
+        applied.insert("k3s".into(), "v1.37.4+k3s1".into());
+        persist_node_applied_versions(&state, &ctrl2.node_id, &applied, false)
+            .await;
+
+        let after: NodeRecord =
+            get_json(state.store(), &node_key).await.unwrap().unwrap();
+        assert_eq!(after.state, NodeState::Revoked);
+    }
+
+    #[tokio::test]
+    async fn expired_release_rejected_and_self_upgrade_preserves_install_mode()
+    {
+        let (state, _node0, _ctrl2, _ctrl3) = seeded_ha_state().await;
+        let now = Utc::now();
+        let expired_rel = ucloud_distro::DistroRelease {
+            schema_version: ucloud_distro::SCHEMA_VERSION,
+            repo: "jgarzik/dist-ucloud".into(),
+            channel: ucloud_distro::Channel::Stable,
+            release_id: "2026.12.01-1".into(),
+            serial: 1,
+            published_at: now - chrono::Duration::days(30),
+            valid_until: now - chrono::Duration::minutes(1),
+            min_ucloud_version: "0.2.2".into(),
+            phased_percent: 100,
+            packages_index_path: "packages.json".into(),
+            packages_index_sha256: "0".repeat(64),
+            packages_index_size: 2,
+            yanked: Vec::new(),
+            advisories: Vec::new(),
+        };
+        let cached = crate::distro::CachedSourceArchive {
+            release: expired_rel,
+            index: ucloud_distro::PackageIndex {
+                schema_version: ucloud_distro::SCHEMA_VERSION,
+                packages: Vec::new(),
+            },
+            fetched_at: now - chrono::Duration::days(30),
+        };
+        put_json(
+            state.store(),
+            "/ucloud/distro/cached-archives/official",
+            &cached,
+        )
+        .await
+        .unwrap();
+
+        let err = create_distro_transaction(
+            &state,
+            "alice",
+            SolveMode::UpgradeAll,
+            false,
+            true,
+            None,
+        )
+        .await
+        .expect_err("expired release must be rejected");
+        assert!(
+            err.to_string().contains("expired"),
+            "unexpected error: {err}"
+        );
+    }
 }

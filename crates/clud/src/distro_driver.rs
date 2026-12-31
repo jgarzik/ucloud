@@ -96,7 +96,8 @@ pub async fn post_distro_phase_result(
 }
 
 /// Flushes any pending post-reboot commit marker once `boot_id` has advanced
-/// and k3s is active.
+/// and k3s is active, and discards stale pre-reboot markers whose `phase_token`
+/// is no longer active on the controller.
 pub async fn flush_pending_distro_reboot(
     driver: &dyn OsDriver,
     client: &reqwest::Client,
@@ -104,12 +105,25 @@ pub async fn flush_pending_distro_reboot(
     manifest: &GlobalManifest,
     state_dir: &Path,
     state: &NodeStateFile,
+    active_phase_token: Option<&str>,
 ) -> Option<String> {
     let path = state_dir.join(PENDING_REBOOT_FILE);
     let raw = std::fs::read_to_string(&path).ok()?;
-    let pending: PendingDistroReboot = serde_json::from_str(&raw).ok()?;
+    let Ok(pending) = serde_json::from_str::<PendingDistroReboot>(&raw) else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
     let cur_boot_id = driver.read_boot_id();
     if cur_boot_id.is_some() && cur_boot_id == pending.pre_reboot_boot_id {
+        if active_phase_token != Some(pending.phase_token.as_str()) {
+            warn!(
+                stale_phase = %pending.phase_token,
+                active_phase = ?active_phase_token,
+                "discarding stale distro reboot marker whose phase is no \
+                 longer active"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
         return None;
     }
     if !driver.is_k3s_active(state.role) {
@@ -344,8 +358,9 @@ fn apply_node_reboot_directive(
         phase_token: directive.phase_token.clone(),
         pre_reboot_boot_id: driver.read_boot_id(),
     };
+    let marker_path = state_dir.join(PENDING_REBOOT_FILE);
     write_file_mode(
-        &state_dir.join(PENDING_REBOOT_FILE),
+        &marker_path,
         &serde_json::to_string_pretty(&marker).unwrap_or_default(),
         0o600,
     )
@@ -357,10 +372,13 @@ fn apply_node_reboot_directive(
         phase = %directive.phase_token,
         "triggering coordinated OS reboot for Cluster Distribution phase"
     );
-    driver.trigger_reboot().map_err(|e| UpgradeFailure {
-        message: format!("triggering reboot: {e}"),
-        rolled_back: false,
-    })?;
+    if let Err(err) = driver.trigger_reboot() {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(UpgradeFailure {
+            message: format!("triggering reboot: {err}"),
+            rolled_back: false,
+        });
+    }
     Ok(UpgradeApplyOutcome::RestartCludForCommit)
 }
 
@@ -397,6 +415,7 @@ fn apply_os_apt_phase(
         run_apt_with_retry(&[
             "upgrade",
             "-y",
+            "--with-new-pkgs",
             "-o",
             "Dpkg::Options::=--force-confdef",
             "-o",
@@ -629,4 +648,95 @@ fn verify_exact_artifact(bytes: &[u8], art: &ArtifactRef) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use crate::os::FirewallSpec;
+    use ucloud_core::{
+        MaintenancePolicy, NodeCapabilities, NodeId, WireGuardPeer,
+    };
+
+    use super::*;
+
+    struct FailingRebootDriver;
+
+    impl OsDriver for FailingRebootDriver {
+        fn configure_hostname(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn configure_unattended_upgrades(
+            &self,
+            _: &MaintenancePolicy,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn apply_firewall(&self, _: &FirewallSpec) -> Result<()> {
+            Ok(())
+        }
+        fn configure_wireguard(
+            &self,
+            _: Ipv4Addr,
+            _: u8,
+            _: u16,
+            _: &str,
+            _: &[WireGuardPeer],
+            _: &BTreeMap<NodeId, String>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn install_systemd_unit(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reconcile_k3s_reservations(&self, _: NodeRole) -> Result<bool> {
+            Ok(false)
+        }
+        fn ensure_storage_host_prereqs(&self) -> Result<()> {
+            Ok(())
+        }
+        fn collect_capabilities(&self) -> NodeCapabilities {
+            NodeCapabilities::default()
+        }
+        fn is_k3s_active(&self, _: NodeRole) -> bool {
+            true
+        }
+        fn read_boot_id(&self) -> Option<String> {
+            Some("boot-same".into())
+        }
+        fn detect_reboot_required(&self) -> (bool, Vec<String>) {
+            (true, vec!["linux-image-6.8".into()])
+        }
+        fn trigger_reboot(&self) -> Result<()> {
+            bail!("simulated systemctl reboot failure")
+        }
+    }
+
+    #[test]
+    fn failed_reboot_cleans_up_pending_reboot_marker() {
+        let dir = std::env::temp_dir()
+            .join(format!("clud-reboot-marker-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let directive = HeartbeatDistroDirective {
+            phase_token: "tx_1:p0".into(),
+            package: "node-reboot".into(),
+            target_version: None,
+            driver: PackageDriver::NodeReboot,
+            upgrade_os_packages: true,
+            artifacts: BTreeMap::new(),
+            os_spec: None,
+        };
+        let res = apply_node_reboot_directive(
+            &FailingRebootDriver,
+            &dir,
+            &directive,
+        );
+        assert!(res.is_err());
+        assert!(
+            !has_pending_distro_reboot(&dir),
+            "failed trigger_reboot must delete distro-reboot-pending.json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use ucloud_distro::{
     Advisory, ArtifactRef, Channel, DistroRelease, DistroSource,
     DistroSourceState, InstalledPackageInfo, OsPackageSpec, PackageDriver,
-    PackagePriority, PackageSpec, PlannedPhase, SolvePlan, TargetScope,
+    PackagePriority, PackageSpec, PlannedPhase, SolveMode, SolvePlan,
+    TargetScope,
 };
 
 use crate::types::NodeUpgradeProgress;
@@ -63,11 +64,24 @@ pub struct OfflineArchiveBundle {
     pub source_name: String,
     /// Raw `Release.json` UTF-8 bytes (verified verbatim against signature).
     pub release_json: String,
-    /// Companion `Release.json.sigstore.json` or `Release.json.ucloud-sig.json`.
+    /// Companion `Release.json.sigstore.json` (or legacy fallback signature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_json: Option<String>,
+    /// Optional companion `Release.json.ucloud-sig.json` P-384 + ML-DSA-87
+    /// dual signature when both Sigstore and dual-key signatures exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_signature_json: Option<String>,
     /// Raw `packages.json` UTF-8 bytes (verified against size + SHA-256).
     pub packages_index_json: String,
+}
+
+/// Response from `POST /v1/distro/artifacts/{sha256}` air-gapped upload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistroArtifactUploadResponse {
+    /// Verified lowercase SHA-256 hex digest.
+    pub sha256: String,
+    /// Stored byte size.
+    pub size: u64,
 }
 
 /// Request body for `POST /v1/distro/update`.
@@ -154,10 +168,14 @@ pub struct DistroPackageDetailResponse {
 }
 
 /// Request body for `POST /v1/distro/packages/{name}/config`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetPackageConfigRequest {
-    /// Configuration key/value overrides (e.g. Helm values).
+    /// Configuration key/value overrides to merge (supports dotted paths).
+    #[serde(default)]
     pub values: BTreeMap<String, serde_json::Value>,
+    /// Configuration keys to remove (supports dotted paths).
+    #[serde(default)]
+    pub unset: Vec<String>,
 }
 
 /// Request body for `POST /v1/distro/upgrade` and `GET /v1/distro/plan`.
@@ -250,6 +268,10 @@ pub struct DistroTransaction {
     /// controller automatically re-solves and queues remaining phases.
     #[serde(default)]
     pub requires_self_upgrade_first: bool,
+    /// Original requested [`SolveMode`] preserved across Phase 0 self-upgrade
+    /// re-solves so `clu pkg install X` never turns into a full upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_mode: Option<SolveMode>,
 }
 
 /// Response from `GET /v1/distro/transactions/status`.

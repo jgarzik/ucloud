@@ -546,11 +546,13 @@ pub(crate) async fn apply_ucloud_node_deb_upgrade(
 
 fn backup_ucloud_binaries(backup_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(backup_dir)?;
+    let prev_deb_dst = backup_dir.join(PREV_DEB_BACKUP_FILE);
+    let _ = std::fs::remove_file(&prev_deb_dst);
     if let Some(state_dir) = backup_dir.parent() {
         let cur_deb = state_dir.join(CURRENT_DEB_CACHE_FILE);
-        if cur_deb.is_file() {
-            let _ =
-                std::fs::copy(&cur_deb, backup_dir.join(PREV_DEB_BACKUP_FILE));
+        if cur_deb.is_file() && cached_deb_matches_installed_version(&cur_deb)
+        {
+            let _ = std::fs::copy(&cur_deb, &prev_deb_dst);
         }
     }
     for name in ["clud", "ucloud-ctl"] {
@@ -561,6 +563,35 @@ fn backup_ucloud_binaries(backup_dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn cached_deb_matches_installed_version(deb_path: &Path) -> bool {
+    let Ok(installed_out) = Command::new("dpkg-query")
+        .args(["-W", "-f=${Version}", "ucloud-node"])
+        .output()
+    else {
+        return false;
+    };
+    if !installed_out.status.success() {
+        return false;
+    }
+    let installed_ver = String::from_utf8_lossy(&installed_out.stdout)
+        .trim()
+        .to_string();
+    if installed_ver.is_empty() {
+        return false;
+    }
+    let Ok(deb_out) = Command::new("dpkg-deb")
+        .args(["-f", &deb_path.to_string_lossy(), "Version"])
+        .output()
+    else {
+        return false;
+    };
+    if !deb_out.status.success() {
+        return false;
+    }
+    let deb_ver = String::from_utf8_lossy(&deb_out.stdout).trim().to_string();
+    !deb_ver.is_empty() && deb_ver == installed_ver
 }
 
 fn resolve_existing_bin(name: &str) -> Option<PathBuf> {

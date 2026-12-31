@@ -701,6 +701,39 @@ pub fn render_longhorn_helmchart_yaml() -> String {
     render_longhorn_helmchart_yaml_for_version(longhorn_chart_version())
 }
 
+/// Returns the canonical default Longhorn Helm values used by both the legacy
+/// storage reconciler and the Cluster Distribution `HelmChart` driver.
+#[must_use]
+pub(crate) fn longhorn_default_values_json() -> serde_json::Value {
+    serde_json::json!({
+        "persistence": {
+            "defaultClass": false
+        },
+        "defaultSettings": {
+            "defaultDataPath": LONGHORN_DATA_PATH,
+            "createDefaultDiskLabeledNodes": false,
+            "defaultReplicaCount": 2,
+            "defaultDataLocality": "best-effort",
+            "replicaSoftAntiAffinity": false,
+            "replicaZoneSoftAntiAffinity": true,
+            "storageOverProvisioningPercentage": 100,
+            "storageMinimalAvailablePercentage": 5,
+            "deletingConfirmationFlag": false,
+            "nodeDrainPolicy": "allow-if-replica-is-stopped"
+        },
+        "csi": {
+            "kubeletRootDir": "/var/lib/kubelet",
+            "attacherReplicaCount": 1,
+            "provisionerReplicaCount": 1,
+            "resizerReplicaCount": 1,
+            "snapshotterReplicaCount": 1
+        },
+        "longhornUI": {
+            "replicas": 1
+        }
+    })
+}
+
 /// Renders the k3s `helm.cattle.io/v1` `HelmChart` manifest deploying Longhorn
 /// at a specific chart `version`.
 ///
@@ -1003,7 +1036,9 @@ pub async fn probe_longhorn_manager_version(
 
 /// Checks that `longhorn-manager` DaemonSet rollout has fully converged across
 /// all scheduled nodes (preventing mid-rollout minor jumps like `1.12 -> 1.13`).
-async fn longhorn_manager_rollout_converged(kc_path: &Path) -> bool {
+pub(crate) async fn longhorn_manager_rollout_converged(
+    kc_path: &Path,
+) -> bool {
     let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -1057,7 +1092,7 @@ async fn longhorn_manager_rollout_converged(kc_path: &Path) -> bool {
 
 /// Returns `true` when k3s's `helm-install-longhorn` Job is still actively
 /// running in `kube-system`.
-async fn longhorn_helm_job_active(kc_path: &Path) -> bool {
+pub(crate) async fn longhorn_helm_job_active(kc_path: &Path) -> bool {
     let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -1089,6 +1124,12 @@ async fn reconcile_longhorn_chart_version(
     state: &AppState,
     kc_path: &Path,
 ) -> Result<(), String> {
+    if crate::distro::load_package_record(state, "longhorn")
+        .await
+        .is_ok_and(|rec| rec.held)
+    {
+        return Ok(());
+    }
     let target_ver = longhorn_chart_version();
     if state.longhorn_chart_applied_version().await.as_deref()
         == Some(target_ver)
