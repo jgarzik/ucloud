@@ -444,7 +444,27 @@ impl CluClient {
         path: &str,
         body: &B,
     ) -> Result<T> {
-        let http = self.http_client()?;
+        self.post_json_non_idempotent_with_timeout(
+            path,
+            body,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Sends a non-idempotent `POST` request with a custom per-request HTTP
+    /// timeout (for example `/v1/nodes/{id}/promote/commit`, which may drain
+    /// Kubernetes workloads synchronously for up to 120 seconds).
+    pub async fn post_json_non_idempotent_with_timeout<
+        B: Serialize,
+        T: DeserializeOwned,
+    >(
+        &self,
+        path: &str,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<T> {
+        let http = self.http_client_with_timeout(timeout)?;
         let mut last_err = String::new();
         for ep in self.endpoints() {
             let url = format!("{ep}{path}");

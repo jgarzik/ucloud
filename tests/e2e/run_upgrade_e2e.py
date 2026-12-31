@@ -51,6 +51,22 @@ VM_IMAGE_URL = os.environ.get(
     "noble-server-cloudimg-amd64.img",
 )
 VM_IMAGE_NAME = "noble-server-cloudimg-amd64.img"
+LONGHORN_CACHE_TAR = "longhorn-v1.13.1-images.tar"
+TRAEFIK_CACHE_TAR = "traefik-3.8.1.tar"
+TRAEFIK_E2E_IMAGE = "docker.io/rancher/mirrored-library-traefik:3.8.1"
+LONGHORN_E2E_IMAGES = [
+    "longhornio/longhorn-manager:v1.13.1",
+    "longhornio/longhorn-engine:v1.13.1",
+    "longhornio/longhorn-instance-manager:v1.13.1",
+    "longhornio/longhorn-ui:v1.13.1",
+    "longhornio/csi-attacher:v4.13.1-20261210",
+    "longhornio/csi-provisioner:v6.4.1-20261210",
+    "longhornio/csi-resizer:v2.3.1-20261210",
+    "longhornio/csi-snapshotter:v8.7.1-20261210",
+    "longhornio/csi-node-driver-registrar:v2.18.1-20261210",
+    "longhornio/livenessprobe:v2.20.1-20261210",
+    "busybox:1.36",
+]
 
 NODE1_LAN_IP = "192.168.77.10"
 WORKER1_LAN_IP = "192.168.77.11"
@@ -105,6 +121,87 @@ def ensure_base_image() -> Path:
     urllib.request.urlretrieve(VM_IMAGE_URL, tmp)
     tmp.replace(img)
     return img
+
+
+def ensure_longhorn_image_cache() -> Path | None:
+    """Pre-caches Longhorn images on the host via `docker` so 3 QEMU VMs do
+    not contend over slow slirp NAT while pulling images during drain tests."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tar_path = CACHE_DIR / LONGHORN_CACHE_TAR
+    if tar_path.exists() and tar_path.stat().st_size > 100_000_000:
+        return tar_path
+    if shutil.which("docker") is None:
+        return None
+    if run_cmd(["docker", "info"], check=False).returncode != 0:
+        return None
+
+    log("caching Longhorn v1.13.1 container images on host via docker")
+    for img in LONGHORN_E2E_IMAGES:
+        run_cmd(["docker", "pull", "--platform", "linux/amd64", img])
+    tmp = CACHE_DIR / f"{LONGHORN_CACHE_TAR}.part"
+    run_cmd(["docker", "save", "-o", str(tmp), *LONGHORN_E2E_IMAGES])
+    tmp.replace(tar_path)
+    return tar_path
+
+
+def ensure_traefik_image_cache() -> Path | None:
+    """Pre-caches k3s's bundled Traefik image on the host via `docker` so
+    `kubectl drain` does not block waiting on a slow slirp image pull."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tar_path = CACHE_DIR / TRAEFIK_CACHE_TAR
+    if tar_path.exists() and tar_path.stat().st_size > 10_000_000:
+        return tar_path
+    if shutil.which("docker") is None:
+        return None
+    if run_cmd(["docker", "info"], check=False).returncode != 0:
+        return None
+
+    log(f"caching {TRAEFIK_E2E_IMAGE} on host via docker")
+    run_cmd(["docker", "pull", "--platform", "linux/amd64", TRAEFIK_E2E_IMAGE])
+    tmp = CACHE_DIR / f"{TRAEFIK_CACHE_TAR}.part"
+    run_cmd(["docker", "save", "-o", str(tmp), TRAEFIK_E2E_IMAGE])
+    tmp.replace(tar_path)
+    return tar_path
+
+
+def stage_k3s_image_cache(
+    name: str,
+    ssh_port: int,
+    key_path: Path,
+    tar_path: Path,
+    remote_name: str = "longhorn-e2e.tar",
+) -> None:
+    log(f"staging cached images ({remote_name}) into {name} for k3s containerd")
+    ssh_exec(
+        ssh_port,
+        key_path,
+        "sudo mkdir -p /var/lib/rancher/k3s/agent/images && "
+        "sudo chown ubuntu:ubuntu /var/lib/rancher/k3s/agent/images",
+    )
+    run_cmd(
+        [
+            "scp",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-P",
+            str(ssh_port),
+            "-i",
+            str(key_path),
+            str(tar_path),
+            f"ubuntu@127.0.0.1:/var/lib/rancher/k3s/agent/images/{remote_name}",
+        ]
+    )
+    ssh_exec(
+        ssh_port,
+        key_path,
+        "sudo chown -R root:root /var/lib/rancher/k3s/agent/images",
+    )
 
 
 def make_seed_iso(
@@ -532,19 +629,35 @@ def main() -> int:
         isow2 = make_seed_iso(work, "worker-2", WORKER2_LAN_IP, "12", stage1_ci)
 
         vm_node1 = QemuVm(
-            "node1", base_img, work, iso1, node1_ssh, node1_api, mcast_port, "10", ram_mb=2560
+            "node1", base_img, work, iso1, node1_ssh, node1_api, mcast_port, "10", ram_mb=3072
         )
         vm_w1 = QemuVm(
-            "worker-1", base_img, work, isow1, w1_ssh, w1_api, mcast_port, "11", ram_mb=2560
+            "worker-1", base_img, work, isow1, w1_ssh, w1_api, mcast_port, "11", ram_mb=3072
         )
         vm_w2 = QemuVm(
-            "worker-2", base_img, work, isow2, w2_ssh, w2_api, mcast_port, "12", ram_mb=2560
+            "worker-2", base_img, work, isow2, w2_ssh, w2_api, mcast_port, "12", ram_mb=3072
         )
         vms.extend([vm_node1, vm_w1, vm_w2])
 
         wait_for_stage1_ready("node1", node1_ssh, key_path)
         wait_for_stage1_ready("worker-1", w1_ssh, key_path)
         wait_for_stage1_ready("worker-2", w2_ssh, key_path)
+
+        lh_img_tar = ensure_longhorn_image_cache()
+        traefik_img_tar = ensure_traefik_image_cache()
+        for vm in vms:
+            if lh_img_tar is not None:
+                stage_k3s_image_cache(
+                    vm.name, vm.ssh_port, key_path, lh_img_tar, "longhorn-e2e.tar"
+                )
+            if traefik_img_tar is not None:
+                stage_k3s_image_cache(
+                    vm.name,
+                    vm.ssh_port,
+                    key_path,
+                    traefik_img_tar,
+                    "traefik-e2e.tar",
+                )
 
         endpoint1 = f"https://127.0.0.1:{node1_api}"
         endpoint2 = f"https://127.0.0.1:{w1_api}"
@@ -742,6 +855,54 @@ def main() -> int:
 
         log("ALL 3-VM ZERO-SSH .DEB + K3S + ETCD UPGRADE & ROLLBACK ASSERTIONS PASSED!")
         return 0
+    except Exception:
+        log("E2E FAILED; collecting post-mortem cluster diagnostics...")
+        try:
+            run_clu_sudo(
+                bin_dir,
+                admin_cfg,
+                ha_endpoints,
+                [
+                    "cluster",
+                    "unseal",
+                    "--ttl",
+                    "15m",
+                    "--reason",
+                    "e2e failure diagnostics",
+                ],
+                check=False,
+            )
+            for idx, vm in enumerate(vms):
+                try:
+                    wait_for_ssh_open(vm, key_path, timeout=45.0)
+                except Exception as ssh_err:
+                    log(f"{vm.name} diag ssh failed: {ssh_err}")
+                    continue
+                k8s_cmd = (
+                    "echo '=== k8s nodes ==='; "
+                    "sudo k3s kubectl get nodes -o wide 2>&1 || true; "
+                    "echo '=== k8s pods ==='; "
+                    "sudo k3s kubectl get pods -A -o wide 2>&1 || true; "
+                    if idx == 0
+                    else ""
+                )
+                diag = ssh_exec(
+                    vm.ssh_port,
+                    key_path,
+                    f"{k8s_cmd}"
+                    "echo '=== free -m ==='; free -m; "
+                    "echo '=== services ==='; "
+                    "systemctl is-active ucloud-etcd ucloud-ctl k3s k3s-agent clud || true; "
+                    "echo '=== k3s journal ==='; "
+                    "sudo journalctl -u k3s --no-pager -n 30 2>&1 || true; "
+                    "echo '=== dmesg oom ==='; "
+                    "sudo dmesg | grep -i -E 'oom|killed process' | tail -n 15 || true",
+                    check=False,
+                )
+                log(f"{vm.name} diagnostics:\n{diag.stdout}\n{diag.stderr}")
+        except Exception as diag_err:
+            log(f"diagnostic collection failed: {diag_err}")
+        raise
     finally:
         cleanup()
 
