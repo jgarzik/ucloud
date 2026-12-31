@@ -442,16 +442,16 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
             // Never race a cert-manager rollout with an actively running
             // binary upgrade phase (allow during `WaitingAddons` so multi-
             // phase upgrades converge cert-manager cleanly).
-            let rolling_upgrade_active = get_json::<
-                ucloud_api::ClusterUpgradePlan,
-            >(
-                state.store(), ACTIVE_UPGRADE_KEY
+            let active_plan = get_json::<ucloud_api::ClusterUpgradePlan>(
+                state.store(),
+                ACTIVE_UPGRADE_KEY,
             )
             .await
             .ok()
-            .flatten()
-            .is_some_and(|p| p.state == ucloud_api::UpgradePlanState::Running);
-            if rolling_upgrade_active {
+            .flatten();
+            if crate::upgrade::upgrade_plan_blocks_addon_reconcile(
+                active_plan.as_ref(),
+            ) {
                 continue;
             }
             if !try_acquire_cert_manager_lock(&state).await {

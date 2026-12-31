@@ -895,6 +895,30 @@ async fn archive_and_clear_completed_plan(
     Ok(())
 }
 
+/// Returns `true` when an active upgrade plan must pause background
+/// `cert-manager` and `Longhorn` reconciliation.
+///
+/// Allows reconciliation during `WaitingAddons` (so multi-phase upgrades
+/// converge add-ons) and during an add-on-wait-timeout `Paused` plan (so a
+/// slow add-on rollout can finish before the admin runs `retry`), while
+/// blocking during active node rollouts (`Running`) or mid-rollout node
+/// failures (`Paused` without `addon_wait_started_at`).
+#[must_use]
+pub fn upgrade_plan_blocks_addon_reconcile(
+    plan: Option<&ClusterUpgradePlan>,
+) -> bool {
+    let Some(p) = plan else {
+        return false;
+    };
+    match p.state {
+        UpgradePlanState::Running => true,
+        UpgradePlanState::Paused => p.addon_wait_started_at.is_none(),
+        UpgradePlanState::WaitingAddons
+        | UpgradePlanState::Completed
+        | UpgradePlanState::Aborted => false,
+    }
+}
+
 /// Background tick that advances any plan currently in
 /// [`UpgradePlanState::WaitingAddons`] once `cert-manager` and `Longhorn` have
 /// converged, trips the circuit breaker after 15 minutes, and finishes cleanup
@@ -2182,5 +2206,39 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(last.state, UpgradePlanState::Aborted);
+    }
+
+    #[test]
+    fn addon_reconciler_blocks_on_running_and_node_paused_plans() {
+        assert!(!upgrade_plan_blocks_addon_reconcile(None));
+
+        let mut plan = empty_convergence_plan(
+            UpgradePlanState::Running,
+            "alice".into(),
+            Utc::now(),
+            1,
+            2,
+            "k3s v1.34.13+k3s1",
+        );
+        assert!(upgrade_plan_blocks_addon_reconcile(Some(&plan)));
+
+        // Node rollout failure pauses the plan -> must still block add-ons!
+        plan.state = UpgradePlanState::Paused;
+        plan.addon_wait_started_at = None;
+        assert!(upgrade_plan_blocks_addon_reconcile(Some(&plan)));
+
+        // Explicit WaitingAddons -> allow reconcilers to converge add-ons.
+        plan.state = UpgradePlanState::WaitingAddons;
+        plan.addon_wait_started_at = Some(Utc::now());
+        assert!(!upgrade_plan_blocks_addon_reconcile(Some(&plan)));
+
+        // Paused due to add-on wait timeout -> allow slow rollout to finish.
+        plan.state = UpgradePlanState::Paused;
+        assert!(!upgrade_plan_blocks_addon_reconcile(Some(&plan)));
+
+        plan.state = UpgradePlanState::Completed;
+        assert!(!upgrade_plan_blocks_addon_reconcile(Some(&plan)));
+        plan.state = UpgradePlanState::Aborted;
+        assert!(!upgrade_plan_blocks_addon_reconcile(Some(&plan)));
     }
 }

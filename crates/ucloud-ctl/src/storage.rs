@@ -1103,16 +1103,16 @@ async fn reconcile_longhorn_chart_version(
     // upgrade phase is actively running across nodes (allow during
     // `WaitingAddons` so multi-phase upgrades converge add-ons cleanly!).
     if installed_mgr.is_some() {
-        let rolling_upgrade_active =
-            get_json::<ucloud_api::ClusterUpgradePlan>(
-                state.store(),
-                ACTIVE_UPGRADE_KEY,
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|p| p.state == ucloud_api::UpgradePlanState::Running);
-        if rolling_upgrade_active {
+        let active_plan = get_json::<ucloud_api::ClusterUpgradePlan>(
+            state.store(),
+            ACTIVE_UPGRADE_KEY,
+        )
+        .await
+        .ok()
+        .flatten();
+        if crate::upgrade::upgrade_plan_blocks_addon_reconcile(
+            active_plan.as_ref(),
+        ) {
             return Ok(());
         }
     }
