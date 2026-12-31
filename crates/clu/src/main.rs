@@ -106,6 +106,9 @@ enum Command {
     /// Display Cluster 0 health, manifest revisions, and inventory summary.
     Status,
 
+    /// Zero-SSH rolling upgrade of the entire cluster to the upstream release BOM.
+    Upgrade(UpgradeArgs),
+
     /// Display cluster-wide storage pool, node filesystem, and volume usage (`df`).
     Df {
         /// Show per-node root filesystem capacity, reserve, and pool membership.
@@ -346,34 +349,40 @@ enum ClusterCmd {
 
 #[derive(clap::Args)]
 struct UpgradeArgs {
-    /// Target GitHub Release version (e.g. `v0.2.0`) for `ucloud-node.deb`.
+    /// Preview upgradable cluster components without changing anything.
+    #[arg(long)]
+    check: bool,
+    /// Upgrade `ucloud-node` only (skip automatic `etcd`/`k3s` BOM convergence).
+    #[arg(long)]
+    ucloud_only: bool,
+    /// Pin a specific GitHub Release tag (defaults to latest upstream release).
     #[arg(long)]
     version: Option<String>,
-    /// GitHub repository (`owner/repo`, or `UCLOUD_RELEASE_REPO` env var).
+    /// GitHub repository (`owner/repo`; defaults to `jgarzik/ucloud`).
     #[arg(long)]
     repo: Option<String>,
     /// Local `ucloud-node_<ver>_<arch>.deb` package(s) to stage over mTLS.
     #[arg(long = "deb")]
     debs: Vec<PathBuf>,
-    /// Target `k3s` version (e.g. `v1.37.4+k3s1`).
+    /// Explicit target `k3s` version override (e.g. `v1.37.4+k3s1`).
     #[arg(long)]
     k3s_version: Option<String>,
     /// Explicit SHA-256 hex digest for `k3s` (`amd64`) when outside built-in catalog.
-    #[arg(long)]
+    #[arg(long, requires = "k3s_version")]
     k3s_sha256_amd64: Option<String>,
     /// Explicit SHA-256 hex digest for `k3s` (`arm64`) when outside built-in catalog.
-    #[arg(long)]
+    #[arg(long, requires = "k3s_version")]
     k3s_sha256_arm64: Option<String>,
-    /// Target `ucloud-etcd` version (e.g. `v3.5.37`).
+    /// Explicit target `ucloud-etcd` version override (e.g. `v3.5.37`).
     #[arg(long)]
     etcd_version: Option<String>,
     /// Explicit SHA-256 hex digest for `etcd` tarball (`amd64`) when outside catalog.
-    #[arg(long)]
+    #[arg(long, requires = "etcd_version")]
     etcd_sha256_amd64: Option<String>,
     /// Explicit SHA-256 hex digest for `etcd` tarball (`arm64`) when outside catalog.
-    #[arg(long)]
+    #[arg(long, requires = "etcd_version")]
     etcd_sha256_arm64: Option<String>,
-    /// Force draining Kubernetes workloads on every node before applying upgrades.
+    /// Override Kubernetes node draining (`true` or `false`).
     #[arg(long)]
     drain: Option<bool>,
     /// Start the upgrade plan and exit immediately without waiting for completion.
@@ -986,6 +995,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Status => {
             commands::cmd_status(cli.org.as_deref(), cli.endpoint).await
         }
+        Command::Upgrade(u) => {
+            dispatch_upgrade_cmd(cli.org.as_deref(), cli.endpoint, u).await
+        }
         Command::Df {
             nodes,
             volumes,
@@ -1133,6 +1145,50 @@ fn dispatch_context(action: ContextCmd, org: Option<&str>) -> Result<()> {
     }
 }
 
+async fn dispatch_upgrade_cmd(
+    org: Option<&str>,
+    endpoint: Option<String>,
+    u: UpgradeArgs,
+) -> Result<()> {
+    match u.action {
+        Some(UpgradeCmd::Status) => {
+            upgrade::cmd_cluster_upgrade_status(org, endpoint).await
+        }
+        Some(UpgradeCmd::Abort) => {
+            upgrade::cmd_cluster_upgrade_abort(org, endpoint).await
+        }
+        Some(UpgradeCmd::Retry { no_wait }) => {
+            upgrade::cmd_cluster_upgrade_retry(
+                org,
+                endpoint,
+                no_wait || u.no_wait,
+            )
+            .await
+        }
+        None => {
+            upgrade::cmd_cluster_upgrade(upgrade::ClusterUpgradeOpts {
+                org: org.map(str::to_string),
+                endpoint,
+                check: u.check,
+                ucloud_only: u.ucloud_only,
+                version: u.version,
+                repo: u.repo,
+                debs: u.debs,
+                k3s_version: u.k3s_version,
+                k3s_sha256_amd64: u.k3s_sha256_amd64,
+                k3s_sha256_arm64: u.k3s_sha256_arm64,
+                etcd_version: u.etcd_version,
+                etcd_sha256_amd64: u.etcd_sha256_amd64,
+                etcd_sha256_arm64: u.etcd_sha256_arm64,
+                drain: u.drain,
+                no_wait: u.no_wait,
+                skip_provenance: u.skip_provenance,
+            })
+            .await
+        }
+    }
+}
+
 async fn dispatch_cluster(
     action: ClusterCmd,
     org: Option<&str>,
@@ -1167,41 +1223,7 @@ async fn dispatch_cluster(
             commands::cmd_cluster_unseal(org, endpoint, Some(&ttl), reason)
                 .await
         }
-        ClusterCmd::Upgrade(u) => match u.action {
-            Some(UpgradeCmd::Status) => {
-                upgrade::cmd_cluster_upgrade_status(org, endpoint).await
-            }
-            Some(UpgradeCmd::Abort) => {
-                upgrade::cmd_cluster_upgrade_abort(org, endpoint).await
-            }
-            Some(UpgradeCmd::Retry { no_wait }) => {
-                upgrade::cmd_cluster_upgrade_retry(
-                    org,
-                    endpoint,
-                    no_wait || u.no_wait,
-                )
-                .await
-            }
-            None => {
-                upgrade::cmd_cluster_upgrade(upgrade::ClusterUpgradeOpts {
-                    org: org.map(str::to_string),
-                    endpoint,
-                    version: u.version,
-                    repo: u.repo,
-                    debs: u.debs,
-                    k3s_version: u.k3s_version,
-                    k3s_sha256_amd64: u.k3s_sha256_amd64,
-                    k3s_sha256_arm64: u.k3s_sha256_arm64,
-                    etcd_version: u.etcd_version,
-                    etcd_sha256_amd64: u.etcd_sha256_amd64,
-                    etcd_sha256_arm64: u.etcd_sha256_arm64,
-                    drain: u.drain,
-                    no_wait: u.no_wait,
-                    skip_provenance: u.skip_provenance,
-                })
-                .await
-            }
-        },
+        ClusterCmd::Upgrade(u) => dispatch_upgrade_cmd(org, endpoint, u).await,
     }
 }
 
@@ -1641,5 +1663,53 @@ async fn dispatch_cert(
         CertCmd::Revoke { serial } => {
             commands::cmd_cert_revoke(org, endpoint, &serial).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_digest_flags_require_matching_component_version() {
+        assert!(
+            Cli::try_parse_from([
+                "clu",
+                "upgrade",
+                "--k3s-sha256-amd64",
+                "abc"
+            ])
+            .is_err(),
+            "--k3s-sha256-amd64 without --k3s-version must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "clu",
+                "cluster",
+                "upgrade",
+                "--etcd-sha256-arm64",
+                "def",
+            ])
+            .is_err(),
+            "--etcd-sha256-arm64 without --etcd-version must be rejected"
+        );
+        assert!(Cli::try_parse_from([
+            "clu",
+            "upgrade",
+            "--k3s-version",
+            "v1.37.4+k3s1",
+            "--k3s-sha256-amd64",
+            "abc",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "clu",
+            "upgrade",
+            "--etcd-version",
+            "v3.5.37",
+            "--etcd-sha256-arm64",
+            "def",
+        ])
+        .is_ok());
     }
 }

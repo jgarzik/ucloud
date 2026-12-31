@@ -1374,19 +1374,27 @@ async fn sign_and_commit_promotion(
         &infra_ca_cert,
     )?;
 
+    // `/promote/commit` synchronously cordons and drains the node (120s max)
+    // before adding the Raft learner; give the HTTP request ample headroom and
+    // avoid blind retries after transmission.
     let commit_path = format!("/v1/nodes/{}/promote/commit", node.node_id);
     let _: NodePromotionStatusResponse = client
-        .post_json(
+        .post_json_non_idempotent_with_timeout(
             &commit_path,
             &CommitNodePromoteRequest {
                 identity_ca_cert_pem: id_ca_cert,
                 infra_ca_cert_pem: infra_ca_cert,
                 updated_manifest: updated_manifest.clone(),
             },
+            promote_commit_timeout(),
         )
         .await?;
     client.ctx.update_manifest(updated_manifest)?;
     Ok(())
+}
+
+fn promote_commit_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(180)
 }
 
 async fn poll_promotion_phase(
@@ -1982,6 +1990,15 @@ fn strip_port(ep: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promote_commit_timeout_covers_server_drain_window() {
+        // Server-side `cordon_and_drain_for_promotion` allows up to 120s for
+        // `kubectl drain` plus cordon + Raft member add overhead.
+        assert!(
+            promote_commit_timeout() >= std::time::Duration::from_secs(150)
+        );
+    }
 
     #[test]
     fn parses_ha_peer_specs_with_default_and_explicit_hostnames() {

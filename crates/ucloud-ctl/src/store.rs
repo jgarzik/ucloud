@@ -48,6 +48,13 @@ pub trait StateStore: Send + Sync {
         expected_mod_rev: i64,
         value: Vec<u8>,
     ) -> Result<bool, CtlError>;
+    /// Atomically deletes `key` ONLY if its current `mod_revision` equals
+    /// `expected_mod_rev` (prevents deleting a newly created replacement key).
+    async fn compare_and_delete(
+        &self,
+        key: &str,
+        expected_mod_rev: i64,
+    ) -> Result<bool, CtlError>;
     async fn delete(&self, key: &str) -> Result<(), CtlError>;
     async fn list_prefix(
         &self,
@@ -340,6 +347,29 @@ impl StateStore for EtcdStore {
         Ok(resp.succeeded)
     }
 
+    async fn compare_and_delete(
+        &self,
+        key: &str,
+        expected_mod_rev: i64,
+    ) -> Result<bool, CtlError> {
+        let key_b64 = B64.encode(key);
+        let body = json!({
+            "compare": [{
+                "key": key_b64,
+                "result": "EQUAL",
+                "target": "MOD",
+                "mod_revision": expected_mod_rev.to_string(),
+            }],
+            "success": [{
+                "request_delete_range": {
+                    "key": key_b64,
+                }
+            }],
+        });
+        let resp: EtcdTxnResp = self.post_etcd("/v3/kv/txn", &body).await?;
+        Ok(resp.succeeded)
+    }
+
     async fn delete(&self, key: &str) -> Result<(), CtlError> {
         let _: serde_json::Value = self
             .post_etcd(
@@ -507,6 +537,23 @@ impl StateStore for MemoryStore {
         st.rev += 1;
         let rev = st.rev;
         st.kvs.insert(key.to_string(), (value, rev));
+        Ok(true)
+    }
+
+    async fn compare_and_delete(
+        &self,
+        key: &str,
+        expected_mod_rev: i64,
+    ) -> Result<bool, CtlError> {
+        let mut st = self.inner.write().await;
+        let matches = st
+            .kvs
+            .get(key)
+            .is_some_and(|(_, cur_rev)| *cur_rev == expected_mod_rev);
+        if !matches {
+            return Ok(false);
+        }
+        st.kvs.remove(key);
         Ok(true)
     }
 

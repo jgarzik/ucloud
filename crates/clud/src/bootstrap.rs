@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use tracing::{info, warn};
 use ucloud_api::build_pinned_client;
 use ucloud_bundle::BootstrapBundle;
+use ucloud_core::platform_bom::platform_bom;
 use ucloud_core::NodeRole;
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::K3sCaBundle;
@@ -16,19 +17,6 @@ use crate::os::{
     firewall_peer_sets, install_k3s_wg_dropin, run_cmd, write_file_mode,
     FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
-
-const ETCD_VERSION: &str = "v3.5.37";
-const ETCD_SHA256_AMD64: &str =
-    "0efac60d0d5546b1745a52856fd7d3317b1485a2b5f4abbed0f45a2d39cd8974";
-const ETCD_SHA256_ARM64: &str =
-    "36cb9db788a32623dcdd2695d2f69eed46ea308907e00d37fe057710bf841aa0";
-const K3S_VERSION: &str = "v1.37.4+k3s1";
-const K3S_VERSION_URL: &str = "v1.37.4%2Bk3s1";
-const K3S_SHA256_AMD64: &str =
-    "ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107";
-const K3S_SHA256_ARM64: &str =
-    "01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0";
-const CERT_MANAGER_VERSION: &str = "v1.22.0";
 
 /// Parameters for configuring `ucloud-etcd` (single-node or HA Raft member).
 pub struct EtcdUnitParams<'a> {
@@ -294,13 +282,15 @@ pub fn ensure_etcd_binary() -> Result<()> {
     if Path::new("/usr/local/bin/etcd").exists() {
         return Ok(());
     }
+    let etcd = platform_bom().etcd_target();
     let (arch, expected_sha) = match std::env::consts::ARCH {
-        "aarch64" => ("arm64", ETCD_SHA256_ARM64),
-        _ => ("amd64", ETCD_SHA256_AMD64),
+        "aarch64" => ("arm64", etcd.sha256_arm64.as_str()),
+        _ => ("amd64", etcd.sha256_amd64.as_str()),
     };
+    let ver = &etcd.version;
     let url = format!(
         "https://github.com/etcd-io/etcd/releases/download/\
-         {ETCD_VERSION}/etcd-{ETCD_VERSION}-linux-{arch}.tar.gz"
+         {ver}/etcd-{ver}-linux-{arch}.tar.gz"
     );
     info!(url = %url, "downloading and verifying SHA-256 of upstream etcd");
     run_cmd(
@@ -456,16 +446,18 @@ pub async fn wait_for_ctl_health(
 /// installs `/usr/local/bin/k3s`, and links `kubectl`/`crictl`/`ctr`.
 pub fn ensure_k3s_binary() -> Result<()> {
     if !Path::new("/usr/local/bin/k3s").exists() {
+        let k3s = platform_bom().k3s_target();
         let (bin_name, expected_sha) = match std::env::consts::ARCH {
-            "aarch64" => ("k3s-arm64", K3S_SHA256_ARM64),
-            _ => ("k3s", K3S_SHA256_AMD64),
+            "aarch64" => ("k3s-arm64", k3s.sha256_arm64.as_str()),
+            _ => ("k3s", k3s.sha256_amd64.as_str()),
         };
+        let encoded_ver = k3s.version.replace('+', "%2B");
         let url = format!(
             "https://github.com/k3s-io/k3s/releases/download/\
-             {K3S_VERSION_URL}/{bin_name}"
+             {encoded_ver}/{bin_name}"
         );
         info!(
-            version = K3S_VERSION,
+            version = %k3s.version,
             url = %url,
             "downloading and verifying SHA-256 of pinned k3s binary"
         );
@@ -829,13 +821,14 @@ pub fn deploy_cert_manager_with_org_ca(
     acme_eab_kid: &str,
     acme_eab_hmac_key_b64url: &str,
 ) -> Result<()> {
+    let cm_ver = &platform_bom().cert_manager.version;
     info!(
-        version = CERT_MANAGER_VERSION,
+        version = %cm_ver,
         "deploying cert-manager with Org Root CA trust and EAB ACME"
     );
     let manifest_url = format!(
         "https://github.com/cert-manager/cert-manager/releases/download/\
-         {CERT_MANAGER_VERSION}/cert-manager.yaml"
+         {cm_ver}/cert-manager.yaml"
     );
     run_cmd("k3s", &["kubectl", "apply", "-f", &manifest_url])?;
     patch_cert_manager_org_ca(manifest)?;

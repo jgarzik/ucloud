@@ -2747,6 +2747,7 @@ dependencies = [
  "chrono",
  "ipnet",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
  "uuid",

@@ -22,7 +22,7 @@ use ucloud_core::{
 
 use crate::k8s::{
     apply_yaml, kubectl_bin, parse_image_semver, parse_semver_triple,
-    probe_k8s_server_version,
+    platform_bom, probe_k8s_server_version,
 };
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
@@ -37,12 +37,24 @@ use crate::CtlError;
 
 pub const STORAGE_POOL_PREFIX: &str = "/ucloud/storage/pools/";
 pub const STORAGE_DEFAULT_POOL_KEY: &str = "/ucloud/storage/default_pool";
-pub const LONGHORN_CHART_VERSION: &str = "1.13.1";
-pub const LONGHORN_STEP_1_12_VERSION: &str = "1.12.2";
-pub const LONGHORN_1_13_MIN_K8S_MINOR: u32 = 34;
 pub const LONGHORN_DATA_PATH: &str = "/var/lib/ucloud/storage";
 pub const LONGHORN_NAMESPACE: &str = "longhorn-system";
 pub const SCRATCH_POOL_NAME: &str = "scratch";
+
+#[must_use]
+pub fn longhorn_chart_version() -> &'static str {
+    platform_bom().longhorn.version.as_str()
+}
+
+#[must_use]
+pub fn longhorn_step_1_12_version() -> &'static str {
+    platform_bom().longhorn.step_1_12_version.as_str()
+}
+
+#[must_use]
+pub fn longhorn_1_13_min_k8s_minor() -> u32 {
+    platform_bom().longhorn.min_k8s_minor_1_13
+}
 
 fn pool_key(name: &str) -> String {
     format!("{STORAGE_POOL_PREFIX}{name}")
@@ -659,32 +671,34 @@ pub fn select_longhorn_chart_version(
     installed_manager: Option<(u32, u32, u32)>,
     k8s_ver: (u32, u32),
 ) -> Option<&'static str> {
-    let target = parse_semver_triple(LONGHORN_CHART_VERSION)?;
+    let target_ver = longhorn_chart_version();
+    let step_1_12 = longhorn_step_1_12_version();
+    let target = parse_semver_triple(target_ver)?;
     if let Some(installed) = installed_manager {
         if installed >= target {
             return None;
         }
     }
     let k8s_supports_1_13 = k8s_ver.0 > 1
-        || (k8s_ver.0 == 1 && k8s_ver.1 >= LONGHORN_1_13_MIN_K8S_MINOR);
+        || (k8s_ver.0 == 1 && k8s_ver.1 >= longhorn_1_13_min_k8s_minor());
     match installed_manager {
-        Some((1, m, _)) if m < 12 => Some(LONGHORN_STEP_1_12_VERSION),
+        Some((1, m, _)) if m < 12 => Some(step_1_12),
         None | Some((1, 12, _)) => {
             if k8s_supports_1_13 {
-                Some(LONGHORN_CHART_VERSION)
+                Some(target_ver)
             } else {
-                Some(LONGHORN_STEP_1_12_VERSION)
+                Some(step_1_12)
             }
         }
-        Some(_) => Some(LONGHORN_CHART_VERSION),
+        Some(_) => Some(target_ver),
     }
 }
 
 /// Renders the k3s `helm.cattle.io/v1` `HelmChart` manifest deploying Longhorn
-/// at the default pinned release [`LONGHORN_CHART_VERSION`].
+/// at the default pinned release [`longhorn_chart_version`].
 #[must_use]
 pub fn render_longhorn_helmchart_yaml() -> String {
-    render_longhorn_helmchart_yaml_for_version(LONGHORN_CHART_VERSION)
+    render_longhorn_helmchart_yaml_for_version(longhorn_chart_version())
 }
 
 /// Renders the k3s `helm.cattle.io/v1` `HelmChart` manifest deploying Longhorn
@@ -726,6 +740,7 @@ pub fn render_longhorn_helmchart_yaml_for_version(version: &str) -> String {
          \x20     deletingConfirmationFlag: false\n\
          \x20     nodeDrainPolicy: allow-if-replica-is-stopped\n\
          \x20   csi:\n\
+         \x20     kubeletRootDir: /var/lib/kubelet\n\
          \x20     attacherReplicaCount: 1\n\
          \x20     provisionerReplicaCount: 1\n\
          \x20     resizerReplicaCount: 1\n\
@@ -955,7 +970,7 @@ pub fn is_longhorn_enabled_for_fleet(
 /// Distinguishes `NotFound` (`Ok(None)`) from transient `kubectl` failures
 /// (`Err`) so an API hiccup can never misclassify an existing cluster as a
 /// fresh install.
-async fn probe_longhorn_manager_version(
+pub async fn probe_longhorn_manager_version(
     kc_path: &Path,
 ) -> Result<Option<(u32, u32, u32)>, String> {
     let out = Command::new(kubectl_bin())
@@ -1074,8 +1089,9 @@ async fn reconcile_longhorn_chart_version(
     state: &AppState,
     kc_path: &Path,
 ) -> Result<(), String> {
+    let target_ver = longhorn_chart_version();
     if state.longhorn_chart_applied_version().await.as_deref()
-        == Some(LONGHORN_CHART_VERSION)
+        == Some(target_ver)
     {
         return Ok(());
     }
@@ -1083,26 +1099,26 @@ async fn reconcile_longhorn_chart_version(
     let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
         return Ok(());
     };
-    // Never trigger a Day-2 Longhorn chart upgrade while a rolling k3s/etcd
-    // upgrade plan is in flight.
+    // Never trigger a Day-2 Longhorn chart upgrade while a rolling binary
+    // upgrade phase is actively running across nodes (allow during
+    // `WaitingAddons` so multi-phase upgrades converge add-ons cleanly!).
     if installed_mgr.is_some() {
-        let upgrade_active = get_json::<ucloud_api::ClusterUpgradePlan>(
+        let active_plan = get_json::<ucloud_api::ClusterUpgradePlan>(
             state.store(),
             ACTIVE_UPGRADE_KEY,
         )
         .await
         .ok()
-        .flatten()
-        .is_some();
-        if upgrade_active {
+        .flatten();
+        if crate::upgrade::upgrade_plan_blocks_addon_reconcile(
+            active_plan.as_ref(),
+        ) {
             return Ok(());
         }
     }
     let Some(desired) = select_longhorn_chart_version(installed_mgr, k8s_ver)
     else {
-        state
-            .mark_longhorn_chart_applied(LONGHORN_CHART_VERSION)
-            .await;
+        state.mark_longhorn_chart_applied(target_ver).await;
         return Ok(());
     };
     if let Some(cur) = installed_mgr {
@@ -1126,6 +1142,49 @@ async fn reconcile_longhorn_chart_version(
         let chart_yaml = render_longhorn_helmchart_yaml_for_version(desired);
         apply_yaml(kc_path, &chart_yaml).await?;
         state.mark_longhorn_chart_applied(desired).await;
+    }
+    Ok(())
+}
+
+/// Checks whether Longhorn has converged to the expected chart version for
+/// `k8s_ver` with full `longhorn-manager` DaemonSet rollout convergence and no
+/// active `helm-install-longhorn` Job. Returns `Err(reason)` while waiting.
+pub async fn check_longhorn_converged(
+    state: &AppState,
+    nodes: &[NodeRecord],
+    k8s_ver: (u32, u32),
+) -> Result<(), String> {
+    let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    if !is_longhorn_enabled_for_fleet(state, nodes) {
+        return Ok(());
+    }
+    let installed = probe_longhorn_manager_version(kc_path)
+        .await
+        .map_err(|e| format!("probing longhorn-manager: {e}"))?;
+    if let Some(desired) = select_longhorn_chart_version(installed, k8s_ver) {
+        let desired_semver = parse_semver_triple(desired);
+        if installed.zip(desired_semver).is_none_or(|(c, d)| c < d) {
+            let cur_label = installed.map_or_else(
+                || "not-installed".to_string(),
+                |v| format!("v{}.{}.{}", v.0, v.1, v.2),
+            );
+            return Err(format!(
+                "Longhorn {cur_label} -> v{desired} upgrade pending"
+            ));
+        }
+    }
+    if longhorn_helm_job_active(kc_path).await {
+        return Err("Longhorn helm-install job still running".to_string());
+    }
+    if !longhorn_manager_rollout_converged(kc_path).await {
+        return Err(
+            "longhorn-manager DaemonSet rollout still converging".to_string()
+        );
+    }
+    if !probe_longhorn_ready(Some(kc_path)).await {
+        return Err("Longhorn storage pods not yet ready".to_string());
     }
     Ok(())
 }
@@ -2733,38 +2792,41 @@ mod tests {
         assert!(!ln_yaml.contains("allowedTopologies:"));
 
         let chart = render_longhorn_helmchart_yaml();
+        let target_ver = longhorn_chart_version();
+        let step_1_12 = longhorn_step_1_12_version();
         assert!(chart.contains("kind: HelmChart"));
-        assert!(chart.contains(LONGHORN_CHART_VERSION));
+        assert!(chart.contains(target_ver));
         assert!(chart.contains("defaultDataPath: /var/lib/ucloud/storage"));
         assert!(chart.contains("defaultClass: false"));
         assert!(chart.contains("failurePolicy: abort"));
         assert!(chart.contains("deletingConfirmationFlag: false"));
         assert!(chart.contains("nodeDrainPolicy: allow-if-replica-is-stopped"));
+        assert!(chart.contains("kubeletRootDir: /var/lib/kubelet"));
 
         // Stepped Longhorn version selection:
         // - Fresh k8s >= 1.34 goes straight to 1.13.1.
         assert_eq!(
             select_longhorn_chart_version(None, (1, 37)),
-            Some(LONGHORN_CHART_VERSION)
+            Some(target_ver)
         );
         // - Fresh k8s < 1.34 falls back to 1.12.2.
         assert_eq!(
             select_longhorn_chart_version(None, (1, 31)),
-            Some(LONGHORN_STEP_1_12_VERSION)
+            Some(step_1_12)
         );
         // - Existing 1.11.3 MUST step through 1.12.2 even on k8s 1.37.
         assert_eq!(
             select_longhorn_chart_version(Some((1, 11, 3)), (1, 37)),
-            Some(LONGHORN_STEP_1_12_VERSION)
+            Some(step_1_12)
         );
         // - Existing 1.12.2 holds on k8s < 1.34 and advances once k8s >= 1.34.
         assert_eq!(
             select_longhorn_chart_version(Some((1, 12, 2)), (1, 33)),
-            Some(LONGHORN_STEP_1_12_VERSION)
+            Some(step_1_12)
         );
         assert_eq!(
             select_longhorn_chart_version(Some((1, 12, 2)), (1, 34)),
-            Some(LONGHORN_CHART_VERSION)
+            Some(target_ver)
         );
         // - Already on 1.13.1 or newer never re-applies or downgrades.
         assert_eq!(

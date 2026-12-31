@@ -376,30 +376,34 @@ Sigstore OIDC build provenance attestations. Day-1 commands accept `--deb
 over `wg0` mTLS while `TCP 22` remains sealed:
 
 ```bash
-# Upgrade ucloud-node from a GitHub Release (verifies Keyless Sigstore + SHA-256)
-clu sudo --ttl 30m clu cluster upgrade --version v0.2.1 --repo <owner>/ucloud
+# Preview upgradable components (`ucloud-node`, `ucloud-etcd`, `k3s`, add-ons)
+clu upgrade --check
 
-# Upgrade ucloud-node from a locally built .deb (zero SSH, staged over mTLS)
+# Upgrade the entire cluster to the latest upstream release BOM (lights-out)
+clu sudo clu upgrade
+
+# Inspect progress, resume after fixing a rollback, or abort
+clu upgrade status
+clu sudo clu upgrade retry
+clu sudo clu upgrade abort
+
+# Power-user / air-gap overrides (optional):
+clu sudo clu upgrade --ucloud-only --version v0.2.1
 python3 scripts/build-deb.py --bin-dir target/release --out-dir target/debian
-clu sudo --ttl 30m clu cluster upgrade \
-  --deb target/debian/ucloud-node_0.2.1_amd64.deb
-
-# Upgrade k3s and/or ucloud-etcd using pinned SHA-256 digests
-# (k3s enforces one Kubernetes minor version step at a time)
-clu sudo --ttl 30m clu cluster upgrade \
-  --k3s-version v1.37.4+k3s1 \
-  --etcd-version v3.5.37
-
-# Inspect status, resume after fixing a rollback, or abort
-clu cluster upgrade status
-clu sudo clu cluster upgrade retry
-clu sudo clu cluster upgrade abort
+clu sudo clu upgrade --deb target/debian/ucloud-node_0.2.1_amd64.deb
 ```
 
-Controllers upgrade strictly one at a time (checking HA Raft quorum and local
-`/v1/health`) before workers begin. If any node fails smoke checks,
-`/v1/health`, or post-restart heartbeat verification, `clud` automatically
-rolls back to the prior binary and trips the cluster upgrade circuit breaker.
+`clu sudo clu upgrade` resolves the latest GitHub Release (verifying Keyless
+Sigstore OIDC provenance and SHA-256) and hands a durable multi-phase plan to
+`ucloud-ctl`: it upgrades `ucloud-node` first (controllers one at a time,
+checking HA Raft quorum and `/v1/health`, then workers), then automatically
+converges `ucloud-etcd` (controllers only, no pod drain) and steps `k3s` one
+minor version at a time with built-in `cert-manager` and `Longhorn` readiness
+gates between hops. You can close your laptop once the plan starts and check
+progress anytime with `clu upgrade status`. If any node fails smoke checks,
+`/v1/health`, or post-restart heartbeat verification, `clud` rolls back
+automatically and trips the circuit breaker. (`clu cluster upgrade` remains an
+alias.)
 
 ## Zero Standing Privileges (`clu sudo`) and break-glass SSH seal
 

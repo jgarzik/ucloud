@@ -7,6 +7,10 @@ use base64::Engine;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{info, warn};
+pub use ucloud_core::platform_bom::{
+    parse_k3s_node_version, parse_k8s_major_minor, parse_semver_triple,
+    platform_bom,
+};
 use ucloud_core::{
     parse_k8s_cpu_millis, parse_k8s_memory_bytes, DiskMediaType,
     NodeCapabilities, PrincipalRecord, Role, UserQuotaDefaults,
@@ -118,52 +122,16 @@ pub async fn probe_k8s_health(kubeconfig: Option<&Path>) -> (bool, bool) {
     (k3s_ok, cm_ok)
 }
 
-/// Parses a Kubernetes or k3s semver string (e.g. `v1.31.6+k3s1`, `1.34+`)
-/// into `(major, minor)`.
+/// Pinned upstream `cert-manager` version from the embedded Platform BOM.
 #[must_use]
-pub fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['+', '-']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor_raw = parts.next()?.trim_end_matches('+');
-    let minor = minor_raw.parse::<u32>().ok()?;
-    Some((major, minor))
+pub fn cert_manager_version() -> &'static str {
+    platform_bom().cert_manager.version.as_str()
 }
 
-/// Parses a node-reported `k3s --version` line (e.g.
-/// `k3s version v1.31.6+k3s1 (15f95273)`) or bare version string into
-/// `(major, minor)`.
+/// Minimum Kubernetes minor version required by [`cert_manager_version`].
 #[must_use]
-pub fn parse_k3s_node_version(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim();
-    let token = trimmed
-        .strip_prefix("k3s version ")
-        .unwrap_or(trimmed)
-        .split_whitespace()
-        .next()?;
-    parse_k8s_major_minor(token)
-}
-
-/// Pinned upstream `cert-manager` version deployed on bootstrap and targeted by
-/// the k8s-version-gated Day-2 reconciler (Go 1.27.5 with PQ TLS support).
-pub const CERT_MANAGER_VERSION: &str = "v1.22.0";
-
-/// Minimum Kubernetes minor version required by [`CERT_MANAGER_VERSION`]
-/// (`cert-manager v1.22` supports Kubernetes 1.34–1.37).
-pub const CERT_MANAGER_MIN_K8S_MINOR: u32 = 34;
-
-/// Parses a semver triple (e.g. `v1.22.0`, `1.17.1-rc.0`) into
-/// `(major, minor, patch)`.
-#[must_use]
-pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['+', '-']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = parts.next()?.parse::<u32>().ok()?;
-    Some((major, minor, patch))
+pub fn cert_manager_min_k8s_minor() -> u32 {
+    platform_bom().cert_manager.min_k8s_minor
 }
 
 /// Extracts a semver triple from a container image reference such as
@@ -188,7 +156,7 @@ pub fn should_upgrade_cert_manager(
         return false;
     };
     (k8s_ver.0 > 1
-        || (k8s_ver.0 == 1 && k8s_ver.1 >= CERT_MANAGER_MIN_K8S_MINOR))
+        || (k8s_ver.0 == 1 && k8s_ver.1 >= cert_manager_min_k8s_minor()))
         && installed_ver < target
 }
 
@@ -223,13 +191,38 @@ pub fn render_cert_manager_ca_patch() -> String {
     .to_string()
 }
 
+fn classify_cert_manager_probe_output(
+    status_ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<(u32, u32, u32)>, String> {
+    if !status_ok {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("notfound") || lower.contains("not found") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "kubectl cert-manager probe failed: {}",
+            stderr.trim()
+        ));
+    }
+    parse_image_semver(stdout).map(Some).ok_or_else(|| {
+        format!(
+            "unable to parse cert-manager image version from `{}`",
+            stdout.trim()
+        )
+    })
+}
+
 /// Probes the installed `cert-manager` deployment image version in the
-/// `cert-manager` namespace. Returns `None` when `cert-manager` is not
-/// installed or unreachable.
-pub async fn probe_cert_manager_version(
+/// `cert-manager` namespace, distinguishing `NotFound` (`Ok(None)`) from
+/// transient `kubectl`/API/parse errors (`Err(...)`).
+pub async fn probe_cert_manager_version_checked(
     kubeconfig: Option<&Path>,
-) -> Option<(u32, u32, u32)> {
-    let kc_path = kubeconfig.filter(|p| p.exists())?;
+) -> Result<Option<(u32, u32, u32)>, String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(None);
+    };
     let out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -244,12 +237,25 @@ pub async fn probe_cert_manager_version(
         ])
         .output()
         .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let image = String::from_utf8_lossy(&out.stdout);
-    parse_image_semver(&image)
+        .map_err(|e| format!("running kubectl cert-manager probe: {e}"))?;
+    classify_cert_manager_probe_output(
+        out.status.success(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+/// Best-effort read-only probe of the installed `cert-manager` version for
+/// status/BOM display. Gate and reconciler code must use
+/// [`probe_cert_manager_version_checked`] so transient failures never open
+/// convergence gates.
+pub async fn probe_cert_manager_version(
+    kubeconfig: Option<&Path>,
+) -> Option<(u32, u32, u32)> {
+    probe_cert_manager_version_checked(kubeconfig)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn cert_manager_has_org_ca_patch(kc_path: &Path) -> bool {
@@ -276,6 +282,97 @@ async fn cert_manager_has_org_ca_patch(kc_path: &Path) -> bool {
             .any(|name| name == "SSL_CERT_FILE")
 }
 
+async fn cert_manager_deployments_ready(kc_path: &Path) -> bool {
+    for deploy in [
+        "cert-manager",
+        "cert-manager-cainjector",
+        "cert-manager-webhook",
+    ] {
+        let Ok(out) = Command::new(kubectl_bin())
+            .env("KUBECONFIG", kc_path)
+            .args([
+                "-n",
+                "cert-manager",
+                "get",
+                "deployment",
+                deploy,
+                "-o",
+                "json",
+                "--request-timeout=5s",
+            ])
+            .output()
+            .await
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        else {
+            return false;
+        };
+        let desired = val
+            .pointer("/spec/replicas")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(1);
+        let ready = val
+            .pointer("/status/readyReplicas")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let updated = val
+            .pointer("/status/updatedReplicas")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let gen = val
+            .pointer("/metadata/generation")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let obs = val
+            .pointer("/status/observedGeneration")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        if gen == 0 || obs != gen || updated < desired || ready < desired {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether `cert-manager` is converged for the current Kubernetes
+/// version (returns `Ok(())` if not installed, or if k8s `< min_minor` and
+/// ready, or if installed `>= target`, CA patch present, and all 3
+/// deployments are fully rolled out). Returns `Err(reason)` while waiting.
+pub async fn check_cert_manager_converged(
+    kubeconfig: Option<&Path>,
+    k8s_ver: (u32, u32),
+) -> Result<(), String> {
+    let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
+        return Ok(());
+    };
+    let Some(installed) =
+        probe_cert_manager_version_checked(Some(kc_path)).await?
+    else {
+        return Ok(());
+    };
+    let target_ver = cert_manager_version();
+    if should_upgrade_cert_manager(k8s_ver, installed, target_ver) {
+        return Err(format!(
+            "cert-manager v{}.{}.{} -> {target_ver} upgrade pending",
+            installed.0, installed.1, installed.2
+        ));
+    }
+    if !cert_manager_has_org_ca_patch(kc_path).await {
+        return Err(
+            "cert-manager missing SSL_CERT_FILE Org Root CA patch".to_string()
+        );
+    }
+    if !cert_manager_deployments_ready(kc_path).await {
+        return Err("cert-manager deployments still rolling out".to_string());
+    }
+    Ok(())
+}
+
 async fn wait_cert_manager_rollout(kc_path: &Path) -> Result<(), String> {
     for deploy in [
         "deployment/cert-manager",
@@ -298,13 +395,49 @@ async fn wait_cert_manager_rollout(kc_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CertManagerReconcileAction {
+    RepairCaPatchAndMarkDone,
+    VerifyRolloutAndMarkDone,
+    UpgradeToTarget,
+    RepairCaPatchOnly,
+    HoldForK8sUpgrade,
+}
+
+fn cert_manager_reconcile_action(
+    k8s_ver: Option<(u32, u32)>,
+    installed: (u32, u32, u32),
+    target_ver: &str,
+    has_ca_patch: bool,
+) -> CertManagerReconcileAction {
+    let Some(target) = parse_semver_triple(target_ver) else {
+        return CertManagerReconcileAction::HoldForK8sUpgrade;
+    };
+    if installed >= target {
+        return if has_ca_patch {
+            CertManagerReconcileAction::VerifyRolloutAndMarkDone
+        } else {
+            CertManagerReconcileAction::RepairCaPatchAndMarkDone
+        };
+    }
+    if k8s_ver.is_some_and(|kv| {
+        should_upgrade_cert_manager(kv, installed, target_ver)
+    }) {
+        return CertManagerReconcileAction::UpgradeToTarget;
+    }
+    if !has_ca_patch {
+        return CertManagerReconcileAction::RepairCaPatchOnly;
+    }
+    CertManagerReconcileAction::HoldForK8sUpgrade
+}
+
 /// Day-2 k8s-version-gated `cert-manager` reconciler.
 ///
 /// Upgrades an existing `cert-manager` installation to [`CERT_MANAGER_VERSION`]
 /// only once the live Kubernetes API server has reached at least `v1.34`,
 /// re-applying the `ucloud-root-ca` ConfigMap and `SSL_CERT_FILE` deployment
-/// patch afterward (and repairing a missing CA patch after any partial failure
-/// before reporting completion).
+/// patch afterward (and repairing a missing CA patch at any Kubernetes version
+/// so pre-1.34 clusters never wedge at the add-on convergence gate).
 pub async fn reconcile_cert_manager(
     kubeconfig: Option<&Path>,
     ca_bundle_pem: &str,
@@ -312,45 +445,65 @@ pub async fn reconcile_cert_manager(
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
         return Ok(None);
     };
-    let Some(installed) = probe_cert_manager_version(Some(kc_path)).await
+    let Some(installed) =
+        probe_cert_manager_version_checked(Some(kc_path)).await?
     else {
         return Ok(None);
     };
-    let Some(target) = parse_semver_triple(CERT_MANAGER_VERSION) else {
-        return Ok(None);
-    };
-    if installed >= target {
-        if !cert_manager_has_org_ca_patch(kc_path).await {
-            apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
-        }
-        wait_cert_manager_rollout(kc_path).await?;
-        return Ok(Some(CERT_MANAGER_VERSION.to_string()));
-    }
-    let Some(k8s_ver) = probe_k8s_server_version(Some(kc_path)).await else {
-        return Ok(None);
-    };
-    if !should_upgrade_cert_manager(k8s_ver, installed, CERT_MANAGER_VERSION) {
-        return Ok(None);
-    }
+    let target_ver = cert_manager_version();
+    let k8s_ver = probe_k8s_server_version(Some(kc_path)).await;
+    let has_ca_patch = cert_manager_has_org_ca_patch(kc_path).await;
 
-    info!(
-        from = format!("v{}.{}.{}", installed.0, installed.1, installed.2),
-        to = CERT_MANAGER_VERSION,
-        k8s = format!("v{}.{}", k8s_ver.0, k8s_ver.1),
-        "upgrading cert-manager to pinned release"
-    );
-    let manifest_url = format!(
-        "https://github.com/cert-manager/cert-manager/releases/download/\
-         {CERT_MANAGER_VERSION}/cert-manager.yaml"
-    );
-    run_kubectl(kc_path, &["apply", "-f", &manifest_url]).await?;
-    apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
-    wait_cert_manager_rollout(kc_path).await?;
-    info!(
-        version = CERT_MANAGER_VERSION,
-        "cert-manager upgrade complete"
-    );
-    Ok(Some(CERT_MANAGER_VERSION.to_string()))
+    match cert_manager_reconcile_action(
+        k8s_ver,
+        installed,
+        target_ver,
+        has_ca_patch,
+    ) {
+        CertManagerReconcileAction::RepairCaPatchAndMarkDone => {
+            apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
+            wait_cert_manager_rollout(kc_path).await?;
+            Ok(Some(target_ver.to_string()))
+        }
+        CertManagerReconcileAction::VerifyRolloutAndMarkDone => {
+            wait_cert_manager_rollout(kc_path).await?;
+            Ok(Some(target_ver.to_string()))
+        }
+        CertManagerReconcileAction::RepairCaPatchOnly => {
+            info!(
+                installed = format!(
+                    "v{}.{}.{}",
+                    installed.0, installed.1, installed.2
+                ),
+                "repairing missing cert-manager SSL_CERT_FILE Org Root CA patch"
+            );
+            apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
+            wait_cert_manager_rollout(kc_path).await?;
+            Ok(None)
+        }
+        CertManagerReconcileAction::HoldForK8sUpgrade => Ok(None),
+        CertManagerReconcileAction::UpgradeToTarget => {
+            let kv = k8s_ver.unwrap_or((0, 0));
+            info!(
+                from = format!(
+                    "v{}.{}.{}",
+                    installed.0, installed.1, installed.2
+                ),
+                to = target_ver,
+                k8s = format!("v{}.{}", kv.0, kv.1),
+                "upgrading cert-manager to pinned release"
+            );
+            let manifest_url = format!(
+                "https://github.com/cert-manager/cert-manager/releases/\
+                 download/{target_ver}/cert-manager.yaml"
+            );
+            run_kubectl(kc_path, &["apply", "-f", &manifest_url]).await?;
+            apply_cert_manager_org_ca(kc_path, ca_bundle_pem).await?;
+            wait_cert_manager_rollout(kc_path).await?;
+            info!(version = target_ver, "cert-manager upgrade complete");
+            Ok(Some(target_ver.to_string()))
+        }
+    }
 }
 
 async fn apply_cert_manager_org_ca(
@@ -869,8 +1022,107 @@ pub async fn cordon_k8s_node(
     Ok(())
 }
 
+fn build_drain_args(
+    hostname: &str,
+    force: bool,
+    timeout_secs: u64,
+) -> Vec<String> {
+    // Routine drains (`force == false`) protect user bare pods and respect
+    // PodDisruptionBudgets. Only an explicit admin `force == true` passes
+    // `--force` and `--disable-eviction`.
+    let mut args = vec![
+        "drain".to_string(),
+        hostname.to_string(),
+        "--ignore-daemonsets".to_string(),
+        "--delete-emptydir-data".to_string(),
+        format!("--timeout={timeout_secs}s"),
+    ];
+    if force {
+        args.push("--force".to_string());
+        args.push("--disable-eviction".to_string());
+    }
+    args
+}
+
+fn is_transient_longhorn_discovery_pod(
+    name: &str,
+    has_owner_refs: bool,
+) -> bool {
+    !has_owner_refs && name.starts_with("discover-proc-")
+}
+
+/// Removes Longhorn's transient unmanaged `discover-proc-*` pods in
+/// `longhorn-system` on `hostname` so routine drains (without `--force`) are
+/// never blocked while user bare pods stay protected.
+async fn delete_longhorn_discovery_pods_on_node(
+    kc_path: &Path,
+    hostname: &str,
+) {
+    let field_sel = format!("spec.nodeName={hostname}");
+    let Ok(out) = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args([
+            "-n",
+            "longhorn-system",
+            "get",
+            "pods",
+            "--field-selector",
+            &field_sel,
+            "-o",
+            "json",
+            "--request-timeout=10s",
+        ])
+        .output()
+        .await
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    else {
+        return;
+    };
+    let Some(items) = val.get("items").and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for pod in items {
+        let Some(name) = pod
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let has_owners = pod
+            .pointer("/metadata/ownerReferences")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if !is_transient_longhorn_discovery_pod(name, has_owners) {
+            continue;
+        }
+        let _ = Command::new(kubectl_bin())
+            .env("KUBECONFIG", kc_path)
+            .args([
+                "-n",
+                "longhorn-system",
+                "delete",
+                "pod",
+                name,
+                "--ignore-not-found",
+                "--request-timeout=10s",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
 /// Drains evictable workloads off `hostname` while honoring PodDisruptionBudgets
-/// unless `force` is set by an explicit admin override.
+/// and protecting bare user pods unless `force` is set by an explicit admin
+/// override.
 pub async fn drain_k8s_node(
     kubeconfig: Option<&Path>,
     hostname: &str,
@@ -880,18 +1132,10 @@ pub async fn drain_k8s_node(
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
         return Ok(());
     };
-    let timeout_arg = format!("--timeout={timeout_secs}s");
-    let mut args = vec![
-        "drain",
-        hostname,
-        "--ignore-daemonsets",
-        "--delete-emptydir-data",
-        &timeout_arg,
-    ];
-    if force {
-        args.push("--force");
-        args.push("--disable-eviction");
+    if !force {
+        delete_longhorn_discovery_pods_on_node(kc_path, hostname).await;
     }
+    let args = build_drain_args(hostname, force, timeout_secs);
     let out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args(&args)
@@ -1853,35 +2097,148 @@ mod tests {
             Some((1, 22, 0))
         );
         // k8s 1.31..1.33 must NOT upgrade to cert-manager v1.22.0.
-        assert!(!should_upgrade_cert_manager(
-            (1, 31),
-            (1, 17, 1),
-            CERT_MANAGER_VERSION
-        ));
-        assert!(!should_upgrade_cert_manager(
-            (1, 33),
-            (1, 17, 1),
-            CERT_MANAGER_VERSION
-        ));
+        let cm_ver = cert_manager_version();
+        assert!(!should_upgrade_cert_manager((1, 31), (1, 17, 1), cm_ver));
+        assert!(!should_upgrade_cert_manager((1, 33), (1, 17, 1), cm_ver));
         // k8s >= 1.34 upgrades v1.17.1 -> v1.22.0, and skips once on v1.22.0.
-        assert!(should_upgrade_cert_manager(
-            (1, 34),
-            (1, 17, 1),
-            CERT_MANAGER_VERSION
-        ));
-        assert!(should_upgrade_cert_manager(
-            (1, 37),
-            (1, 21, 4),
-            CERT_MANAGER_VERSION
-        ));
-        assert!(!should_upgrade_cert_manager(
-            (1, 37),
-            (1, 22, 0),
-            CERT_MANAGER_VERSION
-        ));
+        assert!(should_upgrade_cert_manager((1, 34), (1, 17, 1), cm_ver));
+        assert!(should_upgrade_cert_manager((1, 37), (1, 21, 4), cm_ver));
+        assert!(!should_upgrade_cert_manager((1, 37), (1, 22, 0), cm_ver));
 
         let patch = render_cert_manager_ca_patch();
         assert!(patch.contains("SSL_CERT_FILE"));
         assert!(patch.contains("ucloud-root-ca"));
+    }
+
+    #[test]
+    fn drain_args_protect_bare_pods_and_pdbs_unless_forced() {
+        let normal = build_drain_args("worker-1", false, 120);
+        assert!(normal.iter().any(|a| a == "--ignore-daemonsets"));
+        assert!(normal.iter().any(|a| a == "--delete-emptydir-data"));
+        assert!(
+            !normal.iter().any(|a| a == "--force"),
+            "routine drain must not pass --force so bare user pods survive"
+        );
+        assert!(
+            !normal.iter().any(|a| a == "--disable-eviction"),
+            "normal drain must respect PDBs"
+        );
+
+        let forced = build_drain_args("worker-1", true, 120);
+        assert!(forced.iter().any(|a| a == "--force"));
+        assert!(forced.iter().any(|a| a == "--disable-eviction"));
+
+        // Transient Longhorn discovery pod matcher only targets unowned
+        // `discover-proc-*` pods, never user bare pods or owned Longhorn pods.
+        assert!(is_transient_longhorn_discovery_pod(
+            "discover-proc-kubelet-cmdline",
+            false
+        ));
+        assert!(is_transient_longhorn_discovery_pod(
+            "discover-proc-k3s-cmdline",
+            false
+        ));
+        assert!(!is_transient_longhorn_discovery_pod(
+            "discover-proc-kubelet-cmdline",
+            true
+        ));
+        assert!(!is_transient_longhorn_discovery_pod("my-bare-job", false));
+    }
+
+    #[tokio::test]
+    async fn cert_manager_probe_error_does_not_open_convergence_gate() {
+        let bad_kc = std::env::temp_dir()
+            .join(format!("ucloud-bad-kc-{}.yaml", uuid::Uuid::now_v7()));
+        std::fs::write(&bad_kc, "not: valid: kubeconfig").unwrap();
+
+        let res = check_cert_manager_converged(Some(&bad_kc), (1, 34)).await;
+        let _ = std::fs::remove_file(&bad_kc);
+        assert!(
+            res.is_err(),
+            "a failed kubectl probe must keep waiting, not report cert-manager converged"
+        );
+    }
+
+    #[test]
+    fn cert_manager_probe_classifies_not_found_vs_errors_and_repairs_ca_patch_below_1_34(
+    ) {
+        // Finding 8: only NotFound returns Ok(None); transient errors and bad
+        // tags return Err so the convergence gate keeps waiting.
+        assert_eq!(
+            classify_cert_manager_probe_output(
+                false,
+                "",
+                "Error from server (NotFound): deployments.apps \"cert-manager\" not found",
+            ),
+            Ok(None)
+        );
+        assert!(classify_cert_manager_probe_output(
+            false,
+            "",
+            "Unable to connect to the server: dial tcp 127.0.0.1:6443: i/o timeout",
+        )
+        .is_err());
+        assert!(classify_cert_manager_probe_output(
+            true,
+            "quay.io/jetstack/cert-manager-controller:latest",
+            "",
+        )
+        .is_err());
+        assert_eq!(
+            classify_cert_manager_probe_output(
+                true,
+                "quay.io/jetstack/cert-manager-controller:v1.17.1",
+                "",
+            ),
+            Ok(Some((1, 17, 1)))
+        );
+
+        // Finding 9: below k3s 1.34, missing CA patch must still be repaired!
+        let cm_ver = cert_manager_version();
+        assert_eq!(
+            cert_manager_reconcile_action(
+                Some((1, 31)),
+                (1, 17, 1),
+                cm_ver,
+                false,
+            ),
+            CertManagerReconcileAction::RepairCaPatchOnly
+        );
+        assert_eq!(
+            cert_manager_reconcile_action(
+                Some((1, 31)),
+                (1, 17, 1),
+                cm_ver,
+                true,
+            ),
+            CertManagerReconcileAction::HoldForK8sUpgrade
+        );
+        assert_eq!(
+            cert_manager_reconcile_action(
+                Some((1, 34)),
+                (1, 17, 1),
+                cm_ver,
+                false,
+            ),
+            CertManagerReconcileAction::UpgradeToTarget
+        );
+        assert_eq!(
+            cert_manager_reconcile_action(
+                Some((1, 37)),
+                (1, 22, 0),
+                cm_ver,
+                false,
+            ),
+            CertManagerReconcileAction::RepairCaPatchAndMarkDone
+        );
+        assert_eq!(
+            cert_manager_reconcile_action(
+                Some((1, 37)),
+                (1, 22, 0),
+                cm_ver,
+                true,
+            ),
+            CertManagerReconcileAction::VerifyRolloutAndMarkDone
+        );
     }
 }

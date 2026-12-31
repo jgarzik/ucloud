@@ -67,13 +67,14 @@ use crate::elevation::{
     StoredTotpSecret, VerifyOutcome,
 };
 use crate::k8s::{
-    delete_k8s_node, elevated_lease_k8s_name, issue_elevated_kubeconfig_token,
-    issue_user_kubeconfig_token, probe_cert_manager_version, probe_k8s_health,
+    cert_manager_version, delete_k8s_node, elevated_lease_k8s_name,
+    issue_elevated_kubeconfig_token, issue_user_kubeconfig_token,
+    probe_cert_manager_version, probe_k8s_health,
     reconcile_acme_service_endpoints, reconcile_cert_manager,
     reconcile_user_namespace, render_kubeconfig_yaml,
     revoke_elevated_k8s_lease, revoke_user_k8s_access,
     sweep_legacy_standing_admin_bindings, sweep_orphaned_k8s_elevation_leases,
-    uncordon_k8s_node, CERT_MANAGER_VERSION, ELEVATION_K8S_NAMESPACE,
+    uncordon_k8s_node, ELEVATION_K8S_NAMESPACE,
 };
 use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
@@ -97,9 +98,9 @@ use crate::store::{
 };
 use crate::upgrade::{
     abort_upgrade_plan, create_upgrade_plan, download_upgrade_artifact,
-    evaluate_upgrade_for_heartbeat, get_upgrade_status, report_upgrade_result,
-    retry_upgrade_plan, stage_upgrade_artifact, ACTIVE_UPGRADE_KEY,
-    MAX_STAGE_ARTIFACT_BYTES,
+    evaluate_upgrade_for_heartbeat, get_upgrade_bom, get_upgrade_status,
+    report_upgrade_result, retry_upgrade_plan, stage_upgrade_artifact,
+    tick_upgrade_orchestrator, ACTIVE_UPGRADE_KEY, MAX_STAGE_ARTIFACT_BYTES,
 };
 use crate::CtlError;
 
@@ -191,19 +192,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/nodes/{node_id}/upgrade/result",
             post(report_upgrade_result),
         )
-        .route(
-            "/v1/upgrades/stage",
-            post(stage_upgrade_artifact)
-                .layer(DefaultBodyLimit::max(MAX_STAGE_ARTIFACT_BYTES)),
-        )
-        .route(
-            "/v1/upgrades/artifacts/{artifact_id}",
-            get(download_upgrade_artifact),
-        )
-        .route("/v1/upgrades/plan", post(create_upgrade_plan))
-        .route("/v1/upgrades/status", get(get_upgrade_status))
-        .route("/v1/upgrades/abort", post(abort_upgrade_plan))
-        .route("/v1/upgrades/retry", post(retry_upgrade_plan))
+        .merge(upgrade_routes())
         .route("/v1/maintenance", get(get_maintenance_status))
         .route("/v1/maintenance/pause", post(pause_maintenance))
         .route("/v1/maintenance/resume", post(resume_maintenance))
@@ -239,6 +228,24 @@ const TLS_HANDSHAKE_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 const TLS_RELOAD_POLL_INTERVAL: StdDuration = StdDuration::from_secs(300);
 const LEASE_REAPER_POLL_INTERVAL: StdDuration = StdDuration::from_secs(30);
 const ADMIN_RECOVERY_DOMAIN_SEP: &[u8] = b"ucloud-admin-recovery-v1:";
+
+fn upgrade_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/upgrades/stage",
+            post(stage_upgrade_artifact)
+                .layer(DefaultBodyLimit::max(MAX_STAGE_ARTIFACT_BYTES)),
+        )
+        .route(
+            "/v1/upgrades/artifacts/{artifact_id}",
+            get(download_upgrade_artifact),
+        )
+        .route("/v1/upgrades/bom", get(get_upgrade_bom))
+        .route("/v1/upgrades/plan", post(create_upgrade_plan))
+        .route("/v1/upgrades/status", get(get_upgrade_status))
+        .route("/v1/upgrades/abort", post(abort_upgrade_plan))
+        .route("/v1/upgrades/retry", post(retry_upgrade_plan))
+}
 
 fn build_acceptor_for_state(
     state: &AppState,
@@ -385,6 +392,15 @@ async fn try_acquire_cert_manager_lock(state: &AppState) -> bool {
     .unwrap_or(false)
 }
 
+fn spawn_upgrade_orchestrator_task(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tick_upgrade_orchestrator(&state).await;
+        }
+    });
+}
+
 fn spawn_cert_manager_reconcile_task(state: AppState) {
     tokio::spawn(async move {
         let mut endpoint_slice_synced = state.kubeconfig().is_none();
@@ -419,20 +435,23 @@ fn spawn_cert_manager_reconcile_task(state: AppState) {
                 }
             }
             if state.cert_manager_reconciled_version().await.as_deref()
-                == Some(CERT_MANAGER_VERSION)
+                == Some(cert_manager_version())
             {
                 continue;
             }
-            // Never race a cert-manager rollout with an in-flight k3s upgrade.
-            let upgrade_active = get_json::<ucloud_api::ClusterUpgradePlan>(
+            // Never race a cert-manager rollout with an actively running
+            // binary upgrade phase (allow during `WaitingAddons` so multi-
+            // phase upgrades converge cert-manager cleanly).
+            let active_plan = get_json::<ucloud_api::ClusterUpgradePlan>(
                 state.store(),
                 ACTIVE_UPGRADE_KEY,
             )
             .await
             .ok()
-            .flatten()
-            .is_some();
-            if upgrade_active {
+            .flatten();
+            if crate::upgrade::upgrade_plan_blocks_addon_reconcile(
+                active_plan.as_ref(),
+            ) {
                 continue;
             }
             if !try_acquire_cert_manager_lock(&state).await {
@@ -560,6 +579,7 @@ pub async fn serve_tls(
     spawn_lease_reaper_task(state.clone());
     spawn_storage_reconcile_task(state.clone());
     spawn_cert_manager_reconcile_task(state.clone());
+    spawn_upgrade_orchestrator_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -6800,6 +6820,7 @@ mod tests {
                     artifacts,
                 }],
                 drain_nodes: Some(false),
+                converge_platform: false,
             })
             .send()
             .await
@@ -6978,6 +6999,549 @@ mod tests {
             st.last_plan.unwrap().state,
             ucloud_api::UpgradePlanState::Completed
         );
+
+        // 8. Etcd-only upgrade plans MUST enqueue controllers only and default
+        //    to `drain_nodes = false` (ucloud-etcd does not run on workers and
+        //    is independent of k3s workloads).
+        let mut etcd_artifacts = BTreeMap::new();
+        etcd_artifacts.insert(
+            "amd64".to_string(),
+            ucloud_api::UpgradeArchArtifact {
+                sha256: "a".repeat(64),
+                source: ucloud_api::UpgradeArtifactSource::Url {
+                    url: "https://example.invalid/etcd-v3.5.37-linux-amd64.tar.gz"
+                        .into(),
+                },
+            },
+        );
+        let etcd_plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: vec![ucloud_api::UpgradeTarget {
+                    component: ucloud_api::UpgradeComponent::Etcd,
+                    version: "v3.5.37".into(),
+                    artifacts: etcd_artifacts,
+                }],
+                drain_nodes: None,
+                converge_platform: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            etcd_plan.nodes.len(),
+            1,
+            "etcd-only upgrade must not enqueue worker nodes"
+        );
+        assert_eq!(etcd_plan.nodes[0].role, NodeRole::Controller);
+        assert!(
+            !etcd_plan.drain_nodes,
+            "etcd-only upgrade must not default to draining k3s pods"
+        );
+        // Clean up active etcd plan before testing multi-phase convergence.
+        let abort_r = srv
+            .admin
+            .post(format!("{}/v1/upgrades/abort", srv.base))
+            .send()
+            .await
+            .unwrap();
+        assert!(abort_r.status().is_success());
+
+        // 9. Multi-phase `converge_platform: true` + `GET /v1/upgrades/bom`:
+        //    report lagging etcd (v3.5.17) and k3s (v1.36.8+k3s1) on controller
+        //    + worker, verify BOM check, then execute full multi-phase rollout!
+        let ctrl_hb = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.17".into()),
+                    k3s_version: Some(
+                        "k3s version v1.36.8+k3s1 (deadbeef)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(ctrl_hb.status().is_success());
+        let w_hb = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    k3s_version: Some(
+                        "k3s version v1.36.8+k3s1 (deadbeef)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(w_hb.status().is_success());
+
+        let bom: ucloud_api::ClusterBomResponse = srv
+            .standing_admin
+            .get(format!("{}/v1/upgrades/bom", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!bom.platform_converged);
+        assert_eq!(bom.current_etcd_versions, vec!["v3.5.17"]);
+        assert_eq!(bom.k3s_steps_remaining, vec!["v1.37.4+k3s1"]);
+
+        let multi: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: Vec::new(),
+                drain_nodes: None,
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(multi.state, ucloud_api::UpgradePlanState::Running);
+        assert_eq!(multi.phase_index, 1);
+        assert_eq!(multi.total_phases, 2);
+        assert_eq!(
+            multi.targets[0].component,
+            ucloud_api::UpgradeComponent::Etcd
+        );
+        assert_eq!(multi.nodes.len(), 1);
+        assert!(!multi.drain_nodes);
+        assert_eq!(multi.pending_phases.len(), 1);
+
+        // Complete Phase 1 (etcd on controller) -> auto-advances to Phase 2 (k3s)!
+        let _hb_c: NodeHeartbeatResponse = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some(
+                        "k3s version v1.36.8+k3s1 (deadbeef)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let after_p1: ucloud_api::ClusterUpgradePlan = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: multi.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_p1.state, ucloud_api::UpgradePlanState::Running);
+        assert_eq!(after_p1.phase_index, 2);
+        assert_eq!(
+            after_p1.targets[0].component,
+            ucloud_api::UpgradeComponent::K3s
+        );
+        assert_eq!(after_p1.nodes.len(), 2);
+        assert!(after_p1.drain_nodes);
+
+        // Complete Phase 2 (k3s on controller then worker) -> Completed!
+        // First verify a stale Phase 1 `plan_id` replay is rejected with 409!
+        let stale_replay = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: multi.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_replay.status(), reqwest::StatusCode::CONFLICT);
+
+        let hb_p2_c: NodeHeartbeatResponse = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some(
+                        "k3s version v1.37.4+k3s1 (cafebabe)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let p2_token = hb_p2_c.upgrade.expect("phase 2 directive").plan_id;
+        assert_eq!(p2_token, format!("{}:p2", multi.plan_id));
+        let _ = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: p2_token.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        let _ = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    k3s_version: Some(
+                        "k3s version v1.37.4+k3s1 (cafebabe)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        let done: ucloud_api::ClusterUpgradePlan = worker_client
+            .post(format!("{}/v1/nodes/{worker_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: p2_token,
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(done.state, ucloud_api::UpgradePlanState::Completed);
+
+        // 10. Converged cluster returns Completed no-op immediately!
+        let noop: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: Vec::new(),
+                drain_nodes: None,
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(noop.state, ucloud_api::UpgradePlanState::Completed);
+        assert_eq!(noop.nodes.len(), 0);
+    }
+
+    async fn stage_fake_deb_target(
+        srv: &TestServer,
+        version: &str,
+    ) -> ucloud_api::UpgradeTarget {
+        let staged: ucloud_api::StageUpgradeArtifactResponse = srv
+            .admin
+            .post(format!("{}/v1/upgrades/stage", srv.base))
+            .body(format!("!<arch>\nfake-deb-{version}").into_bytes())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "amd64".to_string(),
+            ucloud_api::UpgradeArchArtifact {
+                sha256: staged.sha256,
+                source: ucloud_api::UpgradeArtifactSource::Staged {
+                    artifact_id: staged.artifact_id,
+                },
+            },
+        );
+        ucloud_api::UpgradeTarget {
+            component: ucloud_api::UpgradeComponent::UcloudNodeDeb,
+            version: version.to_string(),
+            artifacts,
+        }
+    }
+
+    #[tokio::test]
+    async fn deb_phase_preserves_drain_false_and_gates_addons_on_k3s_target() {
+        let srv = spawn_test_server().await;
+        let nodes: Vec<NodeRecord> = srv
+            .standing_admin
+            .get(format!("{}/v1/nodes", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node0_id = nodes[0].node_id.clone();
+        let node0_client = ucloud_api::build_mtls_client(
+            &srv.init.manifest.ca_bundle_pem(),
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let send_hb = |ucloud_ver: &str| {
+            let url = format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base);
+            let req = NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some(
+                        "k3s version v1.36.8+k3s1 (deadbeef)".into(),
+                    ),
+                    ucloud_version: Some(ucloud_ver.into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            };
+            let client = node0_client.clone();
+            async move {
+                client
+                    .post(url)
+                    .json(&req)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<NodeHeartbeatResponse>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let _ = send_hb("0.2.1").await;
+        let target = stage_fake_deb_target(&srv, "0.2.2").await;
+        let plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: vec![target],
+                drain_nodes: Some(false),
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!plan.drain_nodes);
+        assert!(send_hb("0.2.2").await.upgrade.is_some());
+
+        let after_p1: ucloud_api::ClusterUpgradePlan = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/upgrade/result", srv.base))
+            .json(&ucloud_api::ReportUpgradeResultRequest {
+                plan_id: plan.plan_id.clone(),
+                succeeded: true,
+                rolled_back: false,
+                error: None,
+                applied_versions: BTreeMap::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_p1.phase_index, 2);
+        assert_eq!(
+            after_p1.targets[0].component,
+            ucloud_api::UpgradeComponent::K3s
+        );
+        assert!(
+            !after_p1.drain_nodes,
+            "drain_nodes=false override must survive into post-deb k3s phase"
+        );
+    }
+
+    async fn join_test_worker_with_caps(
+        srv: &TestServer,
+        hostname: &str,
+        capabilities: NodeCapabilities,
+    ) -> NodeJoinResponse {
+        let created: CreateNodeResponse = srv
+            .admin
+            .post(format!("{}/v1/nodes", srv.base))
+            .json(&CreateNodeRequest {
+                hostname: hostname.to_string(),
+                role: NodeRole::Worker,
+                endpoint: None,
+                keep_breakglass_ssh: false,
+                site: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (w_csr, _w_key) =
+            ucloud_pki::generate_p384_csr(hostname, &[], &[]).unwrap();
+        let wg_kp = ucloud_pki::WireGuardKeypair::generate();
+        let pq_kp = ucloud_pki::PqPskKeypair::generate();
+        srv.pinned
+            .post(format!("{}/v1/nodes/join", srv.base))
+            .json(&NodeJoinRequest {
+                join_token: created.join_bundle.join_token.clone(),
+                wireguard_pubkey: wg_kp.public_key_b64.clone(),
+                pq_encapsulation_key_b64: Some(pq_kp.encapsulation_key_b64()),
+                endpoint: None,
+                csr_pem: w_csr,
+                capabilities,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn convergence_plan_skips_nodes_already_at_or_above_phase_version() {
+        let srv = spawn_test_server().await;
+        let nodes: Vec<NodeRecord> = srv
+            .standing_admin
+            .get(format!("{}/v1/nodes", srv.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node0_id = nodes[0].node_id.clone();
+        let node0_client = ucloud_api::build_mtls_client(
+            &srv.init.manifest.ca_bundle_pem(),
+            &srv.init.bootstrap_bundle.node0_cert.chain_pem,
+            srv.init
+                .bootstrap_bundle
+                .node0_cert
+                .key_pem
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let _ = join_test_worker_with_caps(
+            &srv,
+            "worker-new",
+            NodeCapabilities {
+                k3s_version: Some(
+                    "k3s version v1.37.4+k3s1 (cafebabe)".into(),
+                ),
+                ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                ..NodeCapabilities::default()
+            },
+        )
+        .await;
+
+        let _: NodeHeartbeatResponse = node0_client
+            .post(format!("{}/v1/nodes/{node0_id}/heartbeat", srv.base))
+            .json(&NodeHeartbeatRequest {
+                capabilities: NodeCapabilities {
+                    etcd_version: Some("v3.5.37".into()),
+                    k3s_version: Some(
+                        "k3s version v1.31.6+k3s1 (15f95273)".into(),
+                    ),
+                    ucloud_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..NodeCapabilities::default()
+                },
+                k3s_ready: true,
+                boot_id: None,
+                reboot_required: false,
+                reboot_required_pkgs: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: Vec::new(),
+                drain_nodes: None,
+                converge_platform: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan.targets[0].version, "v1.32.13+k3s1");
+        assert_eq!(
+            plan.nodes.len(),
+            1,
+            "worker-new on v1.37.4 MUST NOT be queued for v1.32.13 downgrade: {:?}",
+            plan.nodes
+        );
+        assert_eq!(plan.nodes[0].node_id, node0_id);
     }
 
     #[tokio::test]
