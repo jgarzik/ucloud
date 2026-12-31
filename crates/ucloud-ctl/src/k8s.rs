@@ -869,6 +869,29 @@ pub async fn cordon_k8s_node(
     Ok(())
 }
 
+fn build_drain_args(
+    hostname: &str,
+    force: bool,
+    timeout_secs: u64,
+) -> Vec<String> {
+    // `--force` allows evicting standalone unmanaged pods (such as Longhorn's
+    // transient discovery pods or bare pods) while still respecting
+    // PodDisruptionBudgets. Only `force == true` bypasses PDBs via
+    // `--disable-eviction`.
+    let mut args = vec![
+        "drain".to_string(),
+        hostname.to_string(),
+        "--ignore-daemonsets".to_string(),
+        "--delete-emptydir-data".to_string(),
+        "--force".to_string(),
+        format!("--timeout={timeout_secs}s"),
+    ];
+    if force {
+        args.push("--disable-eviction".to_string());
+    }
+    args
+}
+
 /// Drains evictable workloads off `hostname` while honoring PodDisruptionBudgets
 /// unless `force` is set by an explicit admin override.
 pub async fn drain_k8s_node(
@@ -880,18 +903,7 @@ pub async fn drain_k8s_node(
     let Some(kc_path) = kubeconfig.filter(|p| p.exists()) else {
         return Ok(());
     };
-    let timeout_arg = format!("--timeout={timeout_secs}s");
-    let mut args = vec![
-        "drain",
-        hostname,
-        "--ignore-daemonsets",
-        "--delete-emptydir-data",
-        &timeout_arg,
-    ];
-    if force {
-        args.push("--force");
-        args.push("--disable-eviction");
-    }
+    let args = build_drain_args(hostname, force, timeout_secs);
     let out = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args(&args)
@@ -1883,5 +1895,25 @@ mod tests {
         let patch = render_cert_manager_ca_patch();
         assert!(patch.contains("SSL_CERT_FILE"));
         assert!(patch.contains("ucloud-root-ca"));
+    }
+
+    #[test]
+    fn drain_args_evict_unmanaged_pods_while_respecting_pdbs_unless_forced() {
+        let normal = build_drain_args("worker-1", false, 120);
+        assert!(normal.iter().any(|a| a == "--ignore-daemonsets"));
+        assert!(normal.iter().any(|a| a == "--delete-emptydir-data"));
+        assert!(
+            normal.iter().any(|a| a == "--force"),
+            "normal drain must pass --force to evict standalone pods while \
+             still respecting PodDisruptionBudgets"
+        );
+        assert!(
+            !normal.iter().any(|a| a == "--disable-eviction"),
+            "normal drain must respect PDBs"
+        );
+
+        let forced = build_drain_args("worker-1", true, 120);
+        assert!(forced.iter().any(|a| a == "--force"));
+        assert!(forced.iter().any(|a| a == "--disable-eviction"));
     }
 }

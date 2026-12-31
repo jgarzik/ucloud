@@ -726,6 +726,7 @@ pub fn render_longhorn_helmchart_yaml_for_version(version: &str) -> String {
          \x20     deletingConfirmationFlag: false\n\
          \x20     nodeDrainPolicy: allow-if-replica-is-stopped\n\
          \x20   csi:\n\
+         \x20     kubeletRootDir: /var/lib/kubelet\n\
          \x20     attacherReplicaCount: 1\n\
          \x20     provisionerReplicaCount: 1\n\
          \x20     resizerReplicaCount: 1\n\
@@ -2740,6 +2741,7 @@ mod tests {
         assert!(chart.contains("failurePolicy: abort"));
         assert!(chart.contains("deletingConfirmationFlag: false"));
         assert!(chart.contains("nodeDrainPolicy: allow-if-replica-is-stopped"));
+        assert!(chart.contains("kubeletRootDir: /var/lib/kubelet"));
 
         // Stepped Longhorn version selection:
         // - Fresh k8s >= 1.34 goes straight to 1.13.1.

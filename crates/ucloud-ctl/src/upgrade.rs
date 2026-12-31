@@ -156,8 +156,15 @@ pub async fn create_upgrade_plan(
     }
 
     let all_nodes = state.load_merged_nodes().await?;
-    let ordered =
-        build_ordered_upgrade_queue(&all_nodes, state.local_node_id());
+    let controllers_only = req
+        .targets
+        .iter()
+        .all(|t| t.component == UpgradeComponent::Etcd);
+    let ordered = build_ordered_upgrade_queue(
+        &all_nodes,
+        state.local_node_id(),
+        controllers_only,
+    );
     if ordered.is_empty() {
         return Err(CtlError::BadRequest(
             "no active nodes available to upgrade".into(),
@@ -166,13 +173,12 @@ pub async fn create_upgrade_plan(
     validate_k3s_upgrade_step_for_cluster(&state, &all_nodes, &req.targets)
         .await?;
 
+    // Only `k3s` restarts affect Kubernetes workloads; `ucloud-etcd` is
+    // Cluster 0's separate governance store and does not require pod drains.
     let drain_nodes = req.drain_nodes.unwrap_or_else(|| {
-        req.targets.iter().any(|t| {
-            matches!(
-                t.component,
-                UpgradeComponent::K3s | UpgradeComponent::Etcd
-            )
-        })
+        req.targets
+            .iter()
+            .any(|t| t.component == UpgradeComponent::K3s)
     });
     let now = Utc::now();
     let plan = ClusterUpgradePlan {
@@ -696,6 +702,7 @@ fn spawn_upgrade_drain(
 fn build_ordered_upgrade_queue(
     all_nodes: &[ucloud_core::NodeRecord],
     local_node_id: Option<&ucloud_core::NodeId>,
+    controllers_only: bool,
 ) -> Vec<NodeUpgradeProgress> {
     let mut peer_ctrls = Vec::new();
     let mut self_ctrl = Vec::new();
@@ -703,6 +710,9 @@ fn build_ordered_upgrade_queue(
 
     for n in all_nodes {
         if n.state == NodeState::Revoked {
+            continue;
+        }
+        if controllers_only && n.role != NodeRole::Controller {
             continue;
         }
         let item = NodeUpgradeProgress {

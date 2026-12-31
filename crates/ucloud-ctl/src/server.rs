@@ -6978,6 +6978,48 @@ mod tests {
             st.last_plan.unwrap().state,
             ucloud_api::UpgradePlanState::Completed
         );
+
+        // 8. Etcd-only upgrade plans MUST enqueue controllers only and default
+        //    to `drain_nodes = false` (ucloud-etcd does not run on workers and
+        //    is independent of k3s workloads).
+        let mut etcd_artifacts = BTreeMap::new();
+        etcd_artifacts.insert(
+            "amd64".to_string(),
+            ucloud_api::UpgradeArchArtifact {
+                sha256: "a".repeat(64),
+                source: ucloud_api::UpgradeArtifactSource::Url {
+                    url: "https://example.invalid/etcd-v3.5.37-linux-amd64.tar.gz"
+                        .into(),
+                },
+            },
+        );
+        let etcd_plan: ucloud_api::ClusterUpgradePlan = srv
+            .admin
+            .post(format!("{}/v1/upgrades/plan", srv.base))
+            .json(&ucloud_api::CreateUpgradePlanRequest {
+                targets: vec![ucloud_api::UpgradeTarget {
+                    component: ucloud_api::UpgradeComponent::Etcd,
+                    version: "v3.5.37".into(),
+                    artifacts: etcd_artifacts,
+                }],
+                drain_nodes: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            etcd_plan.nodes.len(),
+            1,
+            "etcd-only upgrade must not enqueue worker nodes"
+        );
+        assert_eq!(etcd_plan.nodes[0].role, NodeRole::Controller);
+        assert!(
+            !etcd_plan.drain_nodes,
+            "etcd-only upgrade must not default to draining k3s pods"
+        );
     }
 
     #[tokio::test]
