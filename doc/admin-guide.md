@@ -385,9 +385,10 @@ clu sudo --ttl 30m clu cluster upgrade \
   --deb target/debian/ucloud-node_0.2.0_amd64.deb
 
 # Upgrade k3s and/or ucloud-etcd using pinned SHA-256 digests
+# (k3s enforces one Kubernetes minor version step at a time)
 clu sudo --ttl 30m clu cluster upgrade \
-  --k3s-version v1.31.6+k3s1 \
-  --etcd-version v3.5.17
+  --k3s-version v1.37.4+k3s1 \
+  --etcd-version v3.5.37
 
 # Inspect status, resume after fixing a rollback, or abort
 clu cluster upgrade status

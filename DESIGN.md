@@ -259,7 +259,8 @@ legible at 1, 10, or 2,000 nodes:
   tiers (`clu sudo clu storage pool create`) for dedicated NVMe or 3-copy
   workloads without hand-editing Longhorn YAML.
 - **Longhorn V1 reconciliation and site confinement:** `ucloud-ctl` deploys
-  pinned Longhorn (`v1.11.3`) via k3s's built-in `helm.cattle.io/v1`
+  pinned Longhorn (`v1.13.1`, stepping existing `v1.11.x` clusters through
+  `v1.12.2` automatically) via k3s's built-in `helm.cattle.io/v1`
   `HelmChart`, tags Longhorn nodes (`site-<site>`) and disks
   (`media-<media>`), sets per-node `storageReserved`, and pins each sited
   `StorageClass` with `volumeBindingMode: WaitForFirstConsumer`,
@@ -324,9 +325,9 @@ HTTP-01/DNS-01 challenges, `ucloud-ctl` embeds an RFC 8555 ACME v2 server
 under `/acme/*`:
 
 - Exposed to `cert-manager` via an internal HA Kubernetes `Service` +
-  `Endpoints` (`ucloud-ctl-acme.cert-manager.svc.cluster.local:8443`) whose
-  controller `wg0` IP list updates automatically as HA controllers join or
-  are revoked.
+  `EndpointSlice` (`ucloud-ctl-acme.cert-manager.svc.cluster.local:8443`)
+  whose controller `wg0` IP list updates automatically as HA controllers join
+  or are revoked.
 - Authenticates `cert-manager` with RFC 8555 External Account Binding
   (`Secret/ucloud-acme-eab` stored only in the `cert-manager` namespace),
   ES256 JWS request signatures, and single-use replay nonces.
@@ -478,9 +479,9 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
      them to a new authoritative Global Manifest revision, and commits
      (`POST /v1/nodes/{id}/promote/commit`). `ucloud-ctl` cordons/drains the
      worker, promotes `NodeRecord` preserving `node_id`, `wg0` IP, and existing
-     ML-KEM-1024 WireGuard PSKs, refreshes `cert-manager` ACME `Endpoints`,
-     adds the host as a non-voting `ucloud-etcd` Raft learner, and stages
-     `ApplyController`.
+     ML-KEM-1024 WireGuard PSKs, refreshes `cert-manager` ACME
+     `EndpointSlice`, adds the host as a non-voting `ucloud-etcd` Raft
+     learner, and stages `ApplyController`.
   3. On the next heartbeat, `clud` downloads `ucloud-ctl` over mTLS
      (`GET /v1/nodes/{id}/promote/binary/ucloud-ctl`), verifies its SHA-256
      digest, reconciles `wg0` and controller `nftables` while preserving the
@@ -504,7 +505,8 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   offline Org Root to sign a new authoritative Global Manifest marking that
   controller's Identity and Infrastructure CAs `revoked = true`, removes its
   `ucloud-etcd` Raft member and `k3s` node, updates `cert-manager`'s HA ACME
-  `Endpoints`, and strips its WireGuard peer and PSKs across surviving nodes.
+  `EndpointSlice`, and strips its WireGuard peer and PSKs across surviving
+  nodes.
 - **Offline admin recovery (`clu recovery admin-cert`):** Unlocks the Org
   Root offline to dual-sign a fresh `AdminRecoveryPayload` (carrying a
   single-use nonce and 5-minute timestamp window enforced via etcd CAS under

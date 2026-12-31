@@ -48,18 +48,18 @@ VM_IMAGE_URL = os.environ.get(
     "noble-server-cloudimg-amd64.img",
 )
 VM_IMAGE_NAME = "noble-server-cloudimg-amd64.img"
-LONGHORN_CACHE_TAR = "longhorn-v1.11.3-images.tar"
+LONGHORN_CACHE_TAR = "longhorn-v1.13.1-images.tar"
 LONGHORN_E2E_IMAGES = [
-    "longhornio/longhorn-manager:v1.11.3",
-    "longhornio/longhorn-engine:v1.11.3",
-    "longhornio/longhorn-instance-manager:v1.11.3",
-    "longhornio/longhorn-ui:v1.11.3",
-    "longhornio/csi-attacher:v4.12.0",
-    "longhornio/csi-provisioner:v6.3.0",
-    "longhornio/csi-resizer:v2.2.0",
-    "longhornio/csi-snapshotter:v8.6.0",
-    "longhornio/csi-node-driver-registrar:v2.17.0",
-    "longhornio/livenessprobe:v2.19.0",
+    "longhornio/longhorn-manager:v1.13.1",
+    "longhornio/longhorn-engine:v1.13.1",
+    "longhornio/longhorn-instance-manager:v1.13.1",
+    "longhornio/longhorn-ui:v1.13.1",
+    "longhornio/csi-attacher:v4.13.1-20261210",
+    "longhornio/csi-provisioner:v6.4.1-20261210",
+    "longhornio/csi-resizer:v2.3.1-20261210",
+    "longhornio/csi-snapshotter:v8.7.1-20261210",
+    "longhornio/csi-node-driver-registrar:v2.18.1-20261210",
+    "longhornio/livenessprobe:v2.20.1-20261210",
     "busybox:1.36",
 ]
 
@@ -118,8 +118,8 @@ def ensure_base_image() -> Path:
 
 
 def ensure_longhorn_image_cache() -> Path | None:
-    """Pre-caches Longhorn v1.11.3 + busybox images on the host via `docker`
-    into `.e2e-cache/longhorn-v1.11.3-images.tar` so k3s inside QEMU VMs loads
+    """Pre-caches Longhorn v1.13.1 + busybox images on the host via `docker`
+    into `.e2e-cache/longhorn-v1.13.1-images.tar` so k3s inside QEMU VMs loads
     them locally instead of re-downloading ~1.5 GiB per VM over slow slirp.
     Returns `None` (falling back to live VM pulls) when `docker` is unusable.
     """
@@ -132,7 +132,7 @@ def ensure_longhorn_image_cache() -> Path | None:
     if run_cmd(["docker", "info"], check=False).returncode != 0:
         return None
 
-    log("caching Longhorn v1.11.3 container images on host via docker")
+    log("caching Longhorn v1.13.1 container images on host via docker")
     for img in LONGHORN_E2E_IMAGES:
         run_cmd(["docker", "pull", "--platform", "linux/amd64", img])
     tmp = CACHE_DIR / f"{LONGHORN_CACHE_TAR}.part"
@@ -571,7 +571,7 @@ def main() -> int:
         )
 
         # 1. Wait for Longhorn + StorageClass `ucloud-us` (1-node effective=1)
-        log("waiting for Longhorn v1.11.3 HelmChart + ucloud-us default StorageClass")
+        log("waiting for Longhorn v1.13.1 HelmChart + ucloud-us default StorageClass")
 
         def check_longhorn_1node() -> bool:
             res = ssh_exec(

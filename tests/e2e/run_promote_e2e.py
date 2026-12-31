@@ -790,7 +790,7 @@ def main() -> int:
         log("ha-user authenticated cleanly on recovered node1!")
 
         # Final post-mortem check via temporary unseal: inspect etcd Raft, k3s,
-        # workload pods, and cert-manager ACME Endpoints.
+        # workload pods, and cert-manager ACME EndpointSlice.
         log("unsealing SSH briefly for final internal Raft/k3s/ACME verification")
         run_clu_sudo(
             bin_dir,
@@ -825,11 +825,14 @@ def main() -> int:
         acme_eps = ssh_exec(
             node1_ssh,
             key_path,
-            "sudo k3s kubectl -n cert-manager get endpoints ucloud-ctl-acme -o wide",
+            "sudo k3s kubectl -n cert-manager get endpointslice ucloud-ctl-acme "
+            "-o jsonpath='{.endpoints[*].addresses[*]}'",
         ).stdout
-        log(f"cert-manager ACME Endpoints:\n{acme_eps.strip()}")
+        log(f"cert-manager ACME EndpointSlice addresses: {acme_eps.strip()}")
         for ip in ("10.90.0.1", "10.90.0.2", "10.90.0.3"):
-            assert ip in acme_eps, f"missing controller {ip} in ACME Endpoints"
+            assert ip in acme_eps, (
+                f"missing controller {ip} in ACME EndpointSlice"
+            )
 
         smoke_pods = ssh_exec(
             node1_ssh,

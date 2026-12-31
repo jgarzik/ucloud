@@ -697,9 +697,9 @@ def main() -> int:
                 "cluster",
                 "upgrade",
                 "--k3s-version",
-                "v1.31.6+k3s1",
+                "v1.37.4+k3s1",
                 "--etcd-version",
-                "v3.5.17",
+                "v3.5.37",
             ],
             ttl="30m",
         )

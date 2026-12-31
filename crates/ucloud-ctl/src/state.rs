@@ -77,6 +77,7 @@ struct AppStateInner {
     storage_reconcile_lock: tokio::sync::Mutex<()>,
     storage_pool_lock: tokio::sync::Mutex<()>,
     longhorn_chart_applied_version: tokio::sync::Mutex<Option<String>>,
+    cert_manager_reconciled_version: tokio::sync::Mutex<Option<String>>,
     builtin_defaults_unmarked: std::sync::atomic::AtomicBool,
     storage_engine_ready_cache:
         tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
@@ -131,6 +132,7 @@ impl AppState {
                 storage_reconcile_lock: tokio::sync::Mutex::new(()),
                 storage_pool_lock: tokio::sync::Mutex::new(()),
                 longhorn_chart_applied_version: tokio::sync::Mutex::new(None),
+                cert_manager_reconciled_version: tokio::sync::Mutex::new(None),
                 builtin_defaults_unmarked: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
@@ -204,6 +206,7 @@ impl AppState {
                 storage_reconcile_lock: tokio::sync::Mutex::new(()),
                 storage_pool_lock: tokio::sync::Mutex::new(()),
                 longhorn_chart_applied_version: tokio::sync::Mutex::new(None),
+                cert_manager_reconciled_version: tokio::sync::Mutex::new(None),
                 builtin_defaults_unmarked: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
@@ -311,6 +314,19 @@ impl AppState {
 
     pub async fn mark_longhorn_chart_applied(&self, version: &str) {
         *self.inner.longhorn_chart_applied_version.lock().await =
+            Some(version.to_string());
+    }
+
+    pub async fn cert_manager_reconciled_version(&self) -> Option<String> {
+        self.inner
+            .cert_manager_reconciled_version
+            .lock()
+            .await
+            .clone()
+    }
+
+    pub async fn mark_cert_manager_reconciled(&self, version: &str) {
+        *self.inner.cert_manager_reconciled_version.lock().await =
             Some(version.to_string());
     }
 

@@ -567,27 +567,54 @@ fn smoke_test_installed_ucloud(role: NodeRole) -> Result<()> {
     Ok(())
 }
 
-async fn apply_etcd_upgrade(
-    tgz_bytes: &[u8],
-    backup_dir: &Path,
-    manifest: &GlobalManifest,
-    state: &NodeStateFile,
-) -> std::result::Result<(), UpgradeFailure> {
-    let work = backup_dir.join("etcd-stage");
-    let _ = std::fs::remove_dir_all(&work);
-    if let Err(err) = std::fs::create_dir_all(&work) {
-        return Err(UpgradeFailure {
-            message: format!("creating etcd stage dir: {err}"),
-            rolled_back: false,
-        });
+struct FileBackup {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+}
+
+impl FileBackup {
+    fn capture(path: &Path) -> Self {
+        let original = std::fs::read(path).ok();
+        Self {
+            path: path.to_path_buf(),
+            original,
+        }
     }
+
+    fn restore(&self) {
+        match &self.original {
+            Some(bytes) => {
+                if let Err(err) = write_bytes_mode(&self.path, bytes, 0o644) {
+                    warn!(
+                        path = %self.path.display(),
+                        error = %err,
+                        "failed to restore config file during rollback"
+                    );
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn extract_and_verify_etcd_tarball(
+    tgz_bytes: &[u8],
+    work: &Path,
+) -> std::result::Result<(PathBuf, PathBuf), UpgradeFailure> {
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).map_err(|err| UpgradeFailure {
+        message: format!("creating etcd stage dir: {err}"),
+        rolled_back: false,
+    })?;
     let tgz_path = work.join("etcd.tgz");
-    if let Err(err) = write_bytes_mode(&tgz_path, tgz_bytes, 0o644) {
-        return Err(UpgradeFailure {
+    write_bytes_mode(&tgz_path, tgz_bytes, 0o644).map_err(|err| {
+        UpgradeFailure {
             message: format!("writing etcd tarball: {err}"),
             rolled_back: false,
-        });
-    }
+        }
+    })?;
     if let Err(err) = run_cmd(
         "tar",
         &[
@@ -597,30 +624,38 @@ async fn apply_etcd_upgrade(
             &work.to_string_lossy(),
         ],
     ) {
-        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(work);
         return Err(UpgradeFailure {
             message: format!("extracting etcd tarball: {err}"),
             rolled_back: false,
         });
     }
-
-    let (new_etcd, new_etcdctl) = match find_extracted_etcd_bins(&work) {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&work);
-            return Err(UpgradeFailure {
-                message: err.to_string(),
-                rolled_back: false,
-            });
+    let pair = find_extracted_etcd_bins(work).map_err(|err| {
+        let _ = std::fs::remove_dir_all(work);
+        UpgradeFailure {
+            message: err.to_string(),
+            rolled_back: false,
         }
-    };
-    if let Err(err) = run_cmd(&new_etcd.to_string_lossy(), &["--version"]) {
-        let _ = std::fs::remove_dir_all(&work);
+    })?;
+    if let Err(err) = run_cmd(&pair.0.to_string_lossy(), &["--version"]) {
+        let _ = std::fs::remove_dir_all(work);
         return Err(UpgradeFailure {
             message: format!("new etcd failed --version smoke check: {err}"),
             rolled_back: false,
         });
     }
+    Ok(pair)
+}
+
+async fn apply_etcd_upgrade(
+    tgz_bytes: &[u8],
+    backup_dir: &Path,
+    manifest: &GlobalManifest,
+    state: &NodeStateFile,
+) -> std::result::Result<(), UpgradeFailure> {
+    let work = backup_dir.join("etcd-stage");
+    let (new_etcd, new_etcdctl) =
+        extract_and_verify_etcd_tarball(tgz_bytes, &work)?;
 
     // Backup current etcd/etcdctl binaries.
     let _ = std::fs::copy("/usr/local/bin/etcd", backup_dir.join("etcd.prev"));
@@ -654,6 +689,26 @@ async fn apply_etcd_upgrade(
         });
     }
 
+    let etcd_unit_path = Path::new("/etc/systemd/system/ucloud-etcd.service");
+    let etcd_unit_backup = FileBackup::capture(etcd_unit_path);
+    match crate::bootstrap::ensure_etcd_unit_tls13(etcd_unit_path) {
+        Ok(true) => {
+            if let Err(err) = run_cmd("systemctl", &["daemon-reload"]) {
+                warn!(
+                    error = %err,
+                    "systemctl daemon-reload failed after updating ucloud-etcd.service"
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to patch ucloud-etcd.service with TLS 1.3 minimum"
+            );
+        }
+    }
+
     let restarted = run_cmd("systemctl", &["restart", "ucloud-etcd"]).is_ok();
     let healthy = restarted
         && wait_for_ctl_health(manifest, state.wireguard_ip, state.api_port)
@@ -667,6 +722,8 @@ async fn apply_etcd_upgrade(
             "/usr/local/bin/etcd",
             Some(("etcdctl", "/usr/local/bin/etcdctl")),
         );
+        etcd_unit_backup.restore();
+        let _ = run_cmd("systemctl", &["daemon-reload"]);
         let _ = run_cmd("systemctl", &["restart", "ucloud-etcd"]);
         return Err(UpgradeFailure {
             message: "upgraded ucloud-etcd failed post-restart health check; \
@@ -726,8 +783,21 @@ async fn apply_k3s_upgrade(
         });
     }
     let _ = std::fs::remove_file(&staged);
+    let res_backup = FileBackup::capture(Path::new(
+        crate::bootstrap::K3S_RESERVATIONS_DROPIN_PATH,
+    ));
+    let tls_backup = (state.role == NodeRole::Controller).then(|| {
+        FileBackup::capture(Path::new(
+            crate::bootstrap::K3S_SERVER_TLS_DROPIN_PATH,
+        ))
+    });
     if let Err(err) = crate::bootstrap::ensure_k3s_reservations_config() {
         warn!(error = %err, "failed to write k3s reservations drop-in");
+    }
+    if state.role == NodeRole::Controller {
+        if let Err(err) = crate::bootstrap::ensure_k3s_server_tls_config() {
+            warn!(error = %err, "failed to write k3s server TLS drop-in");
+        }
     }
 
     let unit = match state.role {
@@ -752,6 +822,10 @@ async fn apply_k3s_upgrade(
     if !healthy {
         warn!(unit, "upgraded k3s failed health check; rolling back");
         restore_binary_pair(backup_dir, "k3s", "/usr/local/bin/k3s", None);
+        res_backup.restore();
+        if let Some(b) = &tls_backup {
+            b.restore();
+        }
         let _ = run_cmd("systemctl", &["restart", unit]);
         return Err(UpgradeFailure {
             message: format!(
@@ -823,6 +897,30 @@ mod tests {
             assert!(!record_pending_upgrade_hb_failure(&tmp, "net err"));
             assert!(load_pending_upgrade(&tmp).is_some());
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_backup_restores_original_content_and_removes_newly_created_files()
+    {
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-file-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let existing = tmp.join("existing.service");
+        std::fs::write(&existing, "old-content").unwrap();
+        let b1 = FileBackup::capture(&existing);
+        std::fs::write(&existing, "new-content").unwrap();
+        b1.restore();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "old-content");
+
+        let created = tmp.join("new-dropin.yaml");
+        let b2 = FileBackup::capture(&created);
+        std::fs::write(&created, "added").unwrap();
+        b2.restore();
+        assert!(!created.exists());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
