@@ -3,6 +3,7 @@ pub mod distro;
 pub mod distro_tx;
 pub mod elevation;
 pub mod error;
+mod isolation;
 pub mod k8s;
 pub mod maintenance;
 pub mod promote;

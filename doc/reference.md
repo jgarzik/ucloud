@@ -77,7 +77,7 @@ controller is reachable:
 | Public / LAN | `51820/udp` (WireGuard), optional `8443/tcp` (`ucloud-ctl`), optional `80`/`443/tcp` ingress (controllers, `expose_public_ingress`), optional rate-limited `22/tcp` | `NodePort` and `LoadBalancer` services are never reachable here; `22/tcp` dropped cluster-wide when SSH is sealed |
 | Controller `wg0` | `2479`/`2480/tcp` (`ucloud-etcd`), `2379`/`2380/tcp` (`k3s` etcd) | Restricted to controller `wg0` IPs; Raft peers enforce `--peer-cert-allowed-cn=ucloud-etcd-peer` |
 | Cluster-node `wg0` | `10250/tcp` (kubelet), `8472/udp` (Flannel VXLAN), `9500-9502`/`10000-32767/tcp` (Longhorn) | Restricted to registered cluster node `wg0` IPs |
-| Workstation `wg0` | `6443/tcp` (`k3s` API), `8443/tcp` (`ucloud-ctl`), `80`/`443/tcp`, `NodePort` and `LoadBalancer` services, ICMP ping | `/acme/*` rejected `403` for workstations |
+| Workstation `wg0` | `6443/tcp` (`k3s` API), `8443/tcp` (`ucloud-ctl`), `80`/`443/tcp`, ICMP ping; forwarded traffic to pods and to services of any type | `/acme/*` rejected `403` for workstations; Longhorn is closed to workstations and to pods outside `longhorn-system` |
 | Pods (`cni0`, `flannel.1`) | `53` (DNS), `6443`, `8443`, `80`/`443`, authenticated `10250/tcp` (kubelet for `metrics-server`) | Host SSH, etcd, and IPv4/IPv6 IMDS (`169.254.169.254`, `fd00:ec2::254`) dropped |
 
 ## CLI command summary

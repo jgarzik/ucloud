@@ -71,6 +71,7 @@ use crate::elevation::{
     verify_elevation_async, verify_totp_b32_code, StoredElevationAuth,
     StoredTotpSecret, VerifyOutcome,
 };
+use crate::isolation::spawn_isolation_reconcile_task;
 use crate::k8s::{
     cert_manager_version, delete_k8s_node, elevated_lease_k8s_name,
     issue_elevated_kubeconfig_token, issue_user_kubeconfig_token,
@@ -590,6 +591,7 @@ pub async fn serve_tls(
         initial_serial,
     );
     spawn_lease_reaper_task(state.clone());
+    spawn_isolation_reconcile_task(state.clone());
     spawn_storage_reconcile_task(state.clone());
     spawn_cert_manager_reconcile_task(state.clone());
     spawn_upgrade_orchestrator_task(state.clone());

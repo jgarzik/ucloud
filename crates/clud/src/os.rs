@@ -650,6 +650,11 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
 /// Inbound packets must pass the current rules every time, so tightening the
 /// policy also cuts connections that were opened under the old one.
 ///
+/// Workstations may reach pods, but not the Longhorn ports that its network
+/// policy opens to nodes: `k3s` rewrites a workstation's source address to a
+/// node's, so that policy cannot tell them apart. Nodes reach pods through
+/// `flannel.1`, never directly through `wg0`.
+///
 /// The prerouting chain runs before that rewrite. It drops outside packets not
 /// addressed to this node, so a LAN neighbor cannot route to pod or service
 /// IPs, even on a port that public ingress opens.
@@ -668,6 +673,7 @@ fn render_forwarding_chains(expose_public_ingress: bool) -> String {
          \x20       type filter hook forward priority 0; policy drop;\n\
          \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
          \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
+         \x20       iifname \"wg0\" tcp dport {{ 2049, 9501, 9502 }} drop\n\
          \x20       ct state related accept\n\
          \x20       ct state established ct direction reply accept\n\
          \x20       iifname {{ \"wg0\", \"cni0\", \"flannel.1\" }} accept\n\

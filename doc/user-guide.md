@@ -104,6 +104,12 @@ persistence; store durable workload data in Kubernetes
   read-only `ucloud-cluster-viewer` across the cluster (no standing
   `cluster-admin`; elevate via `clu sudo kubectl ...` when needed).
 
+Services in your namespace are private. Use the default `ClusterIP` type:
+other pods and every workstation connected with `clu wg up` can reach it at its
+cluster IP. `NodePort`, `LoadBalancer`, and `externalIPs` are rejected, because
+they claim ports on every node. Other users can reach your services too, so
+require a login for anything sensitive.
+
 While connected to WireGuard (`clu wg up`), fetch a short-lived (24h)
 `kubeconfig` pinned to your organization's Root CA:
 
