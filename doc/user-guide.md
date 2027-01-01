@@ -71,10 +71,22 @@ CIDRs, and checks active host routes for overlaps. Disjoint organizations
 (for example `home` and `work`) stay connected simultaneously (`uc-home`,
 `uc-work`); pass `clu wg up --replace` to swap an overlapping `uc-*` tunnel.
 
+`clu wg up` also sends DNS queries for `svc.<org>.ucloud`, and no others, to the
+cluster through `systemd-resolved`. Without `systemd-resolved` the tunnel still
+works, and `clu` prints the DNS server to configure yourself.
+
 While the tunnel is up, `clu` keeps a root-only copy of the config at
 `/etc/wireguard/uc-<org>.conf`, the only directory Ubuntu 26.04's AppArmor
 profile lets `wg-quick` read; `clu wg down` removes it. If you run `wg-quick`
-yourself on a `clu wg config --out` file, copy it there first.
+yourself on a `clu wg config --out` file, copy it there first. Private service
+names then need the DNS setup below, because only `clu wg up` does it for you:
+
+```bash
+# <dns-ip> is `private_dns.server` in ~/.config/ucloud/contexts/<org>/wg.json
+sudo resolvectl dns uc-<org> <dns-ip>
+sudo resolvectl domain uc-<org> '~svc.<org>.ucloud'
+sudo resolvectl default-route uc-<org> no
+```
 
 Other WireGuard commands:
 
@@ -104,11 +116,15 @@ persistence; store durable workload data in Kubernetes
   read-only `ucloud-cluster-viewer` across the cluster (no standing
   `cluster-admin`; elevate via `clu sudo kubectl ...` when needed).
 
-Services in your namespace are private. Use the default `ClusterIP` type:
-other pods and every workstation connected with `clu wg up` can reach it at its
-cluster IP. `NodePort`, `LoadBalancer`, and `externalIPs` are rejected, because
-they claim ports on every node. Other users can reach your services too, so
-require a login for anything sensitive.
+Services in your namespace are private. Use the default `ClusterIP` type, and
+open a service named `web` at `http://web.<username>.svc.<org>.ucloud`. The name
+works in pods and on every workstation connected with `clu wg up`, and it is the
+name that service certificates cover. `NodePort`, `LoadBalancer`, and
+`externalIPs` are rejected, because they claim ports on every node. Other users
+can reach your services too, so require a login for anything sensitive.
+
+An `Ingress` in your namespace is also private, unless your administrator has
+turned on public ingress for the cluster. Then it is open to the internet.
 
 While connected to WireGuard (`clu wg up`), fetch a short-lived (24h)
 `kubeconfig` pinned to your organization's Root CA:

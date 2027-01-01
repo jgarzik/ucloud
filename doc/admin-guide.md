@@ -2,9 +2,9 @@
 
 This guide covers initializing an offline Org Root, provisioning Ubuntu LTS
 (24.04+) hosts, bootstrapping Cluster 0, expanding to HA, and managing
-inventory, security elevation, and coordinated OS maintenance. See
-[doc/reference.md](reference.md) for the full `ucloud.toml` schema, firewall
-port matrix, CLI summary, and host troubleshooting commands.
+inventory, service exposure, security elevation, and coordinated OS
+maintenance. See [doc/reference.md](reference.md) for the full `ucloud.toml`
+schema, firewall port matrix, CLI summary, and host troubleshooting commands.
 
 ## Prerequisites
 
@@ -428,6 +428,43 @@ reboots when `--include-os` is set). Host drivers cache the prior `.deb` for
 clean `dpkg -i` rollback and trip the circuit breaker on failure; stateful
 Kubernetes drivers pause with diagnostics rather than blindly downgrading
 CRDs or storage.
+
+## Service exposure
+
+Services are private by default. Pods and connected workstations reach them,
+and nothing outside WireGuard does, whatever the service type:
+
+- **User namespaces (`u-<user>`)** accept only `ClusterIP` and `ExternalName`
+  services. `NodePort`, `LoadBalancer`, and `externalIPs` are rejected, because
+  they claim ports on every node.
+- **Other namespaces**, which only elevated admins can write to, accept every
+  type. `NodePort` and `LoadBalancer` still answer only over WireGuard.
+- **Longhorn's API and UI** are closed to workstations and to pods outside
+  `longhorn-system`, because they have no login. Use `clu df --volumes`.
+
+To serve `80` and `443` to the internet, set this in the `ucloud.toml` that you
+pass to `clu init --config`. No `clu` command changes it later:
+
+```toml
+[network]
+expose_public_ingress = true
+```
+
+This opens the ports on controllers only. It also makes **every** `Ingress` in
+the cluster public, including those that users create in their own namespaces.
+Leave it off unless you trust every user to publish.
+
+The admission policy checks only new and edited services. List older user
+services that still claim ports, then ask their owners to change them to
+`ClusterIP` without `externalIPs`:
+
+```bash
+kubectl get services -A -o json | jq -r '.items[]
+  | select(.metadata.namespace | startswith("u-"))
+  | select(.spec.type == "NodePort" or .spec.type == "LoadBalancer"
+      or .spec.externalIPs != null)
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
 
 ## Zero Standing Privileges (`clu sudo`) and break-glass SSH seal
 

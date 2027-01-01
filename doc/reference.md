@@ -123,6 +123,13 @@ expendable. On Ubuntu LTS hosts, the `ucloud-node` `.deb` package installs
   ```
 - **Inspect WireGuard mesh and PSKs:** `sudo wg show wg0`
 - **Inspect firewall rules and IMDS drops:** `sudo nft list table inet ucloud`
+- **Find bridges the firewall blocks:** Nodes forward only cluster traffic, so
+  guests behind Docker, libvirt, or other bridges lose their network. `clud`
+  names such bridges at startup: `sudo journalctl -u clud | grep bridges`.
+- **Check private service names:** On a connected workstation,
+  `resolvectl domain uc-<org>` must list `~svc.<org>.ucloud`. Run `clu wg up`
+  again if it does not. `ucloud-ctl` keeps the naming rule in
+  `ConfigMap/coredns-custom` in `kube-system`.
 - **Verify signed Global Manifest:** `clu manifest inspect`
 - **Automatic certificate rotation:** `clud` rotates node mTLS certs at half
   TTL (`POST /v1/nodes/{id}/renew`), and `ucloud-ctl` rotates its TLS server

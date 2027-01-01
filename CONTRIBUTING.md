@@ -62,7 +62,8 @@ nice python3 tests/e2e/run_ingress_e2e.py
   `cert-manager` ACME issuance, ML-KEM-1024 WireGuard PSKs, ZSP `clu sudo`,
   SSH sealing, and 2/3 degraded quorum failover/recovery.
 - `run_workstation_e2e.py`: proves live `clu wg up`, `clu kubeconfig` RBAC
-  isolation over `wg0`, `clu user invite`, and triple-layer revocation.
+  isolation over `wg0`, private service names on the workstation and in pods,
+  `clu user invite`, and triple-layer revocation.
 - `run_reboot_e2e.py`: proves persistent `ucloud-nftables.service` and
   `sysctl` across real OS reboots, `clu maintenance pause|resume`, serial
   cordon/drain/reboot/uncordon, and post-reboot recovery.
@@ -78,11 +79,11 @@ nice python3 tests/e2e/run_ingress_e2e.py
 - `run_storage_e2e.py`: proves live Longhorn V1 deployment via k3s
   `HelmChart`, honest `stat -f` capacity + `clu df`, 1-node 1-copy PVC ->
   2nd node auto-promotion to 2 replicas, site-confined 2-copy replication,
-  Longhorn access blocked for user pods and workstations, and volume survival
-  across node loss.
+  shared (RWX) volumes mounted on both nodes, Longhorn access blocked for user
+  pods and workstations, and volume survival across node loss.
 - `run_ingress_e2e.py`: scans every TCP port from a non-member VM on the same
   LAN and proves services, pod IPs, and ClusterIPs stay private, that users
-  cannot publish services, and that `expose_public_ingress` opens only
+  cannot claim node ports, and that `expose_public_ingress` opens only
   `80`/`443` and cuts open connections when turned off.
 
 ## Workspace structure

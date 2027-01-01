@@ -86,6 +86,7 @@ use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
     lock_key, DEFAULT_REBOOT_TIMEOUT_SECS, MAINTENANCE_STATE_KEY,
 };
+use crate::private_dns::{private_dns, spawn_private_dns_reconcile_task};
 use crate::promote::{
     begin_node_promote, commit_node_promote, download_promotion_ctl_binary,
     get_node_promote_status, load_heartbeat_promotion_directive,
@@ -592,6 +593,7 @@ pub async fn serve_tls(
     );
     spawn_lease_reaper_task(state.clone());
     spawn_isolation_reconcile_task(state.clone());
+    spawn_private_dns_reconcile_task(state.clone());
     spawn_storage_reconcile_task(state.clone());
     spawn_cert_manager_reconcile_task(state.clone());
     spawn_upgrade_orchestrator_task(state.clone());
@@ -2333,6 +2335,7 @@ async fn register_wg_device(
         routes,
         relay_peers,
         pq_psk_ciphertext_b64,
+        private_dns: Some(private_dns(state.config())),
         manifest,
     }))
 }
