@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -1653,4 +1654,88 @@ fn assert_storage_pool_crud_and_protections(
     assert_ok(&del, "clu storage pool delete fast");
     assert!(String::from_utf8_lossy(&del.stdout)
         .contains("Deleted storage pool `fast`"));
+}
+
+/// Stand-in for `sudo` that maps `/etc/wireguard` into `$FAKE_ROOT` and, like
+/// Ubuntu 26.04's AppArmor profile, denies `wg-quick` any config outside it.
+const FAKE_CONFINED_SUDO: &str = r#"#!/bin/sh
+set -eu
+echo "$*" >> "$FAKE_ROOT/sudo.log"
+case "$1" in
+install)
+    mkdir -p "$FAKE_ROOT/etc/wireguard"
+    install -m "$4" "$5" "$FAKE_ROOT$6"
+    ;;
+wg-quick)
+    case "$3" in
+    /etc/wireguard/*) cat "$FAKE_ROOT$3" > "$FAKE_ROOT/last-read.conf" ;;
+    *) echo "wg-quick: $3: Permission denied" >&2; exit 1 ;;
+    esac
+    ;;
+rm) rm -f "$FAKE_ROOT$3" ;;
+*) echo "unexpected sudo command: $*" >&2; exit 1 ;;
+esac
+"#;
+
+fn write_executable(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+}
+
+fn run_clu_with_confined_sudo(
+    cfg_dir: &Path,
+    fake_root: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    let host_path = std::env::var("PATH").unwrap();
+    Command::new(env!("CARGO_BIN_EXE_clu"))
+        .env("UCLOUD_CONFIG_DIR", cfg_dir)
+        .env("FAKE_ROOT", fake_root)
+        .env("PATH", format!("{}/bin:{host_path}", fake_root.display()))
+        .args(args)
+        .output()
+        .expect("failed to execute clu binary")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clu_wg_up_and_down_work_under_ubuntu_apparmor_confinement() {
+    let work = TempDir::new().unwrap();
+    let cfg_dir = work.path().join("admin-cfg");
+    let init_out = seed_test_org_for_cli(work.path(), &cfg_dir);
+    let (endpoint, server) =
+        spawn_ctl_from_bundle(&init_out.join("bootstrap-bundle.json")).await;
+
+    let fake_root = work.path().join("fake-root");
+    let bin_dir = fake_root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_executable(&bin_dir.join("sudo"), FAKE_CONFINED_SUDO);
+    // Keeps `clu` on its unprivileged `sudo` path when CI runs as root.
+    write_executable(&bin_dir.join("id"), "#!/bin/sh\necho 1000\n");
+
+    let up = run_clu_with_confined_sudo(
+        &cfg_dir,
+        &fake_root,
+        &["--endpoint", &endpoint, "wg", "up"],
+    );
+    assert_ok(&up, "clu wg up");
+    let staged = fake_root.join("etc/wireguard/uc-acme.conf");
+    let mode = std::fs::metadata(&staged).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "staged config holds a private key");
+    assert_eq!(
+        std::fs::read_to_string(fake_root.join("last-read.conf")).unwrap(),
+        std::fs::read_to_string(cfg_dir.join("contexts/acme/uc-acme.conf"))
+            .unwrap(),
+    );
+
+    let down =
+        run_clu_with_confined_sudo(&cfg_dir, &fake_root, &["wg", "down"]);
+    assert_ok(&down, "clu wg down");
+    assert!(!staged.exists(), "`clu wg down` left a staged private key");
+    let log = std::fs::read_to_string(fake_root.join("sudo.log")).unwrap();
+    assert!(
+        log.contains("wg-quick down /etc/wireguard/uc-acme.conf"),
+        "sudo log:\n{log}"
+    );
+    server.abort();
 }
