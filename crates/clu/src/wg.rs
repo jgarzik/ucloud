@@ -25,6 +25,12 @@ use crate::net::{
     RouteConflict,
 };
 
+/// Directory holding the root-owned config copies that `wg-quick` reads.
+///
+/// Ubuntu 26.04's AppArmor profile (`/etc/apparmor.d/wg-quick`) denies
+/// `wg-quick` any config outside this directory, even when run as root.
+const WG_QUICK_CONF_DIR: &str = "/etc/wireguard";
+
 /// Locally persisted workstation WireGuard keypair and interface metadata.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalWgState {
@@ -217,10 +223,7 @@ pub async fn cmd_wg_up(
         replace,
     )?;
 
-    let conf_str = state
-        .config_path
-        .to_str()
-        .context("non-UTF-8 WireGuard config path")?;
+    let staged_conf = stage_wg_quick_conf(&state)?;
 
     // Idempotent bounce only when the interface already exists (avoids noisy
     // `is not a WireGuard interface` output on first-time `clu wg up`).
@@ -228,9 +231,9 @@ pub async fn cmd_wg_up(
         .join(&state.interface_name)
         .exists()
     {
-        let _ = run_wg_quick("down", conf_str);
+        let _ = run_privileged("wg-quick", &["down", &staged_conf]);
     }
-    run_wg_quick("up", conf_str)?;
+    run_privileged("wg-quick", &["up", &staged_conf])?;
 
     println!(
         "WireGuard interface `{}` is UP ({}/{}).",
@@ -323,18 +326,15 @@ fn teardown_ucloud_interface(iface: &str) -> Result<()> {
         if let Ok(entries) = std::fs::read_dir(&ctx_root) {
             for entry in entries.flatten() {
                 if let Some(st) = load_local_wg_state(&entry.path()) {
-                    if st.interface_name == iface {
-                        if let Some(conf_str) = st.config_path.to_str() {
-                            if run_wg_quick("down", conf_str).is_ok() {
-                                return Ok(());
-                            }
-                        }
+                    if st.interface_name == iface && wg_quick_down(&st).is_ok()
+                    {
+                        return Ok(());
                     }
                 }
             }
         }
     }
-    if run_wg_quick("down", iface).is_ok() {
+    if run_privileged("wg-quick", &["down", iface]).is_ok() {
         return Ok(());
     }
     // Fallback for orphaned `uc-*` interfaces whose config file is outside
@@ -416,11 +416,7 @@ pub fn cmd_wg_down(org: Option<&str>) -> Result<()> {
             ctx.meta.org_name
         )
     })?;
-    let conf_str = state
-        .config_path
-        .to_str()
-        .context("non-UTF-8 WireGuard config path")?;
-    run_wg_quick("down", conf_str)?;
+    wg_quick_down(&state)?;
     println!("WireGuard interface `{}` is DOWN.", state.interface_name);
     Ok(())
 }
@@ -650,20 +646,46 @@ pub fn render_workstation_wg_conf(
     out
 }
 
-fn run_wg_quick(action: &str, conf_path: &str) -> Result<()> {
-    let status = if running_as_root() {
-        Command::new("wg-quick")
-            .args([action, conf_path])
-            .status()
-            .context("executing wg-quick")?
+/// Installs a root-only copy of the tunnel config where a confined `wg-quick`
+/// may read it, and returns the copy's path.
+///
+/// The copy is named after the interface because `wg-quick` derives the
+/// interface name from the file name.
+fn stage_wg_quick_conf(state: &LocalWgState) -> Result<String> {
+    let source = state
+        .config_path
+        .to_str()
+        .context("non-UTF-8 WireGuard config path")?;
+    let staged = format!("{WG_QUICK_CONF_DIR}/{}.conf", state.interface_name);
+    run_privileged("install", &["-D", "-m", "600", source, &staged])?;
+    Ok(staged)
+}
+
+/// Tears down the tunnel and removes the staged copy of its private key.
+fn wg_quick_down(state: &LocalWgState) -> Result<()> {
+    // Re-stage first: tunnels brought up by older `clu` have no staged copy.
+    let staged_conf = stage_wg_quick_conf(state)?;
+    let down = run_privileged("wg-quick", &["down", &staged_conf]);
+    let removed = run_privileged("rm", &["-f", &staged_conf]);
+    down.and(removed)
+}
+
+/// Runs `bin` as root, through `sudo` when needed, sharing the terminal.
+fn run_privileged(bin: &str, args: &[&str]) -> Result<()> {
+    let mut cmd = if running_as_root() {
+        Command::new(bin)
     } else {
-        Command::new("sudo")
-            .args(["wg-quick", action, conf_path])
-            .status()
-            .context("executing sudo wg-quick")?
+        let mut sudo = Command::new("sudo");
+        sudo.arg(bin);
+        sudo
     };
+    let command_line = format!("{bin} {}", args.join(" "));
+    let status = cmd
+        .args(args)
+        .status()
+        .with_context(|| format!("executing `{command_line}`"))?;
     if !status.success() {
-        bail!("`wg-quick {action} {conf_path}` failed");
+        bail!("`{command_line}` failed");
     }
     Ok(())
 }

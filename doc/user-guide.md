@@ -71,6 +71,11 @@ CIDRs, and checks active host routes for overlaps. Disjoint organizations
 (for example `home` and `work`) stay connected simultaneously (`uc-home`,
 `uc-work`); pass `clu wg up --replace` to swap an overlapping `uc-*` tunnel.
 
+While the tunnel is up, `clu` keeps a root-only copy of the config at
+`/etc/wireguard/uc-<org>.conf`, the only directory Ubuntu 26.04's AppArmor
+profile lets `wg-quick` read; `clu wg down` removes it. If you run `wg-quick`
+yourself on a `clu wg config --out` file, copy it there first.
+
 Other WireGuard commands:
 
 ```bash
