@@ -594,6 +594,11 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   allows authenticated kubelet (`10250`) from cluster nodes and pods (for
   `metrics-server`); and drops pod traffic to IPv4/IPv6 cloud IMDS
   (`169.254.169.254/32`, `fd00:ec2::254/128`).
+- Nodes forward only traffic that arrives on `wg0` or a pod interface. `k3s`
+  redirects `NodePort` and `LoadBalancer` traffic around the input chain, so
+  this default-deny forward policy is what keeps services off public NICs and
+  stops LAN neighbors from routing to pod or service IPs. The one exception is
+  `80`/`443` on controllers when `expose_public_ingress` is set.
 - Single-use enrollment, recovery, and node-join tokens are stored
   exclusively as SHA-384 digests and consumed atomically via etcd CAS.
 - Delegated principals (including AI agents) cannot amplify authority, hold

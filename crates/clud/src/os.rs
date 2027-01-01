@@ -515,6 +515,8 @@ fn format_port_set(ports: &[u16]) -> String {
 ///   enforcing `--anonymous-auth=false` + webhook RBAC so `metrics-server` and
 ///   in-cluster monitoring can scrape metrics), while remaining blocked from
 ///   host SSH, etcd, and IPv4/IPv6 cloud IMDS.
+/// - Nothing arriving on a public/LAN NIC is forwarded, except public ingress
+///   when enabled (see [`render_forwarding_chains`]).
 pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
     let wg_general_ports = format_port_set(&[80, 443, 6443, spec.api_port]);
     let pod_tcp_ports =
@@ -571,16 +573,45 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
          {ingress_rule}\
          {ssh_rule}\
              }}\n\
-             chain forward {{\n\
-                 type filter hook forward priority 0; policy accept;\n\
-                 iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
-                 iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
-             }}\n\
+         {forwarding_chains}\
              chain output {{\n\
                  type filter hook output priority 0; policy accept;\n\
              }}\n\
          }}\n",
         wg_port = spec.wireguard_port,
+        forwarding_chains = render_forwarding_chains(spec.expose_public_ingress),
+    )
+}
+
+/// Renders the chains that stop a node from forwarding outside traffic.
+///
+/// `k3s` rewrites `NodePort` and `LoadBalancer` traffic to pod addresses before
+/// the input chain runs, so only the forward chain can keep those ports
+/// private. Forwarding starts only from cluster interfaces; replies to pods'
+/// outbound connections match `established`.
+///
+/// The prerouting chain runs before that rewrite. It drops outside packets not
+/// addressed to this node, so a LAN neighbor cannot route to pod or service
+/// IPs, even on a port that public ingress opens.
+fn render_forwarding_chains(expose_public_ingress: bool) -> String {
+    let ingress_rule = if expose_public_ingress {
+        "        meta l4proto tcp ct status dnat ct original proto-dst { 80, 443 } accept\n"
+    } else {
+        ""
+    };
+    format!(
+        "    chain prerouting {{\n\
+         \x20       type filter hook prerouting priority raw; policy accept;\n\
+         \x20       iifname != {{ \"lo\", \"wg0\", \"cni0\", \"flannel.1\" }} fib daddr type unicast drop\n\
+         \x20   }}\n\
+         \x20   chain forward {{\n\
+         \x20       type filter hook forward priority 0; policy drop;\n\
+         \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
+         \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
+         \x20       ct state established,related accept\n\
+         \x20       iifname {{ \"wg0\", \"cni0\", \"flannel.1\" }} accept\n\
+         {ingress_rule}\
+         \x20   }}\n"
     )
 }
 
@@ -1594,6 +1625,36 @@ mod tests {
         assert!(wg.contains("Address = 10.90.0.1/16"));
         assert!(wg.contains("PresharedKey = PQPSK_TEST_BASE64"));
         assert!(wg.contains("AllowedIPs = 10.90.0.2/32"));
+    }
+
+    #[test]
+    fn forwarding_from_outside_is_denied_unless_ingress_is_public() {
+        let private = render_forwarding_chains(false);
+        assert!(private.contains("hook forward priority 0; policy drop;"));
+        assert!(private.contains("fib daddr type unicast drop"));
+        assert!(
+            !private.contains("proto-dst"),
+            "private ingress must not forward 80/443:\n{private}"
+        );
+
+        let public = render_forwarding_chains(true);
+        assert!(public.contains("hook forward priority 0; policy drop;"));
+        assert!(public.contains("fib daddr type unicast drop"));
+        assert!(
+            public.contains(
+                "ct status dnat ct original proto-dst { 80, 443 } accept"
+            ),
+            "public ingress must forward 80/443:\n{public}"
+        );
+    }
+
+    #[test]
+    fn imds_drop_precedes_pod_forwarding_accept() {
+        let chains = render_forwarding_chains(false);
+        let imds = chains.find("169.254.169.254 drop");
+        let accept = chains.find("\"flannel.1\" } accept");
+        assert!(imds.is_some() && accept.is_some(), "{chains}");
+        assert!(imds < accept, "pods must not reach cloud IMDS:\n{chains}");
     }
 
     #[test]
