@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -138,7 +138,7 @@ impl OsDriver for UbuntuLtsDriver {
         install_nft_rules(
             Path::new(NFT_RULES_PATH),
             &render_nftables_rules(spec),
-            |path| run_cmd("nft", &["-f", path]).map(drop),
+            load_nft_rules,
         )?;
         // Disable stock nftables.service so Ubuntu's `/etc/nftables.conf`
         // (`flush ruleset`) never wipes `table inet ucloud` or k3s chains on
@@ -394,22 +394,39 @@ pub fn render_unattended_upgrades_cfg(_policy: &MaintenancePolicy) -> String {
 ///
 /// A ruleset the kernel rejects never replaces the saved one, because a node
 /// that boots with a broken file has no firewall at all.
+///
+/// The rules reach `load` directly, not through a shared temporary file,
+/// because `clud join` and the `clud` service may both do this at once.
 fn install_nft_rules(
     saved: &Path,
     rules: &str,
     load: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    let candidate = saved.with_extension("nft.new");
-    write_file_mode(&candidate, rules, 0o644)?;
-    let candidate_arg = candidate
-        .to_str()
-        .context("firewall ruleset path is not UTF-8")?;
-    if let Err(err) = load(candidate_arg) {
-        let _ = std::fs::remove_file(&candidate);
-        return Err(err);
+    load(rules)?;
+    write_file_mode(saved, rules, 0o644)
+}
+
+/// Loads `rules` into the kernel as one transaction.
+fn load_nft_rules(rules: &str) -> Result<()> {
+    let mut nft = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning `nft -f -`")?;
+    // Dropping stdin after the write is what tells `nft` the input is complete.
+    let written = nft
+        .stdin
+        .take()
+        .context("opening stdin of `nft -f -`")?
+        .write_all(rules.as_bytes());
+    let out = nft.wait_with_output().context("waiting for `nft -f -`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("`nft -f -` rejected the firewall rules: {stderr}");
     }
-    std::fs::rename(&candidate, saved)
-        .with_context(|| format!("saving {}", saved.display()))
+    written.context("writing rules to `nft -f -`")
 }
 
 /// Lists bridges under `sys_class_net` other than the pod bridge, sorted.
@@ -1366,7 +1383,6 @@ fn run_cmd_with_env_timeout(
     timeout: std::time::Duration,
 ) -> Result<String> {
     use std::io::Read as _;
-    use std::process::Stdio;
 
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -1436,7 +1452,6 @@ fn run_cmd_with_timeout(
     timeout: std::time::Duration,
 ) -> Option<String> {
     use std::io::Read as _;
-    use std::process::Stdio;
 
     let mut child = Command::new(bin)
         .args(args)
@@ -1708,26 +1723,30 @@ mod tests {
             .join(format!("clud-nft-save-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let saved = dir.join("ucloud.nft");
-        let names = || {
-            let mut names: Vec<_> = std::fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect();
-            names.sort();
-            names
-        };
-
-        install_nft_rules(&saved, "good", |path| {
-            assert_eq!(std::fs::read_to_string(path)?, "good");
-            Ok(())
-        })
-        .unwrap();
+        install_nft_rules(&saved, "good", |_| Ok(())).unwrap();
         let rejected =
             install_nft_rules(&saved, "bad", |_| bail!("syntax error"));
 
         assert!(rejected.is_err());
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "good");
-        assert_eq!(names(), ["ucloud.nft"], "candidate must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_firewall_installs_do_not_break_each_other() {
+        // While a node joins, `clud join` and the new `clud` service both
+        // install the firewall.
+        let dir = std::env::temp_dir()
+            .join(format!("clud-nft-race-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("ucloud.nft");
+
+        let outer = install_nft_rules(&saved, "join", |_| {
+            install_nft_rules(&saved, "service", |_| Ok(()))
+        });
+
+        assert!(outer.is_ok(), "{outer:?}");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "join");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
