@@ -25,6 +25,7 @@ Proves end-to-end on real kernels and real WireGuard + k3s:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import socket
@@ -664,18 +665,21 @@ def main() -> int:
         ), f"workstation over wg0 must get 403 on /acme/directory (got {acme_code})"
 
         # Verify node1 ucloud-etcd enforces --peer-cert-allowed-cn and
-        # nftables has no blanket wg0/cni0 accept.
+        # no interface but loopback has a blanket accept to the host itself.
         etcd_unit = ssh_exec(
             node1_ssh,
             key_path,
             "cat /etc/systemd/system/ucloud-etcd.service",
         ).stdout
         assert "--peer-cert-allowed-cn=ucloud-etcd-peer" in etcd_unit
-        nft_out = ssh_exec(
-            node1_ssh, key_path, "sudo nft list table inet ucloud"
+        nft_input = ssh_exec(
+            node1_ssh, key_path, "sudo nft list chain inet ucloud input"
         ).stdout
-        assert 'iifname "wg0" accept' not in nft_out
-        assert 'iifname "cni0" accept' not in nft_out
+        blanket = re.compile(
+            r"^\s*iifname (\S+|\{[^}]*\}) accept$", re.MULTILINE
+        )
+        open_ifaces = [m.group(1) for m in blanket.finditer(nft_input)]
+        assert open_ifaces in ([], ['"lo"']), nft_input
         log(
             "Developer `bob` connected over WG, deployed in u-bob, and "
             "RBAC + wg0/etcd/kubelet/ACME isolation verified!"
