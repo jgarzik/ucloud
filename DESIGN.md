@@ -423,6 +423,11 @@ A single workstation can administer and connect to multiple organizations
   `--replace` to swap conflicting `uc-*` tunnels), pins primary cluster
   routes to the live answering controller for HA failover, and brings up a
   per-org interface (`uc-<org>`).
+- **Private service names:** `ucloud-ctl` adds a CoreDNS rewrite rule that maps
+  `<service>.<user>.svc.<org>.ucloud` to the service in `u-<user>`. These are
+  the names that service certificates already cover. `clu wg up` routes only
+  that domain into the tunnel, so several organizations can be connected at once
+  and other DNS queries never reach a cluster.
 - **Multi-org `kubeconfig` merge (`clu kubeconfig`):** Fetches a 24h
   namespace-scoped `ServiceAccount` token over `wg0`, writes the per-org
   `kubeconfig`, and merges the `ucloud-<org>` cluster/user/context into

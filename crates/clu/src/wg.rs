@@ -10,8 +10,8 @@ use dialoguer::Confirm;
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use ucloud_api::{
-    KubeconfigResponse, RegisterWgDeviceRequest, RegisterWgDeviceResponse,
-    RevokeResponse,
+    KubeconfigResponse, PrivateDns, RegisterWgDeviceRequest,
+    RegisterWgDeviceResponse, RevokeResponse,
 };
 use ucloud_core::{NodeId, WgDeviceRecord, WireGuardPeer};
 use ucloud_pki::{PqPskKeypair, WireGuardKeypair};
@@ -42,6 +42,9 @@ pub struct LocalWgState {
     pub public_key_b64: String,
     pub interface_name: String,
     pub config_path: PathBuf,
+    /// Absent when the controller predates private names.
+    #[serde(default)]
+    pub private_dns: Option<PrivateDns>,
 }
 
 impl Drop for LocalWgState {
@@ -163,6 +166,7 @@ pub async fn cmd_wg_config(
         public_key_b64: pub_key,
         interface_name: iface,
         config_path: conf_path.clone(),
+        private_dns: resp.private_dns,
     };
     write_mode(
         &ctx_dir.join("wg.json"),
@@ -239,6 +243,9 @@ pub async fn cmd_wg_up(
         "WireGuard interface `{}` is UP ({}/{}).",
         state.interface_name, state.wireguard_ip, state.wireguard_prefix_len
     );
+    if let Some(dns) = &state.private_dns {
+        announce_private_dns(&state.interface_name, dns);
+    }
     if seal {
         println!("Verifying WireGuard + k3s health before sealing SSH...");
         crate::commands::cmd_cluster_seal_elevated(
@@ -251,6 +258,34 @@ pub async fn cmd_wg_up(
         .await?;
     }
     Ok(())
+}
+
+/// Turns on private service names and tells the user how it went.
+///
+/// A failure is not fatal, because the tunnel works without names.
+fn announce_private_dns(iface: &str, dns: &PrivateDns) {
+    match enable_private_dns(iface, dns) {
+        Ok(()) => {
+            println!("Services resolve at <service>.<user>.{}.", dns.domain);
+        }
+        Err(err) => eprintln!(
+            "warning: private service names are off ({err:#}). To turn them \
+             on, send DNS queries for `{}` to {}.",
+            dns.domain, dns.server
+        ),
+    }
+}
+
+/// Sends queries for the cluster's domain, and only those, into the tunnel.
+///
+/// `systemd-resolved` forgets these settings when the interface goes away.
+fn enable_private_dns(iface: &str, dns: &PrivateDns) -> Result<()> {
+    let server = dns.server.to_string();
+    // The `~` prefix routes queries without adding a search domain.
+    let domain = format!("~{}", dns.domain);
+    run_privileged("resolvectl", &["dns", iface, &server])?;
+    run_privileged("resolvectl", &["domain", iface, &domain])?;
+    run_privileged("resolvectl", &["default-route", iface, "no"])
 }
 
 fn resolve_route_conflicts(

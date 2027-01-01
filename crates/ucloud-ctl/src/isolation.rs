@@ -11,22 +11,18 @@
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ipnet::Ipv4Net;
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::k8s::{apply_yaml, kubectl_bin};
+use crate::k8s::{kubectl_bin, AppliedObject};
 use crate::state::AppState;
 use crate::storage::LONGHORN_NAMESPACE;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
-
-/// How long an applied rule set is trusted before it is applied again, which
-/// repairs objects that someone edited or deleted.
-const REAPPLY_INTERVAL: Duration = Duration::from_secs(600);
 
 const TENANT_SERVICE_POLICY: &str = "ucloud-tenant-services";
 
@@ -200,37 +196,10 @@ async fn get_json(kubeconfig: &Path, args: &[&str]) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
-/// An object as last applied, so unchanged rules are not applied every poll.
-#[derive(Default)]
-struct Applied(Option<(String, Instant)>);
-
-impl Applied {
-    fn is_current(&self, rendered: &str) -> bool {
-        self.0.as_ref().is_some_and(|(previous, at)| {
-            previous == rendered && at.elapsed() < REAPPLY_INTERVAL
-        })
-    }
-
-    /// Applies `object` if it changed or is due; returns whether it did.
-    async fn apply(
-        &mut self,
-        kubeconfig: &Path,
-        object: &Value,
-    ) -> Result<bool, String> {
-        let rendered = object.to_string();
-        if self.is_current(&rendered) {
-            return Ok(false);
-        }
-        apply_yaml(kubeconfig, &rendered).await?;
-        self.0 = Some((rendered, Instant::now()));
-        Ok(true)
-    }
-}
-
 #[derive(Default)]
 struct IsolationReconciler {
-    tenant_services: Applied,
-    longhorn: Applied,
+    tenant_services: AppliedObject,
+    longhorn: AppliedObject,
 }
 
 impl IsolationReconciler {

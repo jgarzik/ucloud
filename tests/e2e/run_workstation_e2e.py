@@ -14,6 +14,8 @@ Proves end-to-end on real kernels and real WireGuard + k3s:
      `clu wg up` (ML-KEM-1024 PSK + live handshake), `clu kubeconfig` ->
      `kubectl create configmap` in `u-bob` SUCCEEDS while `kube-system`
      secrets and `u-alice` are FORBIDDEN.
+     His service answers at `web.bob.svc.e2e.ucloud`, on the laptop and in
+     pods, and other DNS queries stay out of the tunnel.
   3. `clu user invite bob` re-invites existing active `bob` cleanly onto a
      second context without revoking his identity.
   4. `clu user revoke bob` cascades across ALL THREE layers immediately:
@@ -339,6 +341,67 @@ def wait_for_wg_ping(
     raise RuntimeError(f"WireGuard ping to {target_ip} failed")
 
 
+def verify_private_names(
+    node1_ssh: int, laptop_ssh: int, key_path: Path
+) -> None:
+    """Bob's service answers at the name its certificate would carry, from his
+    laptop and from a pod, without capturing any other DNS query."""
+    url = "http://web.bob.svc.e2e.ucloud/"
+    manifest = """
+apiVersion: v1
+kind: Pod
+metadata: {name: web, labels: {app: web}}
+spec:
+  containers:
+    - name: web
+      image: busybox:1.36
+      command: [sh, -c, "mkdir /w && echo bobs-web > /w/index.html && exec httpd -f -p 8080 -h /w"]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080}]
+"""
+    ssh_exec(
+        laptop_ssh,
+        key_path,
+        "export KUBECONFIG=/tmp/bob.kc; "
+        f"kubectl apply -f - <<'EOF'\n{manifest}\nEOF\n"
+        "kubectl wait --for=condition=Ready pod/web --timeout=180s",
+    )
+
+    def body(port: int, command: str) -> str:
+        return ssh_exec(port, key_path, command, check=False).stdout.strip()
+
+    from_laptop = f"curl -s -m 5 {url}"
+    from_pod = (
+        "sudo k3s kubectl -n u-bob exec web -- "
+        f"wget -qO- -T 5 {url}"
+    )
+    # CoreDNS reloads its configuration in the background.
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        answers = [body(laptop_ssh, from_laptop), body(node1_ssh, from_pod)]
+        if answers == ["bobs-web", "bobs-web"]:
+            break
+        time.sleep(5)
+    assert answers == ["bobs-web", "bobs-web"], answers
+
+    missing = ssh_exec(
+        laptop_ssh,
+        key_path,
+        "getent hosts nothing.bob.svc.e2e.ucloud",
+        check=False,
+    )
+    assert missing.returncode != 0, missing.stdout
+    routes = body(laptop_ssh, "resolvectl domain uc-e2e")
+    assert routes.endswith("~svc.e2e.ucloud"), routes
+    public = body(laptop_ssh, "resolvectl query archive.ubuntu.com")
+    assert "link: uc-e2e" not in public and "link:" in public, public
+
+
 def main() -> int:
     vms: list[QemuVm] = []
     work = Path(tempfile.mkdtemp(prefix="ucloud-ws-e2e-"))
@@ -636,6 +699,9 @@ def main() -> int:
             check=False,
         )
         assert deny_wg_rev.returncode != 0, "bob must not revoke alice's WG device"
+
+        verify_private_names(node1_ssh, laptop_ssh, key_path)
+        log("VERIFIED: private service names resolve on the laptop and in pods")
 
         # Least-privilege wg0 firewall & crypto isolation checks:
         # Bob's workstation over wg0 MUST be blocked from ucloud-etcd (2479),

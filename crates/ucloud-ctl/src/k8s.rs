@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -1770,6 +1771,38 @@ fn append_user_cluster_bindings(
             user = user,
             ns = ns,
         );
+    }
+}
+
+/// How long an applied object is trusted before it is applied again, which
+/// repairs objects that someone edited or deleted.
+const REAPPLY_INTERVAL: Duration = Duration::from_secs(600);
+
+/// A Kubernetes object as last applied, so a polling reconciler does not apply
+/// an unchanged one every time.
+#[derive(Default)]
+pub(crate) struct AppliedObject(Option<(String, Instant)>);
+
+impl AppliedObject {
+    fn is_current(&self, rendered: &str) -> bool {
+        self.0.as_ref().is_some_and(|(previous, at)| {
+            previous == rendered && at.elapsed() < REAPPLY_INTERVAL
+        })
+    }
+
+    /// Applies `object` if it changed or is due; returns whether it did.
+    pub(crate) async fn apply(
+        &mut self,
+        kubeconfig: &Path,
+        object: &serde_json::Value,
+    ) -> Result<bool, String> {
+        let rendered = object.to_string();
+        if self.is_current(&rendered) {
+            return Ok(false);
+        }
+        apply_yaml(kubeconfig, &rendered).await?;
+        self.0 = Some((rendered, Instant::now()));
+        Ok(true)
     }
 }
 

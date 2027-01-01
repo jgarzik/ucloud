@@ -622,6 +622,15 @@ pub struct RegisterWgDeviceRequest {
     pub pq_encapsulation_key_b64: Option<String>,
 }
 
+/// Where a workstation resolves the cluster's private service names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateDns {
+    /// Cluster DNS server, reachable over WireGuard.
+    pub server: Ipv4Addr,
+    /// Domain that holds the names, such as `svc.acme.ucloud`.
+    pub domain: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RegisterWgDeviceResponse {
     pub device: WgDeviceRecord,
@@ -629,6 +638,9 @@ pub struct RegisterWgDeviceResponse {
     pub routes: Vec<String>,
     pub relay_peers: Vec<WireGuardPeer>,
     pub pq_psk_ciphertext_b64: Option<String>,
+    /// Absent when the controller predates private names.
+    #[serde(default)]
+    pub private_dns: Option<PrivateDns>,
     pub manifest: GlobalManifest,
 }
 
