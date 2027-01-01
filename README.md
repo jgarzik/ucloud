@@ -44,6 +44,9 @@ all trust.
 - **Explicit single-node to HA progression:** Cluster 0 starts single-node
   even as workers join; a human `org-admin` flips a permanent one-way switch
   (`clu cluster enable-ha`) before expanding `ucloud-etcd` Raft and `k3s`.
+- **Private by default:** Services are reachable only over WireGuard, at names
+  such as `http://api.bob.svc.acme.ucloud`. Nodes never forward outside traffic
+  to them unless an admin turns on public ingress.
 - **Infrastructure independence:** No central SaaS provider, proprietary VPN
   coordinator, public DNS requirement, or blockchain dependency.
 
@@ -141,7 +144,9 @@ clu cert issue api --dns api.bob.svc.acme.ucloud --out-dir ./certs
 
 `clu` generates ECDSA P-384 and WireGuard keys locally, derives a FIPS 203
 ML-KEM-1024 WireGuard PSK with Cluster 0, merges a namespace-scoped
-`kubeconfig` (`u-<username>`), and auto-renews your client cert over mTLS.
+`kubeconfig` (`u-<username>`), and auto-renews your client cert over mTLS. A
+service named `api` in Bob's namespace then opens at
+`http://api.bob.svc.acme.ucloud`.
 
 ## Documentation
 

@@ -175,7 +175,7 @@ ucloud-manifest   (RFC 8785 JCS Global Manifest, dual-sig & HaMode checks)
 ### `ucloud-ctl` (unprivileged Cluster 0 control plane)
 
 Serves the mTLS HTTPS/JSON API and embedded ACME v2 issuer on `:8443`, plus
-three background loops:
+background loops:
 
 - **TLS hot-reloader and self-cert rotator:** Watches manifest CA bundle
   changes and rotates the controller's own TLS server certificate at 50% TTL,
@@ -187,13 +187,18 @@ three background loops:
 - **Coordinated maintenance loop:** Evaluates maintenance windows, HA
   controller quorum gates, cordon/drain/reboot locks, post-boot `boot_id`
   recovery, and the 15-minute circuit breaker.
+- **Isolation and naming reconcilers:** Keep the user service admission policy,
+  the Longhorn network policy, and the CoreDNS rule for private service names
+  in place, and restore them if someone edits or deletes them.
 
 ### `clud` (privileged host OS daemon)
 
 Isolates host OS mutations behind the `OsDriver` trait (`UbuntuLtsDriver`
 today; clean seam for Debian/Fedora/NixOS). Runs one-shot ceremony
 subcommands (`keygen-controller`, `apply-controller`, `join`) and a daemon
-mode with two independent ticks:
+mode. At startup the daemon applies the firewall from the verified local
+`manifest.json`, so a new version's rules take effect without a reachable
+controller. It then runs two independent ticks:
 
 - **Heartbeat reconciler (5s):** Reports hardware inventory, `k3s` health,
   `boot_id`, and `/var/run/reboot-required` to Cluster 0. Applies firewall
@@ -606,10 +611,12 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   `80`/`443` on controllers when `expose_public_ingress` is set. Established
   connections are re-checked against the current rules, so closing a port also
   cuts the clients already using it.
-- User namespaces cannot publish services. An admission policy rejects
+- User namespaces cannot claim node ports. An admission policy rejects
   `NodePort`, `LoadBalancer`, and `externalIPs` there, because each claims
   ports on every node and could take over the `ucloud-ctl` API or another
-  site's `443`.
+  site's `443`. Users can still create `Ingress` objects, which share
+  `80`/`443`. Those are private unless `expose_public_ingress` is set, which
+  makes every one of them public without further approval.
 - Users can reach each other's pods and services, much like `localhost` on a
   shared Linux server. Longhorn is the exception, because its API and UI have
   no login: a network policy limits `longhorn-system` to its own pods plus the
