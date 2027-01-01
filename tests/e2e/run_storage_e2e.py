@@ -441,6 +441,22 @@ def k3s_apply(ssh_port: int, key_path: Path, yaml_text: str) -> None:
     )
 
 
+def verify_multipath_ignores_longhorn(ssh_port: int, key_path: Path) -> None:
+    """Asserts the running `multipathd` and a fresh `multipath` scan both
+    blacklist the Longhorn block device currently attached to the node."""
+    ssh_exec(ssh_port, key_path, "systemctl is-active multipathd")
+    ssh_exec(
+        ssh_port, key_path, "grep -l VIRTUAL-DISK /sys/block/sd*/device/model"
+    )
+    daemon_cfg = ssh_exec(
+        ssh_port, key_path, "sudo multipathd show config"
+    ).stdout
+    assert "VIRTUAL-DISK" in daemon_cfg, "multipathd has no Longhorn blacklist"
+    scan = ssh_exec(ssh_port, key_path, "sudo multipath -v3 -d 2>&1").stdout
+    longhorn_lines = [ln for ln in scan.splitlines() if "VIRTUAL-DISK" in ln]
+    assert any("blacklisted" in ln for ln in longhorn_lines), longhorn_lines
+
+
 def main() -> int:
     vms: list[QemuVm] = []
     work = Path(tempfile.mkdtemp(prefix="ucloud-storage-e2e-"))
@@ -779,6 +795,9 @@ spec:
             key_path,
             "sudo k3s kubectl -n u-alice wait --for=condition=Ready pod/keeper-node1 --timeout=120s",
         )
+
+        verify_multipath_ignores_longhorn(node1.ssh_port, key_path)
+        log("VERIFIED: multipathd ignores the attached Longhorn volume")
 
         pv_name = ssh_exec(
             node1.ssh_port,

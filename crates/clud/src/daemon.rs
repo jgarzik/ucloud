@@ -74,8 +74,9 @@ struct HostStartupTasks {
 }
 
 /// Polls or spawns Longhorn OS prerequisites (`open-iscsi`, `nfs-common`,
-/// `iscsid`) completely off the heartbeat loop so slow `apt-get` runs never
-/// stall heartbeats, SSH seal enforcement, or upgrade watchdogs.
+/// `iscsid`, `multipathd` blacklist) completely off the heartbeat loop so slow
+/// `apt-get` runs never stall heartbeats, SSH seal enforcement, or upgrade
+/// watchdogs.
 async fn poll_background_storage_prereqs(
     tasks: &mut HostStartupTasks,
     retry_cooldown: Duration,

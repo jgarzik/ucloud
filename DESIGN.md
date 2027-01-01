@@ -251,6 +251,10 @@ legible at 1, 10, or 2,000 nodes:
   above kubelet's 5% `nodefs` eviction line. `clud` installs `open-iscsi`
   and `nfs-common`, enables `iscsid`, and permits Longhorn replication ports
   (`9500-9502`, `10000-32767/tcp`) strictly across cluster nodes on `wg0`.
+  It also blacklists Longhorn's iSCSI disks (`IET VIRTUAL-DISK`) in
+  `multipathd`, leaving real disks alone. Longhorn's `Multipathd` node
+  condition still reports `False`, because it only checks whether the daemon
+  is running.
 - **Storage Pools (`ucloud-etcd`):** Declarative selectors (`site`, `media`,
   `replicas`, `is_default`) reconciled 1:1 into Kubernetes `StorageClass`es
   (`ucloud` / `ucloud-<pool>`). By default, `ucloud-ctl` auto-maintains one

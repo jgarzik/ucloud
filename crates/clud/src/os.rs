@@ -25,6 +25,10 @@ pub const UCLOUD_STORAGE_DATA_PATH: &str = "/var/lib/ucloud/storage";
 /// open it.
 const WG_SYNCCONF_PATH: &str = "/etc/wireguard/.wg0.syncconf";
 
+/// `multipathd` drop-in that keeps it away from Longhorn volumes.
+const MULTIPATH_DROPIN_PATH: &str =
+    "/etc/multipath/conf.d/ucloud-longhorn.conf";
+
 /// Firewall parameters for rendering the host's deny-by-default nftables rules.
 #[derive(Debug, Clone)]
 pub struct FirewallSpec {
@@ -280,7 +284,7 @@ impl OsDriver for UbuntuLtsDriver {
         }
         run_cmd("systemctl", &["enable", "--now", "iscsid"])
             .context("enabling and starting iscsid")?;
-        Ok(())
+        exclude_longhorn_from_multipath()
     }
 
     fn collect_capabilities(&self) -> NodeCapabilities {
@@ -411,6 +415,47 @@ pub fn render_sysctl_conf() -> String {
         "net.ipv4.ip_forward = 1\n",
     )
     .to_string()
+}
+
+/// Renders the `multipathd` blacklist for Longhorn volumes.
+///
+/// `multipathd` can claim a Longhorn volume's iSCSI disk and make its mount
+/// fail as busy. Matching Longhorn's SCSI identity instead of the `^sd` names
+/// Longhorn suggests leaves real SATA, SAS, and SAN disks under `multipathd`.
+///
+/// See <https://longhorn.io/kb/troubleshooting-volume-with-multipath/>.
+pub fn render_multipath_blacklist() -> String {
+    concat!(
+        "# Managed by Ulti-cloud clud\n",
+        "blacklist {\n",
+        "    device {\n",
+        "        vendor \"^IET\"\n",
+        "        product \"^VIRTUAL-DISK\"\n",
+        "    }\n",
+        "}\n",
+    )
+    .to_string()
+}
+
+/// Installs the Longhorn blacklist and has a running `multipathd` load it.
+///
+/// Reloads even when the file is unchanged, so an earlier failed reload is
+/// repaired on retry.
+fn exclude_longhorn_from_multipath() -> Result<()> {
+    write_file_mode(
+        Path::new(MULTIPATH_DROPIN_PATH),
+        &render_multipath_blacklist(),
+        0o644,
+    )?;
+    let multipathd_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "multipathd"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if multipathd_active {
+        run_cmd("systemctl", &["reload", "multipathd"])
+            .context("reloading multipathd with the Longhorn blacklist")?;
+    }
+    Ok(())
 }
 
 /// Renders a systemd drop-in ensuring `k3s` / `k3s-agent` waits for `wg0` and
@@ -1604,6 +1649,22 @@ mod tests {
             "wg syncconf path `{WG_SYNCCONF_PATH}` is outside /etc/wireguard/ \
              and will be denied by Ubuntu /etc/apparmor.d/wg"
         );
+    }
+
+    #[test]
+    fn multipath_blacklist_matches_only_longhorn_devices() {
+        let conf = render_multipath_blacklist();
+        assert!(conf.contains("vendor \"^IET\""));
+        assert!(conf.contains("product \"^VIRTUAL-DISK\""));
+        assert!(
+            !conf.contains("devnode"),
+            "a devnode rule would also hide real SCSI disks:\n{conf}"
+        );
+
+        // `multipathd` only reads `*.conf` files from this directory.
+        let dropin = Path::new(MULTIPATH_DROPIN_PATH);
+        assert_eq!(dropin.parent(), Some(Path::new("/etc/multipath/conf.d")));
+        assert_eq!(dropin.extension(), Some("conf".as_ref()));
     }
 
     #[test]
