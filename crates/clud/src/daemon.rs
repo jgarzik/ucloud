@@ -65,6 +65,15 @@ pub struct NodeStateFile {
     pub applied_allow_breakglass_ssh: Option<bool>,
 }
 
+/// Why the firewall is being rendered from the locally persisted manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirewallTrigger {
+    /// `clud` just started, possibly as a new version with stricter rules.
+    Startup,
+    /// Periodic check that a time-boxed SSH unseal window is still honored.
+    Tick,
+}
+
 #[derive(Default)]
 struct HostStartupTasks {
     k3s_reservations_done: bool,
@@ -166,16 +175,19 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
         "clud node daemon active"
     );
 
+    let mut firewall_trigger = FirewallTrigger::Startup;
     let mut needs_startup_reconcile = true;
     let mut startup_tasks = HostStartupTasks::default();
     loop {
-        if let Err(err) = reconcile_local_ssh_policy(
+        match reconcile_local_firewall(
             &driver,
             state_dir,
             &state_path,
             &mut state,
+            firewall_trigger,
         ) {
-            warn!(error = %err, "local SSH seal check failed");
+            Ok(()) => firewall_trigger = FirewallTrigger::Tick,
+            Err(err) => warn!(error = %err, "local firewall reconcile failed"),
         }
         match heartbeat_once(
             &driver,
@@ -219,14 +231,18 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     }
 }
 
-/// Locally enforces break-glass SSH seal expiry against the persisted signed
-/// Global Manifest, ensuring time-boxed unseal windows auto-reseal on time
-/// even if `ucloud-ctl` is temporarily unreachable.
-fn reconcile_local_ssh_policy(
+/// Enforces the firewall from the persisted signed Global Manifest, without
+/// needing a reachable controller.
+///
+/// At startup this replaces rules left by an older `clud`. Afterwards it only
+/// acts when the SSH policy changes, so a time-boxed unseal window reseals on
+/// time.
+fn reconcile_local_firewall(
     driver: &dyn OsDriver,
     state_dir: &Path,
     state_path: &Path,
     state: &mut NodeStateFile,
+    trigger: FirewallTrigger,
 ) -> Result<()> {
     let manifest_path = state_dir.join("manifest.json");
     let raw = std::fs::read_to_string(&manifest_path)?;
@@ -234,7 +250,8 @@ fn reconcile_local_ssh_policy(
     let desired_ssh = manifest
         .bootstrap_cache
         .allow_breakglass_ssh_at(state.allow_breakglass_ssh, Utc::now());
-    if state.applied_allow_breakglass_ssh == Some(desired_ssh) {
+    let ssh_changed = state.applied_allow_breakglass_ssh != Some(desired_ssh);
+    if trigger == FirewallTrigger::Tick && !ssh_changed {
         return Ok(());
     }
     let (controller_wg_ips, cluster_node_wg_ips) =
@@ -248,11 +265,18 @@ fn reconcile_local_ssh_policy(
         controller_wg_ips,
         cluster_node_wg_ips,
     })?;
-    state.applied_allow_breakglass_ssh = Some(desired_ssh);
-    write_file_mode(state_path, &serde_json::to_string_pretty(state)?, 0o600)?;
+    if ssh_changed {
+        state.applied_allow_breakglass_ssh = Some(desired_ssh);
+        write_file_mode(
+            state_path,
+            &serde_json::to_string_pretty(state)?,
+            0o600,
+        )?;
+    }
     info!(
+        ?trigger,
         allow_breakglass_ssh = desired_ssh,
-        "reconciled break-glass SSH firewall state from persisted manifest"
+        "reconciled firewall from persisted manifest"
     );
     Ok(())
 }
@@ -1426,11 +1450,67 @@ mod tests {
         )
         .unwrap();
 
-        reconcile_local_ssh_policy(&driver, &tmp, &state_path, &mut state)
-            .unwrap();
+        reconcile_local_firewall(
+            &driver,
+            &tmp,
+            &state_path,
+            &mut state,
+            FirewallTrigger::Tick,
+        )
+        .unwrap();
         assert_eq!(*driver.last_ssh_allowed.lock().unwrap(), Some(false));
         assert_eq!(state.applied_allow_breakglass_ssh, Some(false));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn startup_applies_firewall_without_controller_or_ssh_change() {
+        let cfg = ClusterConfig::with_defaults("acme", "alice", "127.0.0.1");
+        let init =
+            init_organization(&cfg, Some("very-secure-passphrase")).unwrap();
+        let tmp = std::env::temp_dir()
+            .join(format!("clud-fw-startup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("manifest.json"),
+            init.manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+
+        // An upgraded `clud` finds the SSH policy already applied, so that
+        // alone must not make it keep the old version's rules.
+        let mut state = NodeStateFile {
+            node_id: init.bootstrap_bundle.node0_id.clone(),
+            hostname: "node1".into(),
+            role: NodeRole::Controller,
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
+            wireguard_prefix_len: 16,
+            wireguard_port: 51820,
+            wireguard_private_key: "PRIV".into(),
+            peer_psks: BTreeMap::new(),
+            applied_maintenance_policy: None,
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress: false,
+            allow_breakglass_ssh: true,
+            applied_allow_breakglass_ssh: Some(true),
+        };
+        let driver = CountingDriver::new(0);
+        let mut reconcile = |trigger| {
+            let state_path = tmp.join("state.json");
+            reconcile_local_firewall(
+                &driver,
+                &tmp,
+                &state_path,
+                &mut state,
+                trigger,
+            )
+            .unwrap();
+            driver.fw_calls.load(Ordering::SeqCst)
+        };
+        assert_eq!(reconcile(FirewallTrigger::Startup), 1);
+        assert_eq!(reconcile(FirewallTrigger::Tick), 1, "nothing changed");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

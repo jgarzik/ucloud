@@ -68,7 +68,9 @@ max_pods = 32
 
 Every node runs a persistent deny-by-default `nftables` ruleset
 (`ucloud-nftables.service`, `table inet ucloud`) dynamically reconciled by
-`clud` from the signed Global Manifest:
+`clud` from the signed Global Manifest. `clud` also applies it from the saved
+manifest at every start, so a new version's rules take effect even when no
+controller is reachable:
 
 | Zone / interface | Permitted inbound traffic | Notes |
 | --- | --- | --- |
