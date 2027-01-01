@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rootless 2-VM QEMU/KVM E2E proving Ulti-cloud Phase 2A storage end-to-end:
+"""Rootless 3-VM QEMU/KVM E2E proving Ulti-cloud Phase 2A storage end-to-end:
 
   1. Real `stat -f` honest root filesystem capacity + clamped OS reserve on
      Ubuntu Linux (`clu status`, `clu df`, `clu df --nodes`).
@@ -19,7 +19,9 @@
      - A fresh default PVC gets 2 healthy replicas across `node1` + `worker-1`
        inside site `us`.
      - A `ucloud-scratch` PVC gets 1 `strict-local` replica.
-  5. Node loss resilience: hard-stopping `worker-1` leaves the 2-copy volume
+  5. Longhorn has no login, so neither a tenant pod nor a connected `laptop`
+     can reach its API or UI on either node.
+  6. Node loss resilience: hard-stopping `worker-1` leaves the 2-copy volume
      readable with identical SHA-256 on surviving `node1`.
 """
 
@@ -35,6 +37,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +68,7 @@ LONGHORN_E2E_IMAGES = [
 
 NODE1_LAN_IP = "192.168.79.10"
 WORKER1_LAN_IP = "192.168.79.11"
+LAPTOP_LAN_IP = "192.168.79.20"
 RECOVERY_PASS = "e2e-recovery-passphrase"
 E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
 
@@ -441,6 +445,175 @@ def k3s_apply(ssh_port: int, key_path: Path, yaml_text: str) -> None:
     )
 
 
+def verify_multipath_ignores_longhorn(ssh_port: int, key_path: Path) -> None:
+    """Asserts the running `multipathd` and a fresh `multipath` scan both
+    blacklist the Longhorn block device currently attached to the node."""
+    ssh_exec(ssh_port, key_path, "systemctl is-active multipathd")
+    ssh_exec(
+        ssh_port, key_path, "grep -l VIRTUAL-DISK /sys/block/sd*/device/model"
+    )
+    daemon_cfg = ssh_exec(
+        ssh_port, key_path, "sudo multipathd show config"
+    ).stdout
+    assert "VIRTUAL-DISK" in daemon_cfg, "multipathd has no Longhorn blacklist"
+    scan = ssh_exec(ssh_port, key_path, "sudo multipath -v3 -d 2>&1").stdout
+    longhorn_lines = [ln for ln in scan.splitlines() if "VIRTUAL-DISK" in ln]
+    assert any("blacklisted" in ln for ln in longhorn_lines), longhorn_lines
+
+
+def connect_laptop(
+    bin_dir: Path, cfg_dir: Path, work: Path, endpoint: str, laptop: QemuVm
+) -> None:
+    """Registers `laptop` as a user workstation and brings its tunnel up."""
+    key_path = work / "e2e_ed25519"
+    conf = work / "laptop.conf"
+    run_clu(
+        bin_dir,
+        cfg_dir,
+        [
+            *("--endpoint", endpoint),
+            *("wg", "config", "--device", "laptop", "--out", str(conf)),
+        ],
+    )
+    ssh_exec(
+        laptop.ssh_port,
+        key_path,
+        "sudo tee /etc/wireguard/uc.conf >/dev/null <<'EOF'\n"
+        f"{conf.read_text(encoding='utf-8')}\nEOF\n"
+        "sudo wg-quick up uc",
+    )
+
+
+def reachable_urls(run: Callable[[str], str], urls: list[str]) -> list[str]:
+    """Returns the URLs for which `run` gets any HTTP answer."""
+    return [url for url in urls if run(url).strip()]
+
+
+def verify_longhorn_is_private(
+    node1_port: int, laptop_port: int, key_path: Path
+) -> None:
+    """Neither a tenant pod nor a user's laptop may reach Longhorn, which has
+    no login, while both still reach an ordinary tenant service."""
+
+    def kubectl(args: str) -> str:
+        return ssh_exec(
+            node1_port, key_path, f"sudo k3s kubectl {args}", check=False
+        ).stdout.strip()
+
+    k3s_apply(
+        node1_port,
+        key_path,
+        """
+apiVersion: v1
+kind: Pod
+metadata: {name: probe, namespace: u-alice, labels: {app: probe}}
+spec:
+  nodeName: node1
+  containers:
+    - name: web
+      image: busybox:1.36
+      command: [sh, -c, "mkdir /w && echo ok > /w/index.html && exec httpd -f -p 8080 -h /w"]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: probe, namespace: u-alice}
+spec:
+  selector: {app: probe}
+  ports: [{port: 80, targetPort: 8080}]
+""",
+    )
+    kubectl("-n u-alice wait --for=condition=Ready pod/probe --timeout=180s")
+
+    def cluster_ip(ns: str, name: str) -> str:
+        return kubectl(f"-n {ns} get svc {name} -o jsonpath='{{.spec.clusterIP}}'")
+
+    allowed = f"http://{cluster_ip('u-alice', 'probe')}/"
+    manager_ips = kubectl(
+        "-n longhorn-system get pods -l app=longhorn-manager "
+        "-o jsonpath='{.items[*].status.podIP}'"
+    ).split()
+    assert len(manager_ips) == 2, f"need a manager on each node: {manager_ips}"
+    longhorn = [
+        f"http://{cluster_ip('longhorn-system', 'longhorn-frontend')}/",
+        f"http://{cluster_ip('longhorn-system', 'longhorn-backend')}:9500/v1",
+        *(f"http://{ip}:9500/v1" for ip in manager_ips),
+    ]
+
+    def from_laptop(url: str) -> str:
+        return ssh_exec(
+            laptop_port,
+            key_path,
+            f"curl -s -m 4 -o /dev/null -w '%{{http_code}}' {url} | grep -v 000",
+            check=False,
+        ).stdout
+
+    def from_pod(url: str) -> str:
+        return kubectl(
+            f"-n u-alice exec probe -- sh -c 'wget -qO- -T 4 {url} | head -c 9'"
+        )
+
+    for source, run in (("laptop", from_laptop), ("tenant pod", from_pod)):
+        wait_for_condition(
+            f"{source} to reach a tenant service",
+            lambda run=run: reachable_urls(run, [allowed]),
+            timeout=60.0,
+        )
+        leaks = reachable_urls(run, longhorn)
+        assert not leaks, f"{source} reached Longhorn: {leaks}"
+
+
+def verify_shared_volume_mounts_on_both_nodes(
+    node1_port: int, key_path: Path
+) -> None:
+    """Nodes mount shared volumes over NFS from a pod in `longhorn-system`, so
+    the policy that closes that namespace must still let every node in."""
+    pods = "".join(
+        f"""
+---
+apiVersion: v1
+kind: Pod
+metadata: {{name: shared-{node}, namespace: u-alice}}
+spec:
+  nodeSelector: {{kubernetes.io/hostname: {node}}}
+  volumes: [{{name: data, persistentVolumeClaim: {{claimName: shared}}}}]
+  containers:
+    - name: c
+      image: busybox:1.36
+      command: [sh, -c, "echo ok > /data/{node} && exec sleep 3600"]
+      volumeMounts: [{{name: data, mountPath: /data}}]
+"""
+        for node in ("node1", "worker-1")
+    )
+    k3s_apply(
+        node1_port,
+        key_path,
+        f"""
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {{name: shared, namespace: u-alice}}
+spec:
+  accessModes: [ReadWriteMany]
+  resources: {{requests: {{storage: 128Mi}}}}
+{pods}""",
+    )
+    kubectl = "sudo k3s kubectl -n u-alice"
+    ssh_exec(
+        node1_port,
+        key_path,
+        f"{kubectl} wait --for=condition=Ready pod/shared-node1 "
+        "pod/shared-worker-1 --timeout=300s",
+    )
+    seen = ssh_exec(
+        node1_port, key_path, f"{kubectl} exec shared-worker-1 -- ls /data"
+    ).stdout.split()
+    assert {"node1", "worker-1"} <= set(seen), seen
+    ssh_exec(
+        node1_port,
+        key_path,
+        f"{kubectl} delete pod/shared-node1 pod/shared-worker-1 pvc/shared",
+    )
+
+
 def main() -> int:
     vms: list[QemuVm] = []
     work = Path(tempfile.mkdtemp(prefix="ucloud-storage-e2e-"))
@@ -528,7 +701,25 @@ def main() -> int:
             "11",
             ram_mb=4096,
         )
-        vms.extend([node1, worker1])
+        pubkey = pubkey_path.read_text(encoding="utf-8")
+        laptop_user_data = (
+            f"#cloud-config\nssh_authorized_keys:\n  - {pubkey}"
+            "package_update: true\npackages: [wireguard-tools]\n"
+        )
+        laptop = QemuVm(
+            "laptop",
+            base_img,
+            work,
+            make_seed_iso(
+                work, "laptop", LAPTOP_LAN_IP, "20", laptop_user_data
+            ),
+            find_free_port(),
+            find_free_port(),
+            mcast_port,
+            "20",
+            ram_mb=1024,
+        )
+        vms.extend([node1, worker1, laptop])
 
         wait_for_stage1_ready("node1", node1.ssh_port, key_path)
         wait_for_stage1_ready("worker-1", worker1.ssh_port, key_path)
@@ -779,6 +970,27 @@ spec:
             key_path,
             "sudo k3s kubectl -n u-alice wait --for=condition=Ready pod/keeper-node1 --timeout=120s",
         )
+
+        verify_multipath_ignores_longhorn(node1.ssh_port, key_path)
+        log("VERIFIED: multipathd ignores the attached Longhorn volume")
+
+        connect_laptop(bin_dir, cfg_dir, work, endpoint, laptop)
+        wait_for_condition(
+            "a Longhorn manager on worker-1",
+            lambda: ssh_exec(
+                node1.ssh_port,
+                key_path,
+                "sudo k3s kubectl -n longhorn-system get ds longhorn-manager "
+                "-o jsonpath='{.status.numberReady}'",
+            ).stdout.strip()
+            == "2",
+            timeout=300.0,
+        )
+        verify_longhorn_is_private(node1.ssh_port, laptop.ssh_port, key_path)
+        log("VERIFIED: tenant pods and laptops cannot reach Longhorn")
+
+        verify_shared_volume_mounts_on_both_nodes(node1.ssh_port, key_path)
+        log("VERIFIED: a shared volume still mounts on both nodes")
 
         pv_name = ssh_exec(
             node1.ssh_port,

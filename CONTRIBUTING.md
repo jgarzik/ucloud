@@ -54,6 +54,7 @@ nice python3 tests/e2e/run_promote_e2e.py
 nice python3 tests/e2e/run_upgrade_e2e.py
 nice python3 tests/e2e/run_hardware_quota_e2e.py
 nice python3 tests/e2e/run_storage_e2e.py
+nice python3 tests/e2e/run_ingress_e2e.py
 ```
 
 - `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
@@ -77,7 +78,12 @@ nice python3 tests/e2e/run_storage_e2e.py
 - `run_storage_e2e.py`: proves live Longhorn V1 deployment via k3s
   `HelmChart`, honest `stat -f` capacity + `clu df`, 1-node 1-copy PVC ->
   2nd node auto-promotion to 2 replicas, site-confined 2-copy replication,
-  and volume survival across node loss.
+  Longhorn access blocked for user pods and workstations, and volume survival
+  across node loss.
+- `run_ingress_e2e.py`: scans every TCP port from a non-member VM on the same
+  LAN and proves services, pod IPs, and ClusterIPs stay private, that users
+  cannot publish services, and that `expose_public_ingress` opens only
+  `80`/`443` and cuts open connections when turned off.
 
 ## Workspace structure
 

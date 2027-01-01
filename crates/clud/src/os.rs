@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -24,6 +24,16 @@ pub const UCLOUD_STORAGE_DATA_PATH: &str = "/var/lib/ucloud/storage";
 /// `/etc/apparmor.d/wg` (`file rw @{etc_rw}/wireguard/{,**}`) permits `wg` to
 /// open it.
 const WG_SYNCCONF_PATH: &str = "/etc/wireguard/.wg0.syncconf";
+
+/// Saved firewall ruleset that `ucloud-nftables.service` loads at boot.
+const NFT_RULES_PATH: &str = "/etc/nftables.d/ucloud.nft";
+
+/// Bridge that the `k3s` CNI creates for local pods.
+const CNI_BRIDGE: &str = "cni0";
+
+/// `multipathd` drop-in that keeps it away from Longhorn volumes.
+const MULTIPATH_DROPIN_PATH: &str =
+    "/etc/multipath/conf.d/ucloud-longhorn.conf";
 
 /// Firewall parameters for rendering the host's deny-by-default nftables rules.
 #[derive(Debug, Clone)]
@@ -125,14 +135,11 @@ impl OsDriver for UbuntuLtsDriver {
     }
 
     fn apply_firewall(&self, spec: &FirewallSpec) -> Result<()> {
-        let rules = render_nftables_rules(spec);
-        std::fs::create_dir_all("/etc/nftables.d")?;
-        write_file_mode(
-            Path::new("/etc/nftables.d/ucloud.nft"),
-            &rules,
-            0o644,
+        install_nft_rules(
+            Path::new(NFT_RULES_PATH),
+            &render_nftables_rules(spec),
+            load_nft_rules,
         )?;
-        run_cmd("nft", &["-f", "/etc/nftables.d/ucloud.nft"])?;
         // Disable stock nftables.service so Ubuntu's `/etc/nftables.conf`
         // (`flush ruleset`) never wipes `table inet ucloud` or k3s chains on
         // reboot, and install our own pre-network persistence unit.
@@ -280,7 +287,7 @@ impl OsDriver for UbuntuLtsDriver {
         }
         run_cmd("systemctl", &["enable", "--now", "iscsid"])
             .context("enabling and starting iscsid")?;
-        Ok(())
+        exclude_longhorn_from_multipath()
     }
 
     fn collect_capabilities(&self) -> NodeCapabilities {
@@ -383,6 +390,60 @@ pub fn render_unattended_upgrades_cfg(_policy: &MaintenancePolicy) -> String {
     .to_string()
 }
 
+/// Loads `rules` into the kernel, then saves them as the boot ruleset.
+///
+/// A ruleset the kernel rejects never replaces the saved one, because a node
+/// that boots with a broken file has no firewall at all.
+///
+/// The rules reach `load` directly, not through a shared temporary file,
+/// because `clud join` and the `clud` service may both do this at once.
+fn install_nft_rules(
+    saved: &Path,
+    rules: &str,
+    load: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    load(rules)?;
+    write_file_mode(saved, rules, 0o644)
+}
+
+/// Loads `rules` into the kernel as one transaction.
+fn load_nft_rules(rules: &str) -> Result<()> {
+    let mut nft = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning `nft -f -`")?;
+    // Dropping stdin after the write is what tells `nft` the input is complete.
+    let written = nft
+        .stdin
+        .take()
+        .context("opening stdin of `nft -f -`")?
+        .write_all(rules.as_bytes());
+    let out = nft.wait_with_output().context("waiting for `nft -f -`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("`nft -f -` rejected the firewall rules: {stderr}");
+    }
+    written.context("writing rules to `nft -f -`")
+}
+
+/// Lists bridges under `sys_class_net` other than the pod bridge, sorted.
+pub fn foreign_bridges(sys_class_net: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(sys_class_net) else {
+        return Vec::new();
+    };
+    let mut bridges: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().join("bridge").is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name != CNI_BRIDGE)
+        .collect();
+    bridges.sort();
+    bridges
+}
+
 /// Renders the persistent systemd unit that loads `/etc/nftables.d/ucloud.nft`
 /// before networking comes up on every boot.
 pub fn render_nftables_service_unit() -> String {
@@ -411,6 +472,47 @@ pub fn render_sysctl_conf() -> String {
         "net.ipv4.ip_forward = 1\n",
     )
     .to_string()
+}
+
+/// Renders the `multipathd` blacklist for Longhorn volumes.
+///
+/// `multipathd` can claim a Longhorn volume's iSCSI disk and make its mount
+/// fail as busy. Matching Longhorn's SCSI identity instead of the `^sd` names
+/// Longhorn suggests leaves real SATA, SAS, and SAN disks under `multipathd`.
+///
+/// See <https://longhorn.io/kb/troubleshooting-volume-with-multipath/>.
+pub fn render_multipath_blacklist() -> String {
+    concat!(
+        "# Managed by Ulti-cloud clud\n",
+        "blacklist {\n",
+        "    device {\n",
+        "        vendor \"^IET\"\n",
+        "        product \"^VIRTUAL-DISK\"\n",
+        "    }\n",
+        "}\n",
+    )
+    .to_string()
+}
+
+/// Installs the Longhorn blacklist and has a running `multipathd` load it.
+///
+/// Reloads even when the file is unchanged, so an earlier failed reload is
+/// repaired on retry.
+fn exclude_longhorn_from_multipath() -> Result<()> {
+    write_file_mode(
+        Path::new(MULTIPATH_DROPIN_PATH),
+        &render_multipath_blacklist(),
+        0o644,
+    )?;
+    let multipathd_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "multipathd"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if multipathd_active {
+        run_cmd("systemctl", &["reload", "multipathd"])
+            .context("reloading multipathd with the Longhorn blacklist")?;
+    }
+    Ok(())
 }
 
 /// Renders a systemd drop-in ensuring `k3s` / `k3s-agent` waits for `wg0` and
@@ -463,13 +565,15 @@ fn format_port_set(ports: &[u16]) -> String {
 /// - On `wg0`, `ucloud-etcd` (2479/2480) and `k3s` etcd (2379/2380) are
 ///   restricted strictly to controller WireGuard IPs; kubelet (10250) and
 ///   Flannel VXLAN (8472/udp) are restricted strictly to cluster nodes.
-/// - Workstation `wg0` peers can reach only `k3s` (6443), `ucloud-ctl`,
-///   internal ingress (80/443), and ping.
+/// - On the host itself, workstation `wg0` peers can reach only `k3s` (6443),
+///   `ucloud-ctl`, internal ingress (80/443), and ping.
 /// - Pods (`cni0`, `flannel.1`) can reach host DNS (53), `k3s` (6443),
 ///   ACME (`api_port`), ingress (80/443), and authenticated kubelet (10250,
 ///   enforcing `--anonymous-auth=false` + webhook RBAC so `metrics-server` and
 ///   in-cluster monitoring can scrape metrics), while remaining blocked from
 ///   host SSH, etcd, and IPv4/IPv6 cloud IMDS.
+/// - Nothing arriving on a public/LAN NIC is forwarded, except public ingress
+///   when enabled (see [`render_forwarding_chains`]).
 pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
     let wg_general_ports = format_port_set(&[80, 443, 6443, spec.api_port]);
     let pod_tcp_ports =
@@ -526,16 +630,55 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
          {ingress_rule}\
          {ssh_rule}\
              }}\n\
-             chain forward {{\n\
-                 type filter hook forward priority 0; policy accept;\n\
-                 iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
-                 iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
-             }}\n\
+         {forwarding_chains}\
              chain output {{\n\
                  type filter hook output priority 0; policy accept;\n\
              }}\n\
          }}\n",
         wg_port = spec.wireguard_port,
+        forwarding_chains = render_forwarding_chains(spec.expose_public_ingress),
+    )
+}
+
+/// Renders the chains that stop a node from forwarding outside traffic.
+///
+/// `k3s` rewrites `NodePort` and `LoadBalancer` traffic to pod addresses before
+/// the input chain runs, so only the forward chain can keep those ports
+/// private. Forwarding starts only from cluster interfaces.
+///
+/// Only the reply direction of an established connection is accepted as such.
+/// Inbound packets must pass the current rules every time, so tightening the
+/// policy also cuts connections that were opened under the old one.
+///
+/// Workstations may reach pods, but not the Longhorn ports that its network
+/// policy opens to nodes: `k3s` rewrites a workstation's source address to a
+/// node's, so that policy cannot tell them apart. Nodes reach pods through
+/// `flannel.1`, never directly through `wg0`.
+///
+/// The prerouting chain runs before that rewrite. It drops outside packets not
+/// addressed to this node, so a LAN neighbor cannot route to pod or service
+/// IPs, even on a port that public ingress opens.
+fn render_forwarding_chains(expose_public_ingress: bool) -> String {
+    let ingress_rule = if expose_public_ingress {
+        "        meta l4proto tcp ct status dnat ct original proto-dst { 80, 443 } accept\n"
+    } else {
+        ""
+    };
+    format!(
+        "    chain prerouting {{\n\
+         \x20       type filter hook prerouting priority raw; policy accept;\n\
+         \x20       iifname != {{ \"lo\", \"wg0\", \"cni0\", \"flannel.1\" }} fib daddr type unicast drop\n\
+         \x20   }}\n\
+         \x20   chain forward {{\n\
+         \x20       type filter hook forward priority 0; policy drop;\n\
+         \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
+         \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
+         \x20       iifname \"wg0\" tcp dport {{ 2049, 9501, 9502 }} drop\n\
+         \x20       ct state related accept\n\
+         \x20       ct state established ct direction reply accept\n\
+         \x20       iifname {{ \"wg0\", \"cni0\", \"flannel.1\" }} accept\n\
+         {ingress_rule}\
+         \x20   }}\n"
     )
 }
 
@@ -1246,7 +1389,6 @@ fn run_cmd_with_env_timeout(
     timeout: std::time::Duration,
 ) -> Result<String> {
     use std::io::Read as _;
-    use std::process::Stdio;
 
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -1316,7 +1458,6 @@ fn run_cmd_with_timeout(
     timeout: std::time::Duration,
 ) -> Option<String> {
     use std::io::Read as _;
-    use std::process::Stdio;
 
     let mut child = Command::new(bin)
         .args(args)
@@ -1552,6 +1693,92 @@ mod tests {
     }
 
     #[test]
+    fn forwarding_from_outside_is_denied_unless_ingress_is_public() {
+        let private = render_forwarding_chains(false);
+        assert!(private.contains("hook forward priority 0; policy drop;"));
+        assert!(private.contains("fib daddr type unicast drop"));
+        assert!(
+            !private.contains("proto-dst"),
+            "private ingress must not forward 80/443:\n{private}"
+        );
+
+        let public = render_forwarding_chains(true);
+        assert!(public.contains("hook forward priority 0; policy drop;"));
+        assert!(public.contains("fib daddr type unicast drop"));
+        assert!(
+            public.contains(
+                "ct status dnat ct original proto-dst { 80, 443 } accept"
+            ),
+            "public ingress must forward 80/443:\n{public}"
+        );
+    }
+
+    #[test]
+    fn open_connections_must_pass_the_current_forwarding_rules() {
+        let chains = render_forwarding_chains(true);
+        assert!(
+            chains.contains("ct state established ct direction reply accept"),
+            "{chains}"
+        );
+        assert!(!chains.contains("established,related accept"), "{chains}");
+    }
+
+    #[test]
+    fn rejected_firewall_rules_never_replace_the_saved_ones() {
+        let dir = std::env::temp_dir()
+            .join(format!("clud-nft-save-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("ucloud.nft");
+        install_nft_rules(&saved, "good", |_| Ok(())).unwrap();
+        let rejected =
+            install_nft_rules(&saved, "bad", |_| bail!("syntax error"));
+
+        assert!(rejected.is_err());
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "good");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_firewall_installs_do_not_break_each_other() {
+        // While a node joins, `clud join` and the new `clud` service both
+        // install the firewall.
+        let dir = std::env::temp_dir()
+            .join(format!("clud-nft-race-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("ucloud.nft");
+
+        let outer = install_nft_rules(&saved, "join", |_| {
+            install_nft_rules(&saved, "service", |_| Ok(()))
+        });
+
+        assert!(outer.is_ok(), "{outer:?}");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "join");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_bridges_lists_only_unmanaged_bridges() {
+        let net = std::env::temp_dir()
+            .join(format!("clud-bridge-test-{}", std::process::id()));
+        for dir in ["cni0/bridge", "docker0/bridge", "br-lab/bridge", "eth0"] {
+            std::fs::create_dir_all(net.join(dir)).unwrap();
+        }
+        assert_eq!(foreign_bridges(&net), ["br-lab", "docker0"]);
+        let absent = foreign_bridges(&net.join("absent"));
+        assert_eq!(absent, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&net);
+    }
+
+    #[test]
+    fn imds_drop_precedes_pod_forwarding_accept() {
+        let chains = render_forwarding_chains(false);
+        let imds = chains.find("169.254.169.254 drop");
+        let accept = chains.find("\"flannel.1\" } accept");
+        assert!(imds.is_some() && accept.is_some(), "{chains}");
+        assert!(imds < accept, "pods must not reach cloud IMDS:\n{chains}");
+    }
+
+    #[test]
     fn host_os_configs_persist_across_reboot_and_disable_unilateral_reboots() {
         let policy = MaintenancePolicy {
             auto_reboot: true,
@@ -1604,6 +1831,22 @@ mod tests {
             "wg syncconf path `{WG_SYNCCONF_PATH}` is outside /etc/wireguard/ \
              and will be denied by Ubuntu /etc/apparmor.d/wg"
         );
+    }
+
+    #[test]
+    fn multipath_blacklist_matches_only_longhorn_devices() {
+        let conf = render_multipath_blacklist();
+        assert!(conf.contains("vendor \"^IET\""));
+        assert!(conf.contains("product \"^VIRTUAL-DISK\""));
+        assert!(
+            !conf.contains("devnode"),
+            "a devnode rule would also hide real SCSI disks:\n{conf}"
+        );
+
+        // `multipathd` only reads `*.conf` files from this directory.
+        let dropin = Path::new(MULTIPATH_DROPIN_PATH);
+        assert_eq!(dropin.parent(), Some(Path::new("/etc/multipath/conf.d")));
+        assert_eq!(dropin.extension(), Some("conf".as_ref()));
     }
 
     #[test]

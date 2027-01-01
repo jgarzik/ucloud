@@ -68,14 +68,16 @@ max_pods = 32
 
 Every node runs a persistent deny-by-default `nftables` ruleset
 (`ucloud-nftables.service`, `table inet ucloud`) dynamically reconciled by
-`clud` from the signed Global Manifest:
+`clud` from the signed Global Manifest. `clud` also applies it from the saved
+manifest at every start, so a new version's rules take effect even when no
+controller is reachable:
 
 | Zone / interface | Permitted inbound traffic | Notes |
 | --- | --- | --- |
-| Public / LAN | `51820/udp` (WireGuard), optional `8443/tcp` (`ucloud-ctl`), optional `80`/`443/tcp` ingress, optional rate-limited `22/tcp` | `22/tcp` dropped cluster-wide when SSH is sealed |
+| Public / LAN | `51820/udp` (WireGuard), optional `8443/tcp` (`ucloud-ctl`), optional `80`/`443/tcp` ingress (controllers, `expose_public_ingress`), optional rate-limited `22/tcp` | `NodePort` and `LoadBalancer` services are never reachable here; `22/tcp` dropped cluster-wide when SSH is sealed |
 | Controller `wg0` | `2479`/`2480/tcp` (`ucloud-etcd`), `2379`/`2380/tcp` (`k3s` etcd) | Restricted to controller `wg0` IPs; Raft peers enforce `--peer-cert-allowed-cn=ucloud-etcd-peer` |
 | Cluster-node `wg0` | `10250/tcp` (kubelet), `8472/udp` (Flannel VXLAN), `9500-9502`/`10000-32767/tcp` (Longhorn) | Restricted to registered cluster node `wg0` IPs |
-| Workstation `wg0` | `6443/tcp` (`k3s` API), `8443/tcp` (`ucloud-ctl`), `80`/`443/tcp`, ICMP ping | `/acme/*` rejected `403` for workstations |
+| Workstation `wg0` | `6443/tcp` (`k3s` API), `8443/tcp` (`ucloud-ctl`), `80`/`443/tcp`, ICMP ping; forwarded traffic to pods and to services of any type | `/acme/*` rejected `403` for workstations; Longhorn is closed to workstations and to pods outside `longhorn-system` |
 | Pods (`cni0`, `flannel.1`) | `53` (DNS), `6443`, `8443`, `80`/`443`, authenticated `10250/tcp` (kubelet for `metrics-server`) | Host SSH, etcd, and IPv4/IPv6 IMDS (`169.254.169.254`, `fd00:ec2::254`) dropped |
 
 ## CLI command summary

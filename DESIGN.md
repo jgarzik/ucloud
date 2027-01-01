@@ -251,6 +251,10 @@ legible at 1, 10, or 2,000 nodes:
   above kubelet's 5% `nodefs` eviction line. `clud` installs `open-iscsi`
   and `nfs-common`, enables `iscsid`, and permits Longhorn replication ports
   (`9500-9502`, `10000-32767/tcp`) strictly across cluster nodes on `wg0`.
+  It also blacklists Longhorn's iSCSI disks (`IET VIRTUAL-DISK`) in
+  `multipathd`, leaving real disks alone. Longhorn's `Multipathd` node
+  condition still reports `False`, because it only checks whether the daemon
+  is running.
 - **Storage Pools (`ucloud-etcd`):** Declarative selectors (`site`, `media`,
   `replicas`, `is_default`) reconciled 1:1 into Kubernetes `StorageClass`es
   (`ucloud` / `ucloud-<pool>`). By default, `ucloud-ctl` auto-maintains one
@@ -590,6 +594,22 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   allows authenticated kubelet (`10250`) from cluster nodes and pods (for
   `metrics-server`); and drops pod traffic to IPv4/IPv6 cloud IMDS
   (`169.254.169.254/32`, `fd00:ec2::254/128`).
+- Nodes forward only traffic that arrives on `wg0` or a pod interface. `k3s`
+  redirects `NodePort` and `LoadBalancer` traffic around the input chain, so
+  this default-deny forward policy is what keeps services off public NICs and
+  stops LAN neighbors from routing to pod or service IPs. The one exception is
+  `80`/`443` on controllers when `expose_public_ingress` is set. Established
+  connections are re-checked against the current rules, so closing a port also
+  cuts the clients already using it.
+- User namespaces cannot publish services. An admission policy rejects
+  `NodePort`, `LoadBalancer`, and `externalIPs` there, because each claims
+  ports on every node and could take over the `ucloud-ctl` API or another
+  site's `443`.
+- Users can reach each other's pods and services, much like `localhost` on a
+  shared Linux server. Longhorn is the exception, because its API and UI have
+  no login: a network policy limits `longhorn-system` to its own pods plus the
+  webhook and NFS ports that nodes need, and `clud` blocks those ports for
+  workstations.
 - Single-use enrollment, recovery, and node-join tokens are stored
   exclusively as SHA-384 digests and consumed atomically via etcd CAS.
 - Delegated principals (including AI agents) cannot amplify authority, hold

@@ -17,6 +17,7 @@ on:
           - run_upgrade_e2e.py
           - run_hardware_quota_e2e.py
           - run_storage_e2e.py
+          - run_ingress_e2e.py
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,7 +31,7 @@ jobs:
       matrix:
         suite: >-
           ${{ fromJSON(inputs.suite == 'all'
-            && '["run_kvm_e2e.py","run_workstation_e2e.py","run_reboot_e2e.py","run_promote_e2e.py","run_upgrade_e2e.py","run_hardware_quota_e2e.py","run_storage_e2e.py"]'
+            && '["run_kvm_e2e.py","run_workstation_e2e.py","run_reboot_e2e.py","run_promote_e2e.py","run_upgrade_e2e.py","run_hardware_quota_e2e.py","run_storage_e2e.py","run_ingress_e2e.py"]'
             || format('["{0}"]', inputs.suite)) }}
     steps:
       - uses: actions/checkout@v4
