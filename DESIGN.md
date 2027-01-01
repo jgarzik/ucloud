@@ -598,7 +598,9 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   redirects `NodePort` and `LoadBalancer` traffic around the input chain, so
   this default-deny forward policy is what keeps services off public NICs and
   stops LAN neighbors from routing to pod or service IPs. The one exception is
-  `80`/`443` on controllers when `expose_public_ingress` is set.
+  `80`/`443` on controllers when `expose_public_ingress` is set. Established
+  connections are re-checked against the current rules, so closing a port also
+  cuts the clients already using it.
 - Single-use enrollment, recovery, and node-join tokens are stored
   exclusively as SHA-384 digests and consumed atomically via etcd CAS.
 - Delegated principals (including AI agents) cannot amplify authority, hold

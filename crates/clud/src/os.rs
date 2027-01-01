@@ -25,6 +25,12 @@ pub const UCLOUD_STORAGE_DATA_PATH: &str = "/var/lib/ucloud/storage";
 /// open it.
 const WG_SYNCCONF_PATH: &str = "/etc/wireguard/.wg0.syncconf";
 
+/// Saved firewall ruleset that `ucloud-nftables.service` loads at boot.
+const NFT_RULES_PATH: &str = "/etc/nftables.d/ucloud.nft";
+
+/// Bridge that the `k3s` CNI creates for local pods.
+const CNI_BRIDGE: &str = "cni0";
+
 /// `multipathd` drop-in that keeps it away from Longhorn volumes.
 const MULTIPATH_DROPIN_PATH: &str =
     "/etc/multipath/conf.d/ucloud-longhorn.conf";
@@ -129,14 +135,11 @@ impl OsDriver for UbuntuLtsDriver {
     }
 
     fn apply_firewall(&self, spec: &FirewallSpec) -> Result<()> {
-        let rules = render_nftables_rules(spec);
-        std::fs::create_dir_all("/etc/nftables.d")?;
-        write_file_mode(
-            Path::new("/etc/nftables.d/ucloud.nft"),
-            &rules,
-            0o644,
+        install_nft_rules(
+            Path::new(NFT_RULES_PATH),
+            &render_nftables_rules(spec),
+            |path| run_cmd("nft", &["-f", path]).map(drop),
         )?;
-        run_cmd("nft", &["-f", "/etc/nftables.d/ucloud.nft"])?;
         // Disable stock nftables.service so Ubuntu's `/etc/nftables.conf`
         // (`flush ruleset`) never wipes `table inet ucloud` or k3s chains on
         // reboot, and install our own pre-network persistence unit.
@@ -387,6 +390,43 @@ pub fn render_unattended_upgrades_cfg(_policy: &MaintenancePolicy) -> String {
     .to_string()
 }
 
+/// Loads `rules` into the kernel, then saves them as the boot ruleset.
+///
+/// A ruleset the kernel rejects never replaces the saved one, because a node
+/// that boots with a broken file has no firewall at all.
+fn install_nft_rules(
+    saved: &Path,
+    rules: &str,
+    load: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let candidate = saved.with_extension("nft.new");
+    write_file_mode(&candidate, rules, 0o644)?;
+    let candidate_arg = candidate
+        .to_str()
+        .context("firewall ruleset path is not UTF-8")?;
+    if let Err(err) = load(candidate_arg) {
+        let _ = std::fs::remove_file(&candidate);
+        return Err(err);
+    }
+    std::fs::rename(&candidate, saved)
+        .with_context(|| format!("saving {}", saved.display()))
+}
+
+/// Lists bridges under `sys_class_net` other than the pod bridge, sorted.
+pub fn foreign_bridges(sys_class_net: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(sys_class_net) else {
+        return Vec::new();
+    };
+    let mut bridges: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().join("bridge").is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name != CNI_BRIDGE)
+        .collect();
+    bridges.sort();
+    bridges
+}
+
 /// Renders the persistent systemd unit that loads `/etc/nftables.d/ucloud.nft`
 /// before networking comes up on every boot.
 pub fn render_nftables_service_unit() -> String {
@@ -508,8 +548,8 @@ fn format_port_set(ports: &[u16]) -> String {
 /// - On `wg0`, `ucloud-etcd` (2479/2480) and `k3s` etcd (2379/2380) are
 ///   restricted strictly to controller WireGuard IPs; kubelet (10250) and
 ///   Flannel VXLAN (8472/udp) are restricted strictly to cluster nodes.
-/// - Workstation `wg0` peers can reach only `k3s` (6443), `ucloud-ctl`,
-///   internal ingress (80/443), and ping.
+/// - On the host itself, workstation `wg0` peers can reach only `k3s` (6443),
+///   `ucloud-ctl`, internal ingress (80/443), and ping.
 /// - Pods (`cni0`, `flannel.1`) can reach host DNS (53), `k3s` (6443),
 ///   ACME (`api_port`), ingress (80/443), and authenticated kubelet (10250,
 ///   enforcing `--anonymous-auth=false` + webhook RBAC so `metrics-server` and
@@ -587,8 +627,11 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
 ///
 /// `k3s` rewrites `NodePort` and `LoadBalancer` traffic to pod addresses before
 /// the input chain runs, so only the forward chain can keep those ports
-/// private. Forwarding starts only from cluster interfaces; replies to pods'
-/// outbound connections match `established`.
+/// private. Forwarding starts only from cluster interfaces.
+///
+/// Only the reply direction of an established connection is accepted as such.
+/// Inbound packets must pass the current rules every time, so tightening the
+/// policy also cuts connections that were opened under the old one.
 ///
 /// The prerouting chain runs before that rewrite. It drops outside packets not
 /// addressed to this node, so a LAN neighbor cannot route to pod or service
@@ -608,7 +651,8 @@ fn render_forwarding_chains(expose_public_ingress: bool) -> String {
          \x20       type filter hook forward priority 0; policy drop;\n\
          \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip daddr 169.254.169.254 drop\n\
          \x20       iifname {{ \"cni0\", \"flannel.1\" }} ip6 daddr fd00:ec2::254 drop\n\
-         \x20       ct state established,related accept\n\
+         \x20       ct state related accept\n\
+         \x20       ct state established ct direction reply accept\n\
          \x20       iifname {{ \"wg0\", \"cni0\", \"flannel.1\" }} accept\n\
          {ingress_rule}\
          \x20   }}\n"
@@ -1646,6 +1690,58 @@ mod tests {
             ),
             "public ingress must forward 80/443:\n{public}"
         );
+    }
+
+    #[test]
+    fn open_connections_must_pass_the_current_forwarding_rules() {
+        let chains = render_forwarding_chains(true);
+        assert!(
+            chains.contains("ct state established ct direction reply accept"),
+            "{chains}"
+        );
+        assert!(!chains.contains("established,related accept"), "{chains}");
+    }
+
+    #[test]
+    fn rejected_firewall_rules_never_replace_the_saved_ones() {
+        let dir = std::env::temp_dir()
+            .join(format!("clud-nft-save-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("ucloud.nft");
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+
+        install_nft_rules(&saved, "good", |path| {
+            assert_eq!(std::fs::read_to_string(path)?, "good");
+            Ok(())
+        })
+        .unwrap();
+        let rejected =
+            install_nft_rules(&saved, "bad", |_| bail!("syntax error"));
+
+        assert!(rejected.is_err());
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "good");
+        assert_eq!(names(), ["ucloud.nft"], "candidate must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_bridges_lists_only_unmanaged_bridges() {
+        let net = std::env::temp_dir()
+            .join(format!("clud-bridge-test-{}", std::process::id()));
+        for dir in ["cni0/bridge", "docker0/bridge", "br-lab/bridge", "eth0"] {
+            std::fs::create_dir_all(net.join(dir)).unwrap();
+        }
+        assert_eq!(foreign_bridges(&net), ["br-lab", "docker0"]);
+        let absent = foreign_bridges(&net.join("absent"));
+        assert_eq!(absent, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&net);
     }
 
     #[test]

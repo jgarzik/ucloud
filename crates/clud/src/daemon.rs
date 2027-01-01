@@ -24,8 +24,8 @@ use crate::distro_driver::{
     has_pending_distro_reboot, post_distro_phase_result,
 };
 use crate::os::{
-    firewall_peer_sets, run_cmd, write_file_mode, FirewallSpec, OsDriver,
-    UbuntuLtsDriver,
+    firewall_peer_sets, foreign_bridges, run_cmd, write_file_mode,
+    FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
 use crate::upgrade::{
     clear_pending_upgrade, clear_rollback_report, execute_upgrade_directive,
@@ -175,6 +175,8 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
         "clud node daemon active"
     );
 
+    warn_about_foreign_bridges(Path::new("/sys/class/net"));
+
     let mut firewall_trigger = FirewallTrigger::Startup;
     let mut needs_startup_reconcile = true;
     let mut startup_tasks = HostStartupTasks::default();
@@ -228,6 +230,21 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             }
         }
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    }
+}
+
+/// Logs bridges that `clud` does not manage, such as Docker's or libvirt's.
+///
+/// The firewall forwards only cluster interfaces, so guests behind any other
+/// bridge lose their network. The log line makes that cause easy to find.
+fn warn_about_foreign_bridges(sys_class_net: &Path) {
+    let bridges = foreign_bridges(sys_class_net);
+    if !bridges.is_empty() {
+        warn!(
+            bridges = bridges.join(", "),
+            "this node has bridges outside the cluster; the firewall blocks \
+             their forwarded traffic"
+        );
     }
 }
 
