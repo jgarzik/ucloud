@@ -397,7 +397,6 @@ def main() -> int:
         cluster.boot()
         deb = build_deb(bin_dir, debs, OLD_VERSION)
         cluster.install(deb, {"worker-2": ["--until", utc_date(60)]})
-        verify_date_set_while_adding(cluster)
         log("waiting for Longhorn on all three nodes")
         wait_until(
             "Longhorn on 3 nodes",
@@ -405,6 +404,7 @@ def main() -> int:
             timeout=900,
         )
 
+        verify_date_set_while_adding(cluster)
         start_keeper(cluster)
         host_storage_controllers_on_worker_1(cluster)
         verify_local_volume_prevents_draining(cluster)
