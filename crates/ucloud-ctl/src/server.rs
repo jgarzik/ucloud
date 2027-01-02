@@ -3625,7 +3625,7 @@ async fn revoke_node(
     authorize(&caller, &Action::ManageNodes)?;
 
     let key = format!("/ucloud/nodes/{node_id}");
-    let mut node: NodeRecord = get_json(state.store(), &key)
+    let node: NodeRecord = get_json(state.store(), &key)
         .await?
         .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
     if node.role == NodeRole::Controller {
@@ -3635,8 +3635,25 @@ async fn revoke_node(
              ceremony (`clu sudo -- clu node revoke {node_id}`)"
         )));
     }
-    node.state = NodeState::Revoked;
-    put_json(state.store(), &key, &node).await?;
+    retire_worker(&state, &node.node_id).await?;
+    Ok(Json(RevokeResponse {
+        revoked: true,
+        target: node_id,
+    }))
+}
+
+/// Takes a worker out of the cluster: revokes its keys and certificates and
+/// deletes it from Kubernetes.
+///
+/// Returns `false` if it was already revoked. Only the caller that revokes it
+/// cleans up, because its address may belong to another node soon after.
+pub(crate) async fn retire_worker(
+    state: &AppState,
+    node_id: &NodeId,
+) -> Result<bool, CtlError> {
+    let Some(node) = mark_worker_revoked(state, node_id).await? else {
+        return Ok(false);
+    };
     let _ = state
         .store()
         .delete(&format!("/ucloud/node-status/{node_id}"))
@@ -3644,17 +3661,38 @@ async fn revoke_node(
     let _ = state.store().delete(&lock_key(&node.node_id)).await;
     let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
     let _ = state.release_wireguard_ip(node.wireguard_ip).await;
-    let _ = revoke_node_certs(&state, &node).await;
+    let _ = revoke_node_certs(state, &node).await;
     let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
     let _ = state.refresh_manifest_cache().await?;
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
-    sync_controller_acme_endpoints(&state, &all_nodes).await;
+    sync_controller_acme_endpoints(state, &all_nodes).await;
+    Ok(true)
+}
 
-    Ok(Json(RevokeResponse {
-        revoked: true,
-        target: node_id,
-    }))
+async fn mark_worker_revoked(
+    state: &AppState,
+    node_id: &NodeId,
+) -> Result<Option<NodeRecord>, CtlError> {
+    let key = format!("/ucloud/nodes/{node_id}");
+    for _ in 0..8 {
+        let Some((mut node, rev)) =
+            get_json_with_rev::<NodeRecord>(state.store(), &key).await?
+        else {
+            return Ok(None);
+        };
+        // A worker can be promoted while its removal is being decided.
+        if node.state == NodeState::Revoked || node.role != NodeRole::Worker {
+            return Ok(None);
+        }
+        node.state = NodeState::Revoked;
+        if compare_and_put_json(state.store(), &key, rev, &node).await? {
+            return Ok(Some(node));
+        }
+    }
+    Err(CtlError::Conflict(format!(
+        "node `{node_id}` kept changing; try again"
+    )))
 }
 
 async fn list_certs(
@@ -3676,7 +3714,7 @@ async fn list_certs(
     Ok(Json(filtered))
 }
 
-async fn is_cluster_read_observer(
+pub(crate) async fn is_cluster_read_observer(
     state: &AppState,
     caller: &CallerIdentity,
 ) -> bool {

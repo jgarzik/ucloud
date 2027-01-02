@@ -15,7 +15,10 @@ use ucloud_core::{
 };
 
 use crate::liveness::SILENT_NODE_GRACE_SECS;
-use crate::server::{authenticate_caller, PeerClientCert};
+use crate::removal::{reason_to_keep_absent, remove_long_absent};
+use crate::server::{
+    authenticate_caller, is_cluster_read_observer, PeerClientCert,
+};
 use crate::state::AppState;
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
@@ -40,11 +43,16 @@ pub(crate) fn spawn_node_lifecycle_task(state: AppState) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS))
                 .await;
-            if let Err(err) = record_observation(&state, Utc::now()).await {
-                warn!(error = %err, "failed tracking silent nodes");
+            if let Err(err) = tick(&state, Utc::now()).await {
+                warn!(error = %err, "failed looking after silent nodes");
             }
         }
     });
+}
+
+async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<(), CtlError> {
+    record_observation(state, now).await?;
+    remove_long_absent(state, now).await
 }
 
 /// The period for which controllers have been listening for heartbeats.
@@ -160,6 +168,7 @@ impl AbsenceView {
             lost: self.is_lost(node),
             remove_at: self.remove_at(node),
             kept_because: None,
+            only_copies: Vec::new(),
         }
     }
 }
@@ -181,11 +190,17 @@ pub(crate) async fn absent_nodes(
 ) -> Result<Vec<AbsentNode>, CtlError> {
     let view = AbsenceView::load(state, now).await?;
     let fleet = state.load_merged_nodes().await?;
-    let mut absent: Vec<AbsentNode> = fleet
-        .iter()
-        .filter(|n| view.is_silent(n))
-        .map(|n| view.describe(n))
-        .collect();
+    let mut absent = Vec::new();
+    for node in fleet.iter().filter(|n| view.is_silent(n)) {
+        let mut entry = view.describe(node);
+        if entry.remove_at.is_some_and(|at| at <= now) {
+            if let Some(why) = reason_to_keep_absent(state, node, now).await? {
+                entry.kept_because = Some(why.text);
+                entry.only_copies = why.only_copies;
+            }
+        }
+        absent.push(entry);
+    }
     absent.sort_by_key(|n| (-n.silent_secs, n.hostname.clone()));
     Ok(absent)
 }
@@ -216,6 +231,11 @@ fn describe_absence(node: &AbsentNode) -> String {
         "`{host}` has been offline for {days} days and no longer counts \
          toward capacity"
     );
+    if let Some(why) = &node.kept_because {
+        return format!(
+            "{lost}; it is due for removal, but {why} (see `clu node absence`)"
+        );
+    }
     match node.remove_at {
         Some(at) => format!(
             "{lost}; it is removed on {} unless it returns",
@@ -232,7 +252,13 @@ pub async fn get_node_absence(
 ) -> Result<Json<NodeAbsenceResponse>, CtlError> {
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::ReadStatus)?;
-    absence_response(&state).await.map(Json)
+    let mut resp = absence_response(&state).await?;
+    if !is_cluster_read_observer(&state, &caller).await {
+        for node in &mut resp.absent {
+            node.only_copies.clear();
+        }
+    }
+    Ok(Json(resp))
 }
 
 /// `PUT /v1/node-absence/policy`
@@ -279,6 +305,10 @@ pub(crate) mod tests {
         put_json(state.store(), OBSERVATION_KEY, &observation)
             .await
             .unwrap();
+    }
+
+    pub(crate) async fn set_policy(state: &AppState, policy: AbsencePolicy) {
+        put_json(state.store(), POLICY_KEY, &policy).await.unwrap();
     }
 
     #[tokio::test]

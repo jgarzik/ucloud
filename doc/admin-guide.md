@@ -449,6 +449,35 @@ A returning worker gets one automatic attempt. If that fails, `clu upgrade
 status` shows the reason and the cluster carries on without waiting. Run `clu
 sudo clu upgrade` to try again.
 
+## Servers that disappear
+
+Servers die, get reclaimed by a provider, or stay unplugged for weeks. The
+cluster carries on with the nodes that are present:
+
+| A worker is silent for | What happens |
+|---|---|
+| 2 minutes | Upgrades stop waiting for it. |
+| 7 days | It is lost: it no longer counts toward capacity, automatic user quotas, storage pools, or upgrade plans. It counts again as soon as it returns. |
+| 30 days | It is removed, as if by `clu node revoke`. To bring it back, add it again. |
+
+```bash
+clu node absence                                   # who is silent, what is next
+clu sudo clu node absence --lost-after 3 --remove-after 14
+clu sudo clu node absence --remove-after never
+```
+
+If you know that a server is gone for good, run `clu sudo clu node revoke
+<node>` right away. Its disks may still hold keys that the cluster trusts.
+
+A worker stays past its limit, and `clu status` says why, while:
+
+- it holds the only copy of a volume,
+- more than half of the cluster is silent, which looks like a network fault, or
+- maintenance is paused.
+
+Controllers are never removed automatically. Time during which no controller
+was running does not count as silence.
+
 ## Service exposure
 
 Services are private by default. Pods and connected workstations reach them,

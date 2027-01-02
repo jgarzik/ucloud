@@ -513,6 +513,21 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
      learner to a voting member over `wg0:2479`, starts `ucloud-ctl`, joins
      `k3s server` over `wg0`, and enables `clud.service`.
 
+### Absent nodes
+
+The cluster is whoever shows up. Work never waits long for a node that is
+silent, and a worker that stays silent is removed, because a server that is
+gone cannot say so and may leave trusted keys on its disks.
+
+- **Silence is measured only while controllers run.** The database keeps the
+  time since when controllers have been listening, and starts over after a gap
+  of a day. A cluster that was switched off, or whose clock jumps, does not
+  mistake its own absence for that of its workers.
+- **Removal needs a healthy majority** and a usable copy of every volume on
+  another node that is up. Failing to check counts as unsafe.
+- **Controllers are exempt.** They hold Raft votes and signing keys, so
+  removing one takes the Org Root.
+
 ### Controller revocation and offline recovery
 
 - **Controller revocation (`clu node revoke <controller>`):** Unlocks the

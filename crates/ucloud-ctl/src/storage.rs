@@ -2622,6 +2622,128 @@ pub async fn delete_storage_pool(
     })))
 }
 
+/// Lists volumes whose only usable copy is on `hostname`.
+///
+/// `others` are the nodes that are up. A copy on a node that is down does not
+/// count, since that node may be gone too.
+pub(crate) async fn only_copies_on(
+    state: &AppState,
+    hostname: &str,
+    others: &[&str],
+) -> Result<Vec<String>, String> {
+    let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) else {
+        return Ok(Vec::new());
+    };
+    let (volumes, replicas) = tokio::join!(
+        kubectl_list(kc_path, &["get", "pv"]),
+        kubectl_list(
+            kc_path,
+            &["-n", LONGHORN_NAMESPACE, "get", "replicas.longhorn.io"]
+        ),
+    );
+    Ok(find_only_copies(&volumes?, &replicas?, hostname, others))
+}
+
+/// Returns the `items` of a list, or nothing if the resource type does not
+/// exist because its operator was never installed.
+async fn kubectl_list(
+    kc_path: &Path,
+    args: &[&str],
+) -> Result<Vec<serde_json::Value>, String> {
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(args)
+        .args(["-o", "json", "--request-timeout=5s"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.contains("doesn't have a resource type") {
+            return Ok(Vec::new());
+        }
+        return Err(err);
+    }
+    let mut list: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    match list.get_mut("items").map(serde_json::Value::take) {
+        Some(serde_json::Value::Array(items)) => Ok(items),
+        _ => Err("kubectl returned no list".into()),
+    }
+}
+
+fn find_only_copies(
+    volumes: &[serde_json::Value],
+    replicas: &[serde_json::Value],
+    hostname: &str,
+    others: &[&str],
+) -> Vec<String> {
+    let text = |v: &serde_json::Value, path: &str| {
+        v.pointer(path)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let claim_of = |volume: &serde_json::Value| {
+        let name = text(volume, "/spec/claimRef/name");
+        if name.is_empty() {
+            text(volume, "/metadata/name")
+        } else {
+            format!("{}/{name}", text(volume, "/spec/claimRef/namespace"))
+        }
+    };
+
+    // Longhorn volumes, by the nodes that hold a copy.
+    let copies_on = |host: &str| -> BTreeSet<String> {
+        replicas
+            .iter()
+            .filter(|r| text(r, "/spec/nodeID") == host)
+            .map(|r| text(r, "/spec/volumeName"))
+            .collect()
+    };
+    let safe: BTreeSet<String> = replicas
+        .iter()
+        .filter(|r| others.contains(&text(r, "/spec/nodeID").as_str()))
+        .filter(|r| !text(r, "/spec/healthyAt").is_empty())
+        .filter(|r| text(r, "/spec/failedAt").is_empty())
+        .map(|r| text(r, "/spec/volumeName"))
+        .collect();
+    let mut at_risk: BTreeSet<String> = copies_on(hostname)
+        .difference(&safe)
+        .map(|handle| {
+            volumes
+                .iter()
+                .find(|v| text(v, "/spec/csi/volumeHandle") == *handle)
+                .map_or_else(|| handle.clone(), claim_of)
+        })
+        .collect();
+
+    // Node-local volumes never have a second copy.
+    at_risk.extend(
+        volumes
+            .iter()
+            .filter(|v| is_pinned_to_host(v, hostname))
+            .map(claim_of),
+    );
+    at_risk.into_iter().collect()
+}
+
+/// Checks whether a volume can be used on `hostname` only.
+fn is_pinned_to_host(volume: &serde_json::Value, hostname: &str) -> bool {
+    let terms = volume
+        .pointer("/spec/nodeAffinity/required/nodeSelectorTerms")
+        .and_then(serde_json::Value::as_array);
+    terms
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.get("matchExpressions")?.as_array())
+        .flatten()
+        .any(|e| {
+            e["key"] == "kubernetes.io/hostname"
+                && e["values"] == serde_json::json!([hostname])
+        })
+}
+
 /// Checks whether any Longhorn volume pinned to `site-<old_site>` currently
 /// holds a replica on `hostname`, so moving a node to a new site never
 /// strands existing volumes with an unsatisfiable `nodeSelector`.
@@ -2852,6 +2974,69 @@ pub async fn set_node_site(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn longhorn_volume(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "metadata": { "name": format!("pv-{name}") },
+            "spec": {
+                "claimRef": { "namespace": "u-bob", "name": name },
+                "csi": { "volumeHandle": format!("pv-{name}") },
+            },
+        })
+    }
+
+    fn replica(
+        volume: &str,
+        node: &str,
+        failed_at: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "spec": {
+                "volumeName": format!("pv-{volume}"),
+                "nodeID": node,
+                "healthyAt": "2027-01-01T00:00:00Z",
+                "failedAt": failed_at,
+            },
+        })
+    }
+
+    #[test]
+    fn only_copies_ignore_failed_copies_and_nodes_that_are_down() {
+        let names = ["safe", "alone", "failed", "down", "elsewhere"];
+        let mut volumes: Vec<_> =
+            names.iter().map(|n| longhorn_volume(n)).collect();
+        volumes.push(serde_json::json!({
+            "metadata": { "name": "pvc-local" },
+            "spec": {
+                "claimRef": { "namespace": "u-bob", "name": "local" },
+                "nodeAffinity": { "required": { "nodeSelectorTerms": [{
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": ["gone"],
+                    }],
+                }]}},
+            },
+        }));
+        let replicas = [
+            replica("safe", "gone", "2027-01-02T00:00:00Z"),
+            replica("safe", "up", ""),
+            replica("alone", "gone", ""),
+            replica("failed", "gone", ""),
+            replica("failed", "up", "2027-01-02T00:00:00Z"),
+            replica("down", "gone", ""),
+            replica("down", "also-gone", ""),
+            replica("elsewhere", "up", ""),
+        ];
+
+        let lost = find_only_copies(&volumes, &replicas, "gone", &["up"]);
+        assert_eq!(
+            lost,
+            ["u-bob/alone", "u-bob/down", "u-bob/failed", "u-bob/local"]
+        );
+        let other = find_only_copies(&volumes, &replicas, "up", &["gone"]);
+        assert_eq!(other, ["u-bob/elsewhere", "u-bob/safe"]);
+    }
 
     fn daemonset(desired: i64, updated: i64, ready: i64) -> serde_json::Value {
         serde_json::json!({

@@ -70,6 +70,9 @@ pub async fn cmd_node_absence(
         })
         .collect();
     print_table(&["NODE", "SILENT", "WHAT HAPPENS"], &rows);
+    for node in resp.absent.iter().filter(|n| !n.only_copies.is_empty()) {
+        println!("Only on {}: {}", node.hostname, node.only_copies.join(", "));
+    }
     Ok(())
 }
 

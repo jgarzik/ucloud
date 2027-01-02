@@ -58,6 +58,9 @@ pub struct AbsentNode {
     /// Why the node is kept although `remove_at` has passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_because: Option<String>,
+    /// Volumes that would be lost with the node. Shown to operators only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_copies: Vec<String>,
 }
 
 /// A worker with a date on which it leaves the cluster.
