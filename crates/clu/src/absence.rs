@@ -98,7 +98,7 @@ fn print_departing(departing: &[DepartingNode]) {
             let work = match (n.until, n.moved_off) {
                 (None, _) => "coming back",
                 (Some(_), true) => "moved",
-                (Some(_), false) => "on the node",
+                (Some(_), false) => "moving",
             };
             vec![
                 n.hostname.clone(),

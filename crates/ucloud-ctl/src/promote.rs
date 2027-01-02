@@ -526,32 +526,28 @@ async fn admit_or_demote(
     node: &NodeRecord,
     manifest: &GlobalManifest,
 ) -> Result<(), CtlError> {
-    let Err(err) = admit_controller(state, node, manifest).await else {
+    let peer_url = format!("https://{}:2480", node.wireguard_ip);
+    let (learner, outcome) =
+        match state.store().etcd_add_member(&peer_url, true).await {
+            Ok(id) => (Some(id), publish_manifest(state, manifest).await),
+            Err(err) => (None, Err(err)),
+        };
+    let Err(err) = outcome else {
         return Ok(());
     };
+
     // The write may have succeeded although its answer was lost.
     let stored = state.current_manifest().await?;
     if validate_manifest_has_controller_cas(&stored, &node.node_id).is_ok() {
         return Ok(());
     }
+    if let Some(member) = &learner {
+        let _ = state.store().etcd_remove_member(member).await;
+    }
     let node_key = format!("/ucloud/nodes/{}", node.node_id);
     change_role(state, &node_key, NodeRole::Worker).await?;
     let _ = uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
     Err(err)
-}
-
-async fn admit_controller(
-    state: &AppState,
-    node: &NodeRecord,
-    manifest: &GlobalManifest,
-) -> Result<(), CtlError> {
-    let peer_url = format!("https://{}:2480", node.wireguard_ip);
-    let member = state.store().etcd_add_member(&peer_url, true).await?;
-    let published = publish_manifest(state, manifest).await;
-    if published.is_err() {
-        let _ = state.store().etcd_remove_member(&member).await;
-    }
-    published
 }
 
 /// Replaces the manifest with a newer one. The stored one is read again each
