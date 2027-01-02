@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use ucloud_api::{
     build_mtls_client, build_mtls_client_with_timeout, CertRenewRequest,
-    HeartbeatPromotionDirective, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    ReportPromotionResultRequest, SubmitPromotionCsrsRequest,
+    HeartbeatPromotionDirective, NodeDelay, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, ReportPromotionResultRequest,
+    SubmitPromotionCsrsRequest,
 };
 use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_manifest::GlobalManifest;
@@ -19,6 +20,7 @@ use ucloud_pki::{cert_needs_renewal, generate_p384_csr, IssuedCertBundle};
 use crate::ceremony::{
     generate_promotion_csrs, run_apply_promoted_controller,
 };
+use crate::delay::measure_delays;
 use crate::distro_driver::{
     apply_distro_directive, flush_pending_distro_reboot,
     has_pending_distro_reboot, post_distro_phase_result,
@@ -180,6 +182,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     let mut firewall_trigger = FirewallTrigger::Startup;
     let mut needs_startup_reconcile = true;
     let mut startup_tasks = HostStartupTasks::default();
+    let mut delays = Vec::new();
     loop {
         match reconcile_local_firewall(
             &driver,
@@ -198,6 +201,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             &mut state,
             needs_startup_reconcile,
             &mut startup_tasks.k3s_reservations_done,
+            &mut delays,
         )
         .await
         {
@@ -301,6 +305,7 @@ fn reconcile_local_firewall(
 fn build_heartbeat_request(
     driver: &dyn OsDriver,
     role: NodeRole,
+    delays: Vec<NodeDelay>,
 ) -> NodeHeartbeatRequest {
     let capabilities = driver.collect_capabilities();
     let k3s_ready =
@@ -314,6 +319,7 @@ fn build_heartbeat_request(
         boot_id,
         reboot_required,
         reboot_required_pkgs,
+        delays,
     }
 }
 
@@ -324,6 +330,7 @@ async fn heartbeat_once(
     state: &mut NodeStateFile,
     force_reconcile: bool,
     k3s_reservations_done: &mut bool,
+    delays: &mut Vec<NodeDelay>,
 ) -> Result<bool> {
     let manifest_path = state_dir.join("manifest.json");
     let current_manifest =
@@ -337,7 +344,8 @@ async fn heartbeat_once(
         &key_pem,
     )?;
 
-    let req = build_heartbeat_request(driver, state.role);
+    let req =
+        build_heartbeat_request(driver, state.role, std::mem::take(delays));
 
     for ep in &current_manifest.bootstrap_cache.cluster0_endpoints {
         let url = format!(
@@ -356,6 +364,7 @@ async fn heartbeat_once(
         let promotion = body.promotion.take();
         let upgrade = body.upgrade.take();
         let distro_phase = body.distro_phase.take();
+        let measure_delay_to = std::mem::take(&mut body.measure_delay_to);
         let updated_manifest = body.manifest.clone();
         apply_heartbeat_response(
             driver,
@@ -366,6 +375,7 @@ async fn heartbeat_once(
             body,
             force_reconcile,
         )?;
+        *delays = measure_delays(measure_delay_to).await;
         // Reconcile k3s reservations drop-in (and any k3s restart) BEFORE
         // committing a pending rolling upgrade so HA controllers never restart
         // k3s concurrently across the quorum gate.
@@ -1246,6 +1256,7 @@ mod tests {
             promotion: None,
             upgrade: None,
             distro_phase: None,
+            measure_delay_to: Vec::new(),
         };
 
         // 1st heartbeat with deleted PSK prunes state.peer_psks and reconciles
@@ -1325,6 +1336,7 @@ mod tests {
             promotion: None,
             upgrade: None,
             distro_phase: None,
+            measure_delay_to: Vec::new(),
         };
 
         // 1st attempt fails inside configure_wireguard.
@@ -1407,6 +1419,7 @@ mod tests {
                 promotion: None,
                 upgrade: None,
                 distro_phase: None,
+                measure_delay_to: Vec::new(),
             },
             false,
         )
@@ -1435,6 +1448,7 @@ mod tests {
                 promotion: None,
                 upgrade: None,
                 distro_phase: None,
+                measure_delay_to: Vec::new(),
             },
             false,
         )
@@ -1587,6 +1601,7 @@ mod tests {
             promotion: None,
             upgrade: None,
             distro_phase: None,
+            measure_delay_to: Vec::new(),
         };
 
         let res1 = apply_heartbeat_response(

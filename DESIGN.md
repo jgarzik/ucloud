@@ -263,6 +263,13 @@ legible at 1, 10, or 2,000 nodes:
   `multipathd`, leaving real disks alone. Longhorn's `Multipathd` node
   condition still reports `False`, because it only checks whether the daemon
   is running.
+- **Site detection:** Writes to a replicated volume wait for every copy, so a
+  site is a group of nodes with little delay between them. On heartbeats, the
+  controller asks a node without a site to time connections to up to three
+  nodes of each site. Within 10 ms it joins the nearest one; otherwise it starts
+  a new site. Of several new nodes, the oldest goes first, so that neighbors end
+  up together. Nodes that older releases left in `default` are checked once if
+  the cluster began in another site. An admin's choice always wins.
 - **Storage Pools (`ucloud-etcd`):** Declarative selectors (`site`, `media`,
   `replicas`, `is_default`) reconciled 1:1 into Kubernetes `StorageClass`es
   (`ucloud` / `ucloud-<pool>`). By default, `ucloud-ctl` auto-maintains one

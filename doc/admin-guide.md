@@ -177,17 +177,28 @@ Cluster 0 remains in `single-node` mode as workers join. Elevate once via
 
 ```bash
 clu sudo clu node add --ssh ubuntu@203.0.113.11
-# Optional multi-site placement (defaults to `default`):
-clu sudo clu node add --ssh ubuntu@203.0.113.11 --site us
 ```
 
 Hostnames (`worker-1`, `worker-2`, ...) and WireGuard endpoints are
 auto-inferred from `--ssh` (pass an explicit hostname or `--node-endpoint`
-only when overriding). To assign or change a site on an existing node:
+only when overriding).
+
+### Sites
+
+A site is a group of nodes that reach each other within 10 ms. Ulti-cloud keeps
+the copies of a volume within one site. It finds the site of a new node by
+itself: the node measures the network delay to the others and joins the site
+close by, usually within a minute. Until then, `clu node list` shows its site
+as `detecting`. A node far from all sites starts a new one, such as `site-2`.
+
+To use another name or to overrule the detection, set the site yourself. It
+then stays as it is:
 
 ```bash
 clu sudo clu node set-site worker-1 us
 ```
+
+`clu node add` also takes `--site us`.
 
 ### Pull join (NATted edge nodes or cloud-init VMs)
 

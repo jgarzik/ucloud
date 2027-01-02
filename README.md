@@ -117,7 +117,7 @@ clu sudo
 clu update
 clu upgrade
 clu user add bob --role developer
-clu node add --ssh ubuntu@203.0.113.20 --site us
+clu node add --ssh ubuntu@203.0.113.20
 clu sudo -k
 ```
 

@@ -11,6 +11,7 @@ pub mod k8s;
 mod liveness;
 mod longhorn;
 pub mod maintenance;
+mod placement;
 mod planning;
 mod private_dns;
 pub mod promote;

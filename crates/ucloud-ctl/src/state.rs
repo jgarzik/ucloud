@@ -1033,6 +1033,7 @@ async fn seed_initial_store(
         role: NodeRole::Controller,
         state: NodeState::Ready,
         site: bundle.config.node0.site.clone(),
+        site_settled: false,
         wireguard_ip: bundle.node0_wg_ip,
         wireguard_pubkey: bundle.node0_wg_public_key.clone(),
         endpoint: Some(format!(

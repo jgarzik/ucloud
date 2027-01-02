@@ -42,6 +42,9 @@ pub struct WireGuardPeer {
 /// Default site label assigned when no explicit `--site` is specified.
 pub const DEFAULT_NODE_SITE: &str = "default";
 
+/// Site of a node that the cluster has yet to place. No pool uses it.
+pub const DETECTING_SITE: &str = "detecting";
+
 /// Serde default helper returning `"default"` for `NodeRecord.site` and
 /// `Node0Config.site`.
 #[must_use]
@@ -56,6 +59,11 @@ pub fn validate_site_name(site: &str) -> Result<(), crate::CoreError> {
     if site.len() > 48 {
         return Err(crate::CoreError::InvalidConfig(format!(
             "site `{site}` exceeds 48 characters"
+        )));
+    }
+    if site == DETECTING_SITE {
+        return Err(crate::CoreError::InvalidConfig(format!(
+            "site name `{site}` is reserved for nodes not placed yet"
         )));
     }
     if site == "scratch" {
@@ -407,6 +415,14 @@ impl NodeCapabilities {
     }
 }
 
+impl NodeRecord {
+    /// Whether the node belongs to the cluster and its site is known.
+    #[must_use]
+    pub fn is_placed(&self) -> bool {
+        self.state != NodeState::Revoked && self.site != DETECTING_SITE
+    }
+}
+
 /// Registered cluster node stored in `ucloud-etcd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRecord {
@@ -417,6 +433,10 @@ pub struct NodeRecord {
     pub state: NodeState,
     #[serde(default = "default_node_site")]
     pub site: String,
+    /// Whether an admin chose the site or the cluster detected it. Otherwise
+    /// the node may still move to the site it turns out to be in.
+    #[serde(default)]
+    pub site_settled: bool,
     pub wireguard_ip: Ipv4Addr,
     pub wireguard_pubkey: String,
     pub endpoint: Option<String>,
@@ -817,6 +837,7 @@ mod tests {
             role: NodeRole::Worker,
             state,
             site: default_node_site(),
+            site_settled: false,
             wireguard_ip: Ipv4Addr::new(10, 81, 0, 10),
             wireguard_pubkey: "pk".to_string(),
             endpoint: None,
@@ -1043,6 +1064,7 @@ mod tests {
         assert!(validate_site_name("eu-west-1").is_ok());
         assert!(validate_site_name("*").is_err());
         assert!(validate_site_name("scratch").is_err());
+        assert!(validate_site_name(DETECTING_SITE).is_err());
         assert!(validate_site_name(&"a".repeat(49)).is_err());
         assert!(validate_pool_name("fast-nvme").is_ok());
         assert!(validate_pool_name("BAD_NAME").is_err());

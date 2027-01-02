@@ -1,6 +1,7 @@
 mod bootstrap;
 mod ceremony;
 mod daemon;
+mod delay;
 mod distro_driver;
 mod join;
 mod os;

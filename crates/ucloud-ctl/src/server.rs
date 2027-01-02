@@ -50,6 +50,7 @@ use ucloud_core::{
     NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
     NodeStatusRecord, PolicyConstraints, PrincipalId, PrincipalKind,
     PrincipalRecord, Role, TokenPurpose, UserQuotaMode, WgDeviceRecord,
+    DETECTING_SITE,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -91,6 +92,7 @@ use crate::maintenance::{
     evaluate_reboot_for_heartbeat, list_reboot_locks, load_maintenance_state,
     lock_key, DEFAULT_REBOOT_TIMEOUT_SECS, MAINTENANCE_STATE_KEY,
 };
+use crate::placement::place_node;
 use crate::private_dns::{private_dns, spawn_private_dns_reconcile_task};
 use crate::promote::{
     begin_node_promote, commit_node_promote, download_promotion_ctl_binary,
@@ -1270,7 +1272,8 @@ async fn register_controller(
         hostname: req.hostname.clone(),
         role: NodeRole::Controller,
         state: NodeState::Ready,
-        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
+        site_settled: req.site.is_some(),
+        site: req.site.unwrap_or_else(|| DETECTING_SITE.to_string()),
         wireguard_ip: req.wireguard_ip,
         wireguard_pubkey: req.wireguard_pubkey,
         endpoint: req.endpoint,
@@ -3122,7 +3125,8 @@ async fn create_node(
         hostname: req.hostname.clone(),
         role: req.role,
         state: NodeState::Pending,
-        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
+        site_settled: req.site.is_some(),
+        site: req.site.unwrap_or_else(|| DETECTING_SITE.to_string()),
         wireguard_ip: wg_ip,
         wireguard_pubkey: String::new(),
         endpoint: req.endpoint,
@@ -3370,23 +3374,11 @@ async fn node_heartbeat(
         update_node_control_fields_cas(&state, &key, next_ctrl).await?;
     }
 
+    let measure_delay_to =
+        place_node(&state, &mut node, &req.delays, now).await;
+
     if req.k3s_ready && state.kubeconfig().is_some() {
-        let bg_state = state.clone();
-        let bg_node_id = node.node_id.clone();
-        let bg_hostname = node.hostname.clone();
-        let bg_site = node.site.clone();
-        let bg_caps = node.capabilities.clone();
-        tokio::spawn(async move {
-            bg_state
-                .maybe_reconcile_node_labels(
-                    &bg_node_id,
-                    &bg_hostname,
-                    &bg_site,
-                    &bg_caps,
-                )
-                .await;
-            bg_state.maybe_reconcile_default_user_quotas().await;
-        });
+        spawn_node_label_sync(&state, &node);
     }
 
     let manifest = state.current_manifest().await?;
@@ -3413,7 +3405,25 @@ async fn node_heartbeat(
         promotion,
         upgrade,
         distro_phase,
+        measure_delay_to,
     }))
+}
+
+/// Brings the Kubernetes labels of `node` and default quotas up to date
+/// without holding up its heartbeat.
+fn spawn_node_label_sync(state: &AppState, node: &NodeRecord) {
+    let (state, node) = (state.clone(), node.clone());
+    tokio::spawn(async move {
+        state
+            .maybe_reconcile_node_labels(
+                &node.node_id,
+                &node.hostname,
+                &node.site,
+                &node.capabilities,
+            )
+            .await;
+        state.maybe_reconcile_default_user_quotas().await;
+    });
 }
 
 async fn resolve_heartbeat_upgrade_directives(
@@ -4217,6 +4227,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -4989,6 +5000,7 @@ mod tests {
             role: NodeRole::Controller,
             state: NodeState::Ready,
             site: ucloud_core::default_node_site(),
+            site_settled: false,
             wireguard_ip: std::net::Ipv4Addr::new(10, 90, 0, 2),
             wireguard_pubkey: String::new(),
             endpoint: None,
@@ -5111,6 +5123,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -5200,6 +5213,7 @@ mod tests {
                 boot_id: Some(boot_id.into()),
                 reboot_required,
                 reboot_required_pkgs: vec!["linux-image-generic".into()],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -5578,6 +5592,7 @@ mod tests {
                 boot_id: Some("boot-w1".into()),
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -6576,6 +6591,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: vec![],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -6703,6 +6719,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: vec![],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -6895,6 +6912,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: vec![],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -6913,6 +6931,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: vec![],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -6963,6 +6982,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: vec![],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7013,6 +7033,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: vec![],
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7123,6 +7144,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7142,6 +7164,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7202,6 +7225,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7264,6 +7288,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7299,6 +7324,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -7410,6 +7436,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             };
             let client = node0_client.clone();
             async move {
@@ -7566,6 +7593,7 @@ mod tests {
                 boot_id: None,
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -8383,6 +8411,7 @@ mod tests {
                 boot_id: Some("boot-1".into()),
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await
@@ -8676,6 +8705,7 @@ mod tests {
                 boot_id: Some("boot-1".into()),
                 reboot_required: false,
                 reboot_required_pkgs: Vec::new(),
+                delays: Vec::new(),
             })
             .send()
             .await

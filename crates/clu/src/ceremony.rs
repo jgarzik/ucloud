@@ -2186,6 +2186,7 @@ mod tests {
             role,
             state,
             site: ucloud_core::default_node_site(),
+            site_settled: false,
             wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
             wireguard_pubkey: "PUB".to_string(),
             endpoint: None,

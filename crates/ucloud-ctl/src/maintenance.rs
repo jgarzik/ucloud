@@ -571,6 +571,7 @@ mod tests {
             role,
             state: NodeState::Ready,
             site: ucloud_core::default_node_site(),
+            site_settled: false,
             wireguard_ip: ip,
             wireguard_pubkey: String::new(),
             endpoint: None,

@@ -150,10 +150,8 @@ pub async fn load_storage_pools_readonly(
     state: &AppState,
     nodes: &[NodeRecord],
 ) -> Result<Vec<StoragePoolRecord>, CtlError> {
-    let active_nodes: Vec<&NodeRecord> = nodes
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .collect();
+    let active_nodes: Vec<&NodeRecord> =
+        nodes.iter().filter(|n| n.is_placed()).collect();
     let mut pools: Vec<StoragePoolRecord> =
         list_json(state.store(), STORAGE_POOL_PREFIX).await?;
     let stored_default: Option<String> =
@@ -228,10 +226,8 @@ async fn ensure_auto_storage_pools_locked(
     allow_prune: bool,
 ) -> Result<Vec<StoragePoolRecord>, CtlError> {
     let nodes = state.load_merged_nodes().await?;
-    let active_nodes: Vec<&NodeRecord> = nodes
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .collect();
+    let active_nodes: Vec<&NodeRecord> =
+        nodes.iter().filter(|n| n.is_placed()).collect();
     let mut pools: Vec<StoragePoolRecord> =
         list_json(state.store(), STORAGE_POOL_PREFIX).await?;
 
@@ -2908,7 +2904,7 @@ async fn find_node_site_pinned_volumes(
     Ok(stranded.into_iter().collect())
 }
 
-async fn ensure_node_site_move_safe(
+pub(crate) async fn ensure_node_site_move_safe(
     state: &AppState,
     key: &str,
     new_site: &str,
@@ -2978,6 +2974,7 @@ pub async fn set_node_site(
             )));
         }
         node.site.clone_from(&req.site);
+        node.site_settled = true;
         if compare_and_put_json(state.store(), &key, rev, &node).await? {
             updated_node = Some(node);
             break;
@@ -3292,6 +3289,7 @@ mod tests {
                 role: ucloud_core::NodeRole::Worker,
                 state: NodeState::Ready,
                 site: "east".to_string(),
+                site_settled: false,
                 wireguard_ip: std::net::Ipv4Addr::new(10, 80, 0, 2),
                 wireguard_pubkey: "pub".to_string(),
                 endpoint: None,
@@ -3383,6 +3381,7 @@ mod tests {
             role: ucloud_core::NodeRole::Worker,
             state: NodeState::Ready,
             site: "east".to_string(),
+            site_settled: false,
             wireguard_ip: std::net::Ipv4Addr::new(10, 80, 0, 2),
             wireguard_pubkey: "pub".to_string(),
             endpoint: None,
