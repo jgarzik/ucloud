@@ -52,6 +52,7 @@ nice python3 tests/e2e/run_workstation_e2e.py
 nice python3 tests/e2e/run_reboot_e2e.py
 nice python3 tests/e2e/run_promote_e2e.py
 nice python3 tests/e2e/run_upgrade_e2e.py
+nice python3 tests/e2e/run_archive_upgrade_e2e.py
 nice python3 tests/e2e/run_hardware_quota_e2e.py
 nice python3 tests/e2e/run_storage_e2e.py
 nice python3 tests/e2e/run_ingress_e2e.py
@@ -72,6 +73,9 @@ nice python3 tests/e2e/run_ingress_e2e.py
 - `run_upgrade_e2e.py`: proves Day-1 `.deb` install, zero-SSH rolling
   `ucloud-node` `.deb` upgrades, broken-package auto-rollback + circuit
   breaker, and pinned `k3s`/`ucloud-etcd` rolling upgrades.
+- `run_archive_upgrade_e2e.py`: upgrades from a signed package archive with one
+  worker powered off and Longhorn running. Proves the upgrade finishes without
+  that worker, and that the worker upgrades itself after it reconnects.
 - `run_hardware_quota_e2e.py`: proves real `lsblk -J` OS vs. unclaimed raw
   disk discovery (filtering read-only cloud-init ISOs), QEMU virtual VGA
   filtering, live `ucloud.io/*` `k3s` node labeling, and live `k3s`
