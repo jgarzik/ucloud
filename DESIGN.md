@@ -250,12 +250,9 @@ Ulti-cloud models distributed storage after single-server Linux LVM/ZFS
 (`PV -> VG -> LV` / `vdev -> zpool -> dataset`) so cluster storage stays
 legible at 1, 10, or 2,000 nodes:
 
-- **Node storage (Disks / one filesystem):** The admin delivers a node with its
-  storage set up, and Ulti-cloud owns the node from there. Each node contributes
-  the free space of the filesystem that holds `/var/lib/ucloud/storage`: ideally
-  one of its own, otherwise the root filesystem. Ulti-cloud never partitions
-  disks or changes RAID, so what an admin set up is what the cluster uses.
-  `clud` reports honest
+- **Node storage (Disks / root filesystem):** Each node contributes free
+  space from its existing root filesystem (`/var/lib/ucloud/storage`,
+  typically RAID1) with no repartitioning required. `clud` reports honest
   `stat -f` totals (`total`, `used`, `available`), OS disk media type
   (`nvme`/`ssd`/`hdd`), and a clamped OS/container reserve (`15%`, floored
   at `15 GiB` or `20%` on `<40 GiB` VMs, capped at `100 GiB`) sitting safely
