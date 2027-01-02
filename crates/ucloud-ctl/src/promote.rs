@@ -27,6 +27,7 @@ use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
 use ucloud_core::{
     authorize, Action, HaMode, NodeId, NodeRecord, NodeRole, NodeState,
 };
+use ucloud_manifest::GlobalManifest;
 
 use crate::departure::refuse_if_leaving;
 use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
@@ -251,7 +252,7 @@ pub async fn commit_node_promote(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::EnableHa)?;
 
-    let (current, manifest_rev) = state.current_manifest_with_rev().await?;
+    let current = state.current_manifest().await?;
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         return Err(CtlError::BadRequest(
             "Cluster 0 must be in HA mode before promoting workers".into(),
@@ -282,25 +283,13 @@ pub async fn commit_node_promote(
         )));
     }
 
-    if !compare_and_put_json(
-        state.store(),
-        "/ucloud/manifest",
-        manifest_rev,
-        &req.updated_manifest,
-    )
-    .await?
-    {
-        return Err(CtlError::Conflict(
-            "Global Manifest was updated concurrently; retry".into(),
-        ));
-    }
-
     cordon_and_drain_for_promotion(&state, &node.hostname).await;
 
-    // Preserve node_id, wireguard_ip, wireguard_pubkey, and existing wg0 PSK!
-    let prev_node = node;
-    let node_key = format!("/ucloud/nodes/{}", prev_node.node_id);
-    let node = mark_as_controller(&state, &node_key).await?;
+    // The worker may have been revoked while it was drained. Its CAs become
+    // trusted only after its record says that it is a controller.
+    let node_key = format!("/ucloud/nodes/{}", node.node_id);
+    let node = change_role(&state, &node_key, NodeRole::Controller).await?;
+    publish_or_demote(&state, &node, &req.updated_manifest).await?;
 
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
@@ -317,7 +306,7 @@ pub async fn commit_node_promote(
 
     let peer_url = format!("https://{}:2480", node.wireguard_ip);
     if let Err(err) = state.store().etcd_add_member(&peer_url, true).await {
-        let _ = put_json(state.store(), &node_key, &prev_node).await;
+        let _ = change_role(&state, &node_key, NodeRole::Worker).await;
         let _ = state.refresh_manifest_cache().await;
         return Err(err);
     }
@@ -513,7 +502,7 @@ async fn load_promotable_worker(
 }
 
 fn validate_manifest_has_controller_cas(
-    manifest: &ucloud_manifest::GlobalManifest,
+    manifest: &GlobalManifest,
     node_id: &NodeId,
 ) -> Result<(), CtlError> {
     let has_id = manifest
@@ -539,11 +528,50 @@ fn validate_manifest_has_controller_cas(
 /// Preserves any existing WireGuard PSK (such as the worker's live ML-KEM-1024
 /// PSK with `node1`) so `wg0` never drops mid-promotion, while generating fresh
 /// 256-bit PSKs for peers that do not yet share a PSK.
-/// Turns the worker into a controller, unless it was revoked while its work
-/// was being drained.
-async fn mark_as_controller(
+/// Publishes the manifest that makes the new controller's CAs trusted. If that
+/// fails, the node becomes a worker again.
+async fn publish_or_demote(
+    state: &AppState,
+    node: &NodeRecord,
+    manifest: &GlobalManifest,
+) -> Result<(), CtlError> {
+    let Err(err) = publish_manifest(state, manifest).await else {
+        return Ok(());
+    };
+    let node_key = format!("/ucloud/nodes/{}", node.node_id);
+    change_role(state, &node_key, NodeRole::Worker).await?;
+    let _ = uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
+    Err(err)
+}
+
+/// Replaces the manifest with a newer one. The stored one is read again each
+/// time, because its cached part may be refreshed at any moment.
+async fn publish_manifest(
+    state: &AppState,
+    manifest: &GlobalManifest,
+) -> Result<(), CtlError> {
+    for _ in 0..8 {
+        let (current, rev) = state.current_manifest_with_rev().await?;
+        current
+            .verify_update(manifest)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+        let key = "/ucloud/manifest";
+        if compare_and_put_json(state.store(), key, rev, manifest).await? {
+            return Ok(());
+        }
+    }
+    Err(CtlError::Conflict(
+        "Global Manifest was updated concurrently; retry".into(),
+    ))
+}
+
+/// Changes the role of a node that is being promoted, unless it was revoked.
+/// Everything else about the node stays as it is, and a controller remains
+/// cordoned until its promotion is complete.
+async fn change_role(
     state: &AppState,
     node_key: &str,
+    role: NodeRole,
 ) -> Result<NodeRecord, CtlError> {
     for _ in 0..8 {
         let Some((mut node, rev)) =
@@ -554,8 +582,8 @@ async fn mark_as_controller(
         if node.state == NodeState::Revoked {
             break;
         }
-        node.role = NodeRole::Controller;
-        node.cordoned = true;
+        node.role = role;
+        node.cordoned = role == NodeRole::Controller;
         if compare_and_put_json(state.store(), node_key, rev, &node).await? {
             return Ok(node);
         }
@@ -593,7 +621,7 @@ async fn assign_controller_psks_preserving_existing(
 async fn build_promotion_apply_payload(
     state: &AppState,
     node: &NodeRecord,
-    manifest: ucloud_manifest::GlobalManifest,
+    manifest: GlobalManifest,
     identity_ca_cert_pem: String,
     infra_ca_cert_pem: String,
     etcd_initial_cluster: String,
@@ -678,7 +706,9 @@ mod tests {
         let now = Utc::now();
         let worker = crate::testing::add_worker(&state, 11, now).await;
         let key = format!("/ucloud/nodes/{}", worker.node_id);
-        let promoted = mark_as_controller(&state, &key).await.unwrap();
+        let promoted = change_role(&state, &key, NodeRole::Controller)
+            .await
+            .unwrap();
         assert_eq!(promoted.role, NodeRole::Controller);
 
         let revoked = NodeRecord {
@@ -686,9 +716,29 @@ mod tests {
             ..worker
         };
         put_json(state.store(), &key, &revoked).await.unwrap();
-        assert!(mark_as_controller(&state, &key).await.is_err());
+        assert!(change_role(&state, &key, NodeRole::Controller)
+            .await
+            .is_err());
         let stored: NodeRecord =
             get_json(state.store(), &key).await.unwrap().unwrap();
         assert_eq!(stored, revoked);
+    }
+
+    #[tokio::test]
+    async fn worker_stays_a_worker_if_its_cas_cannot_be_published() {
+        let state = crate::testing::single_node_state().await;
+        let now = Utc::now();
+        let worker = crate::testing::add_worker(&state, 11, now).await;
+        let key = format!("/ucloud/nodes/{}", worker.node_id);
+        let node = change_role(&state, &key, NodeRole::Controller)
+            .await
+            .unwrap();
+
+        let mut manifest = state.current_manifest().await.unwrap();
+        manifest.authoritative.org_name = "forged".into();
+        assert!(publish_or_demote(&state, &node, &manifest).await.is_err());
+        let stored: NodeRecord =
+            get_json(state.store(), &key).await.unwrap().unwrap();
+        assert_eq!(stored, worker);
     }
 }

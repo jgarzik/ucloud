@@ -496,7 +496,8 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
      them to a new authoritative Global Manifest revision, and commits
      (`POST /v1/nodes/{id}/promote/commit`). `ucloud-ctl` cordons/drains the
      worker, promotes `NodeRecord` preserving `node_id`, `wg0` IP, and existing
-     ML-KEM-1024 WireGuard PSKs, refreshes `cert-manager` ACME
+     ML-KEM-1024 WireGuard PSKs, and only then publishes the manifest that makes
+     the new CAs trusted. It refreshes `cert-manager` ACME
      `EndpointSlice`, adds the host as a non-voting `ucloud-etcd` Raft
      learner, and stages `ApplyController`.
   3. On the next heartbeat, `clud` downloads `ucloud-ctl` over mTLS
