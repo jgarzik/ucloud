@@ -57,6 +57,8 @@ nice python3 tests/e2e/run_node_lifecycle_e2e.py
 nice python3 tests/e2e/run_hardware_quota_e2e.py
 nice python3 tests/e2e/run_storage_e2e.py
 nice python3 tests/e2e/run_ingress_e2e.py
+nice python3 tests/e2e/run_placement_e2e.py
+nice python3 tests/e2e/run_dead_worker_e2e.py
 ```
 
 - `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
@@ -79,8 +81,12 @@ nice python3 tests/e2e/run_ingress_e2e.py
   that worker, and that the worker upgrades itself after it reconnects.
 - `run_node_lifecycle_e2e.py`: moves pods and volume copies off a worker with a
   leaving date, but not while it holds a node-local volume, cancels and repeats
-  the departure, and removes the worker. Then removes a worker that looks silent
-  for 31 days, but only once it no longer holds the last copy of a volume.
+  the departure, and removes the worker.
+- `run_dead_worker_e2e.py`: powers off a worker and proves that its pod restarts
+  elsewhere with its data. Then removes the worker once it looks silent for 31
+  days and no longer holds the last copy of a volume.
+- `run_placement_e2e.py`: proves that new nodes find their site by network
+  delay.
 - `run_hardware_quota_e2e.py`: proves real `lsblk -J` OS vs. unclaimed raw
   disk discovery (filtering read-only cloud-init ISOs), QEMU virtual VGA
   filtering, live `ucloud.io/*` `k3s` node labeling, and live `k3s`

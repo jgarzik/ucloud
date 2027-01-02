@@ -115,8 +115,9 @@ def wait_until(
 
 
 class Cluster:
-    """Three VMs and the admin workstation that manages them."""
+    """A controller, its workers, and the admin who manages them."""
 
+    workers: tuple[str, ...] = ("worker-1", "worker-2")
     preseed = PRESEED
 
     def __init__(self, work: Path, bin_dir: Path) -> None:
@@ -179,7 +180,8 @@ class Cluster:
 
         base_img = ensure_base_image()
         mcast_port = find_free_port()
-        for name, ip in NODE_IPS.items():
+        for name in ("node1", *self.workers):
+            ip = NODE_IPS[name]
             suffix = ip.rsplit(".", 1)[1]
             self.vms[name] = QemuVm(
                 name,
@@ -235,7 +237,7 @@ class Cluster:
                 RECOVERY_PASS,
             ],
         )
-        for name in ("worker-1", "worker-2"):
+        for name in self.workers:
             self.clu_sudo(
                 "node",
                 "add",
@@ -250,8 +252,12 @@ class Cluster:
                 "--deb",
                 str(deb),
             )
+        count = len(self.vms)
         wait_for_status_contains(
-            self.bin_dir, self.cfg, self.endpoint, "Nodes:        3/3 ready"
+            self.bin_dir,
+            self.cfg,
+            self.endpoint,
+            f"Nodes:        {count}/{count} ready",
         )
 
     def longhorn_ready_count(self) -> int:
