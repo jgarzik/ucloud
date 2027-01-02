@@ -11,6 +11,7 @@ use ucloud_distro::{
     PhasedPolicy, PlannedPhase, SolveMode, SolvePlan,
 };
 
+use crate::absence::without_lost;
 use crate::distro::package_state_of;
 use crate::liveness::SILENT_NODE_GRACE_SECS;
 use crate::state::AppState;
@@ -60,7 +61,7 @@ pub(crate) async fn plan_for_fleet(
     state: &AppState,
     request: &PlanRequest<'_>,
 ) -> Result<FleetPlan, CtlError> {
-    let fleet = state.load_merged_nodes().await?;
+    let fleet = plannable_nodes(state).await?;
     let err = match plan_for(state, &fleet, request).await {
         Ok(plan) => {
             return Ok(FleetPlan {
@@ -90,6 +91,14 @@ pub(crate) async fn plan_for_fleet(
         left_out,
         warning: Some(warning),
     })
+}
+
+/// Nodes that upgrades are planned for. Lost workers are not: they would keep
+/// asking for an upgrade that never comes.
+pub(crate) async fn plannable_nodes(
+    state: &AppState,
+) -> Result<Vec<NodeRecord>, CtlError> {
+    without_lost(state, state.load_merged_nodes().await?).await
 }
 
 fn is_absent_worker(

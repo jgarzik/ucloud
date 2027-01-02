@@ -573,6 +573,9 @@ pub async fn cmd_status(
             .to_string()
     };
     println!("SSH Policy:   {ssh_note}");
+    for notice in &st.notices {
+        println!("Notice:       {notice}");
+    }
     warn_if_plaintext_backups_linger(&st.org_name);
     Ok(())
 }
@@ -1669,11 +1672,12 @@ pub async fn cmd_node_list(
                 .to_string();
             let hw = format_node_hw_summary(&n.capabilities);
             let storage = format_node_storage_summary(&n.capabilities.disks);
+            let state = crate::absence::format_node_state(&n);
             vec![
                 n.hostname,
                 format!("{:?}", n.role).to_lowercase(),
-                n.site,
-                format!("{:?}", n.state).to_lowercase(),
+                n.site.clone(),
+                state,
                 n.wireguard_ip.to_string(),
                 ep,
                 hw,

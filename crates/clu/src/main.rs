@@ -1,3 +1,4 @@
+mod absence;
 mod ansible;
 mod ceremony;
 mod client;
@@ -951,6 +952,15 @@ enum NodeCmd {
         /// Site label (lowercase DNS label, e.g. `us`, `eu`, `sgp`).
         site: String,
     },
+    /// Show silent nodes, and set when silent workers are removed.
+    Absence {
+        /// Days of silence after which a worker stops counting as capacity.
+        #[arg(long, value_name = "DAYS")]
+        lost_after: Option<u32>,
+        /// Days of silence after which a worker is removed, or `never`.
+        #[arg(long, value_name = "DAYS|never", value_parser = absence::parse_limit)]
+        remove_after: Option<absence::DayLimit>,
+    },
     /// Revoke a node (workers directly; controllers via Org-Root CA revocation).
     Revoke {
         /// Node hostname or ID (`node_...`).
@@ -1857,6 +1867,18 @@ async fn dispatch_node(
         NodeCmd::SetSite { node, site } => {
             storage::cmd_node_set_site(org.as_deref(), endpoint, &node, &site)
                 .await
+        }
+        NodeCmd::Absence {
+            lost_after,
+            remove_after,
+        } => {
+            absence::cmd_node_absence(
+                org.as_deref(),
+                endpoint,
+                lost_after,
+                remove_after,
+            )
+            .await
         }
         NodeCmd::Revoke {
             node,

@@ -1,8 +1,13 @@
+pub mod absence;
 pub mod distro;
 pub mod error;
 pub mod tls;
 pub mod types;
 
+pub use absence::{
+    AbsencePolicy, AbsentNode, DepartingNode, NodeAbsenceResponse,
+    SetNodeUntilRequest,
+};
 pub use distro::{
     AddDistroSourceRequest, AwaitingCatchUp, DistroArtifactUploadResponse,
     DistroPackageDetailResponse, DistroPackagesResponse, DistroPlanResponse,

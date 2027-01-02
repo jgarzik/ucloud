@@ -60,6 +60,10 @@ use ucloud_pki::{
 };
 use uuid::Uuid;
 
+use crate::absence::{
+    absence_notices, get_node_absence, set_absence_policy,
+    spawn_node_lifecycle_task, without_lost,
+};
 use crate::acme;
 use crate::distro::{distro_routes, spawn_distro_refresh_task};
 use crate::distro_tx::{
@@ -119,6 +123,12 @@ pub struct PeerClientCert(pub Option<String>);
 #[derive(Clone, Copy)]
 pub struct PeerSocketAddr(pub SocketAddr);
 
+fn node_absence_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/node-absence", get(get_node_absence))
+        .route("/v1/node-absence/policy", put(set_absence_policy))
+}
+
 fn storage_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/nodes/{node_id}/site", put(set_node_site))
@@ -143,6 +153,7 @@ fn storage_routes() -> Router<AppState> {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(storage_routes())
+        .merge(node_absence_routes())
         .route("/v1/health", get(health))
         .route("/v1/manifest", get(get_manifest))
         .route("/v1/status", get(get_status))
@@ -599,6 +610,7 @@ pub async fn serve_tls(
     spawn_upgrade_orchestrator_task(state.clone());
     spawn_distro_refresh_task(state.clone());
     spawn_distro_tx_orchestrator_task(state.clone());
+    spawn_node_lifecycle_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -995,7 +1007,8 @@ async fn get_status(
         .ssh_unsealed_until
         .filter(|until| manifest.bootstrap_cache.ssh_sealed && *until > now);
 
-    let cap = aggregate_fleet_capacity(&nodes);
+    let counted = without_lost(&state, nodes.clone()).await?;
+    let cap = aggregate_fleet_capacity(&counted);
     let pools = load_storage_pools_readonly(&state, &nodes)
         .await
         .unwrap_or_default();
@@ -1015,7 +1028,7 @@ async fn get_status(
             )
         };
     let default_user_quota = Some(compute_auto_user_quotas(
-        &nodes,
+        &counted,
         &state.config().user_quotas,
     ));
 
@@ -1048,6 +1061,7 @@ async fn get_status(
         storage_engine_ready,
         total_gpus: cap.gpus,
         default_user_quota,
+        notices: absence_notices(&state, now).await?,
     }))
 }
 

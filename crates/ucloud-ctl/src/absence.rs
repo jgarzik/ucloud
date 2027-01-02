@@ -1,0 +1,343 @@
+//! Tracks workers that have been silent for days.
+//!
+//! Skipping a silent node is decided within minutes, in `liveness`. This
+//! module covers the long term: a worker that stays away first stops counting
+//! toward what the cluster plans with, and `removal` later removes it.
+
+use axum::extract::State;
+use axum::{Extension, Json};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+use ucloud_api::{AbsencePolicy, AbsentNode, NodeAbsenceResponse};
+use ucloud_core::{
+    authorize, Action, NodeId, NodeRecord, NodeRole, NodeState,
+};
+
+use crate::liveness::SILENT_NODE_GRACE_SECS;
+use crate::server::{authenticate_caller, PeerClientCert};
+use crate::state::AppState;
+use crate::store::{
+    compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
+    put_json,
+};
+use crate::CtlError;
+
+const POLICY_KEY: &str = "/ucloud/node-absence/policy";
+const OBSERVATION_KEY: &str = "/ucloud/node-absence/observation";
+
+/// How often the observation record is refreshed.
+const OBSERVATION_STEP_MINS: i64 = 10;
+/// A longer gap means no controller was listening, or the clock jumped.
+const MAX_OBSERVATION_GAP_HOURS: i64 = 24;
+
+/// How often silent nodes are looked at.
+const TICK_SECS: u64 = 60;
+
+/// Spawns the loop that keeps track of silent nodes.
+pub(crate) fn spawn_node_lifecycle_task(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS))
+                .await;
+            if let Err(err) = record_observation(&state, Utc::now()).await {
+                warn!(error = %err, "failed tracking silent nodes");
+            }
+        }
+    });
+}
+
+/// The period for which controllers have been listening for heartbeats.
+///
+/// After a long outage of the whole cluster every node looks silent. Silence
+/// therefore counts only from `since`, which restarts after such an outage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Observation {
+    pub since: DateTime<Utc>,
+    pub last_tick: DateTime<Utc>,
+}
+
+/// Notes that a controller is listening at `now`.
+pub(crate) async fn record_observation(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<(), CtlError> {
+    let fresh = Observation {
+        since: now,
+        last_tick: now,
+    };
+    let Some((seen, rev)) =
+        get_json_with_rev::<Observation>(state.store(), OBSERVATION_KEY)
+            .await?
+    else {
+        create_json_if_absent(state.store(), OBSERVATION_KEY, &fresh).await?;
+        return Ok(());
+    };
+
+    let gap = now - seen.last_tick;
+    if gap < Duration::minutes(OBSERVATION_STEP_MINS) {
+        return Ok(());
+    }
+    let next = if gap > Duration::hours(MAX_OBSERVATION_GAP_HOURS) {
+        fresh
+    } else {
+        Observation {
+            last_tick: now,
+            ..seen
+        }
+    };
+    compare_and_put_json(state.store(), OBSERVATION_KEY, rev, &next).await?;
+    Ok(())
+}
+
+/// Everything needed to judge how long nodes have been away.
+#[derive(Debug, Clone)]
+pub(crate) struct AbsenceView {
+    pub policy: AbsencePolicy,
+    pub now: DateTime<Utc>,
+    observed_since: DateTime<Utc>,
+    local_node_id: Option<NodeId>,
+}
+
+impl AbsenceView {
+    pub(crate) async fn load(
+        state: &AppState,
+        now: DateTime<Utc>,
+    ) -> Result<Self, CtlError> {
+        let observation: Option<Observation> =
+            get_json(state.store(), OBSERVATION_KEY).await?;
+        Ok(Self {
+            policy: get_json(state.store(), POLICY_KEY)
+                .await?
+                .unwrap_or_default(),
+            now,
+            observed_since: observation.map_or(now, |o| o.since),
+            local_node_id: state.local_node_id().cloned(),
+        })
+    }
+
+    /// How long the cluster has been waiting to hear from `node`.
+    pub(crate) fn silence(&self, node: &NodeRecord) -> Duration {
+        if node.state == NodeState::Revoked
+            || self.local_node_id.as_ref() == Some(&node.node_id)
+        {
+            return Duration::zero();
+        }
+        let waiting_since = node.last_seen.max(self.observed_since);
+        (self.now - waiting_since).max(Duration::zero())
+    }
+
+    pub(crate) fn is_silent(&self, node: &NodeRecord) -> bool {
+        self.silence(node).num_seconds() > SILENT_NODE_GRACE_SECS
+    }
+
+    /// Controllers are never lost: they hold database votes and signing keys,
+    /// so an admin has to decide what happens to them.
+    pub(crate) fn is_lost(&self, node: &NodeRecord) -> bool {
+        node.role == NodeRole::Worker
+            && self.silence(node)
+                >= Duration::days(self.policy.lost_after_days.into())
+    }
+
+    /// When `node` is removed unless it returns.
+    pub(crate) fn remove_at(
+        &self,
+        node: &NodeRecord,
+    ) -> Option<DateTime<Utc>> {
+        if node.role != NodeRole::Worker {
+            return None;
+        }
+        let limit = Duration::days(self.policy.remove_after_days?.into());
+        Some(self.now - self.silence(node) + limit)
+    }
+
+    fn describe(&self, node: &NodeRecord) -> AbsentNode {
+        AbsentNode {
+            node_id: node.node_id.clone(),
+            hostname: node.hostname.clone(),
+            role: node.role,
+            silent_secs: self.silence(node).num_seconds(),
+            lost: self.is_lost(node),
+            remove_at: self.remove_at(node),
+            kept_because: None,
+        }
+    }
+}
+
+/// Drops workers that have been away too long to plan with.
+pub(crate) async fn without_lost(
+    state: &AppState,
+    mut nodes: Vec<NodeRecord>,
+) -> Result<Vec<NodeRecord>, CtlError> {
+    let view = AbsenceView::load(state, Utc::now()).await?;
+    nodes.retain(|n| !view.is_lost(n));
+    Ok(nodes)
+}
+
+/// Lists silent nodes, longest absence first.
+pub(crate) async fn absent_nodes(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<Vec<AbsentNode>, CtlError> {
+    let view = AbsenceView::load(state, now).await?;
+    let fleet = state.load_merged_nodes().await?;
+    let mut absent: Vec<AbsentNode> = fleet
+        .iter()
+        .filter(|n| view.is_silent(n))
+        .map(|n| view.describe(n))
+        .collect();
+    absent.sort_by_key(|n| (-n.silent_secs, n.hostname.clone()));
+    Ok(absent)
+}
+
+/// One line per node that an admin should know about, for `clu status`.
+pub(crate) async fn absence_notices(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>, CtlError> {
+    Ok(absent_nodes(state, now)
+        .await?
+        .iter()
+        .filter(|n| n.lost || n.role == NodeRole::Controller)
+        .map(describe_absence)
+        .collect())
+}
+
+fn describe_absence(node: &AbsentNode) -> String {
+    let host = &node.hostname;
+    let days = node.silent_secs / 86_400;
+    if node.role == NodeRole::Controller {
+        return format!(
+            "controller `{host}` is offline; controllers are never removed \
+             automatically"
+        );
+    }
+    let lost = format!(
+        "`{host}` has been offline for {days} days and no longer counts \
+         toward capacity"
+    );
+    match node.remove_at {
+        Some(at) => format!(
+            "{lost}; it is removed on {} unless it returns",
+            at.format("%Y-%m-%d")
+        ),
+        None => lost,
+    }
+}
+
+/// `GET /v1/node-absence`
+pub async fn get_node_absence(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+) -> Result<Json<NodeAbsenceResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ReadStatus)?;
+    absence_response(&state).await.map(Json)
+}
+
+/// `PUT /v1/node-absence/policy`
+pub async fn set_absence_policy(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerClientCert>,
+    Json(policy): Json<AbsencePolicy>,
+) -> Result<Json<NodeAbsenceResponse>, CtlError> {
+    let caller = authenticate_caller(&state, &peer).await?;
+    authorize(&caller, &Action::ManageNodes)?;
+    if let Some(problem) = policy.problem() {
+        return Err(CtlError::BadRequest(problem.into()));
+    }
+    put_json(state.store(), POLICY_KEY, &policy).await?;
+    absence_response(&state).await.map(Json)
+}
+
+async fn absence_response(
+    state: &AppState,
+) -> Result<NodeAbsenceResponse, CtlError> {
+    let now = Utc::now();
+    Ok(NodeAbsenceResponse {
+        policy: AbsenceView::load(state, now).await?.policy,
+        absent: absent_nodes(state, now).await?,
+        departing: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crate::testing::{add_worker, single_node_state};
+
+    use super::*;
+
+    /// Pretends controllers have been listening since `since`.
+    pub(crate) async fn observed_since(
+        state: &AppState,
+        since: DateTime<Utc>,
+    ) {
+        let observation = Observation {
+            since,
+            last_tick: Utc::now(),
+        };
+        put_json(state.store(), OBSERVATION_KEY, &observation)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_is_lost_after_a_week_but_a_controller_never_is() {
+        let state = single_node_state().await;
+        let now = Utc::now();
+        observed_since(&state, now - Duration::days(90)).await;
+        let week = add_worker(&state, 11, now - Duration::days(8)).await;
+        let recent = add_worker(&state, 12, now - Duration::days(6)).await;
+        let mut controller = week.clone();
+        controller.role = NodeRole::Controller;
+
+        let view = AbsenceView::load(&state, now).await.unwrap();
+        assert!(view.is_lost(&week));
+        assert!(!view.is_lost(&recent));
+        assert!(!view.is_lost(&controller));
+        assert_eq!(view.remove_at(&controller), None);
+
+        let fleet = state.load_merged_nodes().await.unwrap();
+        let counted = without_lost(&state, fleet).await.unwrap();
+        assert!(counted.iter().all(|n| n.node_id != week.node_id));
+        assert!(counted.iter().any(|n| n.node_id == recent.node_id));
+    }
+
+    #[tokio::test]
+    async fn nobody_is_lost_after_the_whole_cluster_was_off() {
+        let state = single_node_state().await;
+        let off_since = Utc::now();
+        record_observation(&state, off_since).await.unwrap();
+        let worker = add_worker(&state, 11, off_since).await;
+
+        let back_on = off_since + Duration::days(60);
+        record_observation(&state, back_on).await.unwrap();
+        let view = AbsenceView::load(&state, back_on).await.unwrap();
+        assert!(!view.is_lost(&worker));
+        assert_eq!(view.silence(&worker), Duration::zero());
+    }
+
+    #[tokio::test]
+    async fn controller_restarts_do_not_reset_the_count() {
+        let state = single_node_state().await;
+        let start = Utc::now();
+        let worker = add_worker(&state, 11, start).await;
+        for hours in (0..=8 * 24).step_by(12) {
+            let now = start + Duration::hours(hours);
+            record_observation(&state, now).await.unwrap();
+        }
+
+        let now = start + Duration::days(8);
+        let view = AbsenceView::load(&state, now).await.unwrap();
+        assert!(view.is_lost(&worker));
+    }
+
+    #[tokio::test]
+    async fn upgrading_to_this_version_starts_the_count_afresh() {
+        let state = single_node_state().await;
+        let now = Utc::now();
+        let worker = add_worker(&state, 11, now - Duration::days(200)).await;
+        let view = AbsenceView::load(&state, now).await.unwrap();
+        assert!(!view.is_lost(&worker), "nothing observed yet");
+    }
+}

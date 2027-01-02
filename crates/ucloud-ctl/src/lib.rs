@@ -1,3 +1,4 @@
+mod absence;
 pub mod acme;
 mod catch_up;
 pub mod distro;
@@ -15,6 +16,8 @@ pub mod server;
 pub mod state;
 pub mod storage;
 pub mod store;
+#[cfg(test)]
+mod testing;
 pub mod upgrade;
 
 pub use error::CtlError;
