@@ -206,7 +206,11 @@ class Cluster:
                         vm.name, vm.ssh_port, self.key, tar, name
                     )
 
-    def install(self, deb: Path) -> None:
+    def install(
+        self, deb: Path, add_flags: dict[str, list[str]] | None = None
+    ) -> None:
+        """Installs all nodes. `add_flags` has extra flags for
+        `clu node add`, by worker."""
         log(f"installing {deb.name} on all nodes")
         ssh_args = ["--ssh", "ubuntu@127.0.0.1", "--ssh-key", str(self.key)]
         run_clu(
@@ -237,6 +241,7 @@ class Cluster:
                 "--node-endpoint",
                 f"{NODE_IPS[name]}:51820",
                 "--keep-breakglass-ssh",
+                *(add_flags or {}).get(name, []),
                 *ssh_args,
                 "--ssh-port",
                 str(self.vms[name].ssh_port),

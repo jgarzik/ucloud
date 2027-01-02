@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Rootless 3-VM QEMU/KVM proof that workers can leave, planned or not.
 
-  1. Boots a controller and two workers with Longhorn, and starts a pod that
-     writes to a replicated volume on `worker-1`.
+  1. Boots a controller and two workers with Longhorn, one of them added with
+     a leaving date, and starts a pod that writes to a replicated volume on
+     `worker-1`.
   2. Gives `worker-1` a leaving date two days ahead. Nothing may be stopped
      while a node-local volume is in use there. Once that is gone, the pod and
      all volume copies must move while the node stays in the cluster.
@@ -157,14 +158,29 @@ class LifecycleCluster(Cluster):
         return len(self.ssh("node1", "sudo wg show wg0 peers").split())
 
 
-def set_until(cluster: LifecycleCluster, when: str, *flags: str) -> None:
-    command = ("node", "set-until", "worker-1", when, *flags)
+def set_until(
+    cluster: LifecycleCluster,
+    when: str,
+    *flags: str,
+    worker: str = "worker-1",
+) -> None:
+    command = ("node", "set-until", worker, when, *flags)
     log(cluster.clu_sudo(*command).strip())
 
 
 def utc_date(days_ahead: int) -> str:
     today = dt.datetime.now(dt.timezone.utc).date()
     return (today + dt.timedelta(days=days_ahead)).isoformat()
+
+
+def verify_date_set_while_adding(cluster: LifecycleCluster) -> None:
+    absence = cluster.clu("node", "absence")
+    log(absence)
+    assert utc_date(60) in absence
+    assert f"starts to move {utc_date(57)}" in absence
+    assert f"leaves {utc_date(60)}" in cluster.clu("node", "list")
+    assert not cluster.is_cordoned("worker-2")
+    set_until(cluster, "never", worker="worker-2")
 
 
 def start_keeper(cluster: LifecycleCluster) -> None:
@@ -379,7 +395,9 @@ def main() -> int:
         debs = work / "debs"
         debs.mkdir()
         cluster.boot()
-        cluster.install(build_deb(bin_dir, debs, OLD_VERSION))
+        deb = build_deb(bin_dir, debs, OLD_VERSION)
+        cluster.install(deb, {"worker-2": ["--until", utc_date(60)]})
+        verify_date_set_while_adding(cluster)
         log("waiting for Longhorn on all three nodes")
         wait_until(
             "Longhorn on 3 nodes",
