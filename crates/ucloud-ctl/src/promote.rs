@@ -289,7 +289,7 @@ pub async fn commit_node_promote(
     // trusted only after its record says that it is a controller.
     let node_key = format!("/ucloud/nodes/{}", node.node_id);
     let node = change_role(&state, &node_key, NodeRole::Controller).await?;
-    publish_or_demote(&state, &node, &req.updated_manifest).await?;
+    admit_or_demote(&state, &node, &req.updated_manifest).await?;
 
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
@@ -303,13 +303,6 @@ pub async fn commit_node_promote(
     let etcd_initial_cluster = build_etcd_initial_cluster(&all_nodes);
     let manifest = state.refresh_manifest_cache().await?;
     sync_controller_acme_endpoints(&state, &all_nodes).await;
-
-    let peer_url = format!("https://{}:2480", node.wireguard_ip);
-    if let Err(err) = state.store().etcd_add_member(&peer_url, true).await {
-        let _ = change_role(&state, &node_key, NodeRole::Worker).await;
-        let _ = state.refresh_manifest_cache().await;
-        return Err(err);
-    }
 
     let payload = build_promotion_apply_payload(
         &state,
@@ -525,23 +518,40 @@ fn validate_manifest_has_controller_cas(
     Ok(())
 }
 
-/// Preserves any existing WireGuard PSK (such as the worker's live ML-KEM-1024
-/// PSK with `node1`) so `wg0` never drops mid-promotion, while generating fresh
-/// 256-bit PSKs for peers that do not yet share a PSK.
-/// Publishes the manifest that makes the new controller's CAs trusted. If that
-/// fails, the node becomes a worker again.
-async fn publish_or_demote(
+/// Adds the new controller to `ucloud-etcd` as a learner and then makes its
+/// CAs trusted. If either fails, the node becomes a worker again. Publishing
+/// comes last, so a worker never has trusted CAs.
+async fn admit_or_demote(
     state: &AppState,
     node: &NodeRecord,
     manifest: &GlobalManifest,
 ) -> Result<(), CtlError> {
-    let Err(err) = publish_manifest(state, manifest).await else {
+    let Err(err) = admit_controller(state, node, manifest).await else {
         return Ok(());
     };
+    // The write may have succeeded although its answer was lost.
+    let stored = state.current_manifest().await?;
+    if validate_manifest_has_controller_cas(&stored, &node.node_id).is_ok() {
+        return Ok(());
+    }
     let node_key = format!("/ucloud/nodes/{}", node.node_id);
     change_role(state, &node_key, NodeRole::Worker).await?;
     let _ = uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
     Err(err)
+}
+
+async fn admit_controller(
+    state: &AppState,
+    node: &NodeRecord,
+    manifest: &GlobalManifest,
+) -> Result<(), CtlError> {
+    let peer_url = format!("https://{}:2480", node.wireguard_ip);
+    let member = state.store().etcd_add_member(&peer_url, true).await?;
+    let published = publish_manifest(state, manifest).await;
+    if published.is_err() {
+        let _ = state.store().etcd_remove_member(&member).await;
+    }
+    published
 }
 
 /// Replaces the manifest with a newer one. The stored one is read again each
@@ -579,7 +589,8 @@ async fn change_role(
         else {
             break;
         };
-        if node.state == NodeState::Revoked {
+        // Another request may have promoted the node in the meantime.
+        if node.state == NodeState::Revoked || node.role == role {
             break;
         }
         node.role = role;
@@ -589,10 +600,13 @@ async fn change_role(
         }
     }
     Err(CtlError::Conflict(
-        "the worker was revoked or changed during its promotion".into(),
+        "the node was revoked, promoted, or changed in the meantime".into(),
     ))
 }
 
+/// Preserves any existing WireGuard PSK (such as the worker's live ML-KEM-1024
+/// PSK with `node1`) so `wg0` never drops mid-promotion, while generating fresh
+/// 256-bit PSKs for peers that do not yet share a PSK.
 async fn assign_controller_psks_preserving_existing(
     state: &AppState,
     all_nodes: &[NodeRecord],
@@ -710,6 +724,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(promoted.role, NodeRole::Controller);
+        // A second request at the same time must not go on, or its failure
+        // would demote the controller.
+        let again = change_role(&state, &key, NodeRole::Controller).await;
+        assert!(matches!(again, Err(CtlError::Conflict(_))));
 
         let revoked = NodeRecord {
             state: NodeState::Revoked,
@@ -736,9 +754,14 @@ mod tests {
 
         let mut manifest = state.current_manifest().await.unwrap();
         manifest.authoritative.org_name = "forged".into();
-        assert!(publish_or_demote(&state, &node, &manifest).await.is_err());
+        assert!(admit_or_demote(&state, &node, &manifest).await.is_err());
         let stored: NodeRecord =
             get_json(state.store(), &key).await.unwrap().unwrap();
         assert_eq!(stored, worker);
+        let members = state.store().etcd_list_members().await.unwrap();
+        let peer = worker.wireguard_ip.to_string();
+        assert!(members
+            .iter()
+            .all(|m| m.peer_urls.iter().all(|u| !u.contains(&peer))));
     }
 }
