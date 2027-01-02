@@ -29,8 +29,10 @@ const SYSTEM_FOLDERS: [&str; 6] = [
     "/var/lib/kubelet",
 ];
 
-/// Connections to storage that other machines may be using too.
-const SHARED_TRANSPORTS: [&str; 4] = ["iscsi", "fc", "fcoe", "usb"];
+/// Connections that only lead to disks of this machine. Everything else may be
+/// removable, or in use by other machines too.
+const LOCAL_TRANSPORTS: [&str; 6] =
+    ["nvme-pcie", "sata", "sas", "ata", "spi", "virtio"];
 
 /// Device names that are virtual or reached through a network.
 const IGNORED_NAMES: [&str; 9] = [
@@ -166,7 +168,6 @@ fn judge(
     if let Some(verdict) = judge_mounted(device) {
         return verdict;
     }
-    let tran = disk.tran.as_deref().unwrap_or_default();
     let has_type = |kind: &str| device.fstype.as_deref() == Some(kind);
     let is_whole_disk = device.name == disk.name;
     let is_blank = is_empty(device.fstype.as_deref())
@@ -177,7 +178,7 @@ fn judge(
     } else if disk.ro || device.ro {
         SkipReason::ReadOnly
     } else if disk.rm
-        || SHARED_TRANSPORTS.contains(&tran)
+        || !is_local(disk)
         || device.kind == "mpath"
         || has_type("mpath_member")
     {
@@ -194,6 +195,14 @@ fn judge(
         return Verdict::Claim;
     };
     Verdict::Skip(reason)
+}
+
+/// Hardware RAID controllers and hypervisors do not name a connection.
+fn is_local(disk: &BlockDevice) -> bool {
+    match disk.tran.as_deref() {
+        None | Some("") => !disk.name.starts_with("nvme"),
+        Some(tran) => LOCAL_TRANSPORTS.contains(&tran),
+    }
 }
 
 /// Judges a device that is in use, or returns `None` if it is not mounted.
@@ -454,7 +463,8 @@ mod tests {
 
     #[test]
     fn removable_shared_and_read_only_disks_are_never_claimed() {
-        for tran in SHARED_TRANSPORTS {
+        // `nvme` alone does not say whether there is a network in between.
+        for tran in ["iscsi", "fc", "usb", "nvme-tcp", "nvme", "new"] {
             let mut disk = device("sdb", "disk", TIB);
             disk.tran = Some(tran.into());
             let found = second_disk(disk, Occasion::Joining);
@@ -495,7 +505,7 @@ mod tests {
     #[test]
     fn reads_what_lsblk_prints() {
         let raw = r#"{"name": "nvme0n1", "size": 512110190592, "ro": false,
-            "rm": false, "type": "disk", "tran": "nvme", "model": "X",
+            "rm": false, "type": "disk", "tran": "nvme-pcie", "model": "X",
             "fstype": null, "pttype": null, "mountpoints": [null]}"#;
         let disk: BlockDevice = serde_json::from_str(raw).unwrap();
         assert_eq!(second_disk(disk, Occasion::Running), Verdict::Claim);

@@ -1,11 +1,12 @@
 //! Reports the filesystems that take volumes, and the devices that do not.
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::fs::{DirBuilder, Metadata};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
 
-use anyhow::{Context, Result};
-use tracing::warn;
+use anyhow::{bail, Context, Result};
 use ucloud_core::{DiskDevice, RootFilesystemStats, UnusedDevice};
 
 use crate::claim::{claim_failure, list_block_devices, DISKS_DIR};
@@ -14,6 +15,9 @@ use crate::os::{
     discover_storage_fs, nearest_existing_path,
     resolve_storage_media_for_path, UCLOUD_STORAGE_DATA_PATH,
 };
+
+const ROOT: u32 = 0;
+const STICKY: u32 = 0o1000;
 
 /// What the disks of this node contribute besides the main filesystem.
 #[derive(Debug, Clone, Default)]
@@ -26,41 +30,38 @@ pub struct Contribution {
 pub fn discover_contribution(disks: &[DiskDevice]) -> Result<Contribution> {
     let findings = analyze(&list_block_devices()?, Occasion::Running);
     let main = nearest_existing_path(Path::new(UCLOUD_STORAGE_DATA_PATH));
-    let filesystems = other_filesystems(&findings, &main)?
-        .iter()
-        .filter_map(|mountpoint| match share(mountpoint, disks) {
-            Ok(stats) => Some(stats),
-            Err(err) => {
-                warn!(
-                    at = %mountpoint.display(),
-                    error = %format!("{err:#}"),
-                    "cannot store volumes in this filesystem"
-                );
-                None
-            }
-        })
-        .collect();
-    Ok(Contribution {
-        filesystems,
+    let mut contribution = Contribution {
+        filesystems: Vec::new(),
         unused: findings.iter().filter_map(unused_device).collect(),
-    })
+    };
+    for (finding, mountpoint) in other_filesystems(&findings, &main)? {
+        match share(mountpoint, disks) {
+            Ok(stats) => contribution.filesystems.push(stats),
+            Err(err) => contribution
+                .unused
+                .push(describe(finding, format!("{err:#}"))),
+        }
+    }
+    Ok(contribution)
 }
 
-/// The mount points of all shared filesystems except the one that holds
-/// `main`. Each filesystem counts once, however often it is mounted.
-fn other_filesystems(
-    findings: &[Finding],
+/// All shared filesystems except the one that holds `main`, with their mount
+/// points. Each filesystem counts once, however often it is mounted.
+fn other_filesystems<'a>(
+    findings: &'a [Finding],
     main: &Path,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<(&'a Finding, &'a Path)>> {
     let main_id = filesystem_id(main)?;
     let mut seen = BTreeSet::from([main_id]);
     Ok(findings
         .iter()
         .filter_map(|finding| match &finding.verdict {
-            Verdict::Share { mountpoint } => Some(PathBuf::from(mountpoint)),
+            Verdict::Share { mountpoint } => {
+                Some((finding, Path::new(mountpoint)))
+            }
             Verdict::Claim | Verdict::Skip(_) => None,
         })
-        .filter(|at| filesystem_id(at).is_ok_and(|id| seen.insert(id)))
+        .filter(|(_, at)| filesystem_id(at).is_ok_and(|id| seen.insert(id)))
         .collect())
 }
 
@@ -80,10 +81,41 @@ fn share(
     if mountpoint.starts_with(DISKS_DIR) {
         stats.reserved_bytes = reserve_of_claimed_disk(&stats);
     }
-    // Longhorn does not create the folder of a disk that is added later.
-    std::fs::create_dir_all(stats.volumes_path())
-        .context("creating the folder for volumes")?;
+    prepare_folder(mountpoint, Path::new(&stats.volumes_path()), ROOT)?;
     Ok(stats)
+}
+
+/// Creates the folder for volumes, which Longhorn does not do by itself.
+///
+/// The filesystem may have been used by others. Nobody but `owner` may be able
+/// to replace the folder, or to point it to another place.
+fn prepare_folder(mountpoint: &Path, folder: &Path, owner: u32) -> Result<()> {
+    let top = std::fs::symlink_metadata(mountpoint)?;
+    // In a sticky folder, others can only replace their own files.
+    let is_sticky = top.mode() & STICKY != 0;
+    if top.uid() != owner || (is_writable_by_others(&top) && !is_sticky) {
+        bail!("other users can change its top folder");
+    }
+    match DirBuilder::new().mode(0o700).create(folder) {
+        Err(err) if err.kind() != ErrorKind::AlreadyExists => {
+            return Err(err).context("creating the folder for volumes");
+        }
+        _ => {}
+    }
+    let found = std::fs::symlink_metadata(folder)?;
+    let is_ours = found.is_dir()
+        && found.uid() == owner
+        && found.dev() == top.dev()
+        && !is_writable_by_others(&found);
+    if !is_ours {
+        bail!("{} belongs to something else", folder.display());
+    }
+    Ok(())
+}
+
+fn is_writable_by_others(folder: &Metadata) -> bool {
+    const GROUP_OR_OTHERS_WRITE: u32 = 0o022;
+    folder.mode() & GROUP_OR_OTHERS_WRITE != 0
 }
 
 /// Nothing but volumes is stored on a claimed disk, so it needs less free
@@ -103,15 +135,21 @@ fn unused_device(finding: &Finding) -> Option<UnusedDevice> {
         Verdict::Claim => claim_failure(&finding.device)
             .unwrap_or_else(|| "blank; will be formatted soon".to_string()),
     };
-    Some(UnusedDevice {
+    Some(describe(finding, reason))
+}
+
+fn describe(finding: &Finding, reason: String) -> UnusedDevice {
+    UnusedDevice {
         path: finding.path.to_string_lossy().into_owned(),
         size_bytes: finding.size_bytes,
         reason,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     const GIB: u64 = 1 << 30;
@@ -137,10 +175,42 @@ mod tests {
         let twice = [shared.clone(), shared];
 
         let found = other_filesystems(&twice, &here).unwrap();
-        assert_eq!(found, Vec::<PathBuf>::new());
+        assert_eq!(found, []);
         // `/proc` stands for any other filesystem.
         let found = other_filesystems(&twice, Path::new("/proc")).unwrap();
-        assert_eq!(found, [here]);
+        assert_eq!(found, [(&twice[0], here.as_path())]);
+    }
+
+    #[test]
+    fn folder_for_volumes_cannot_be_planted_by_others() {
+        let top = std::env::temp_dir()
+            .join(format!("clud-sharing-{}", uuid::Uuid::new_v4()));
+        let folder = top.join("ucloud-storage");
+        let set_mode = |path: &Path, mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(path, mode).unwrap();
+        };
+        std::fs::create_dir(&top).unwrap();
+        set_mode(&top, 0o755);
+        let me = std::fs::metadata(&top).unwrap().uid();
+        let prepare = |owner| prepare_folder(&top, &folder, owner);
+
+        assert!(prepare(me + 1).is_err(), "somebody else owns the top");
+        set_mode(&top, 0o777);
+        assert!(prepare(me).is_err(), "everybody can rename the folder");
+        assert!(!folder.exists());
+
+        set_mode(&top, 0o755);
+        std::os::unix::fs::symlink("/", &folder).unwrap();
+        assert!(prepare(me).is_err(), "a link leads elsewhere");
+        std::fs::remove_file(&folder).unwrap();
+
+        prepare(me).unwrap();
+        assert_eq!(std::fs::metadata(&folder).unwrap().mode() & 0o777, 0o700);
+        prepare(me).unwrap();
+        set_mode(&folder, 0o1777);
+        assert!(prepare(me).is_err(), "others can write to the folder");
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Formats and mounts the unused disks of a node for the storage pools.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -98,9 +98,42 @@ pub fn list_block_devices() -> Result<Vec<BlockDevice>> {
         LIST_TIMEOUT,
     )
     .context("listing disks failed or took too long")?;
-    let tree: Lsblk =
+    let mut tree: Lsblk =
         serde_json::from_str(&raw).context("reading the list of disks")?;
+    for disk in &mut tree.blockdevices {
+        if disk.name.starts_with("nvme") {
+            disk.tran = nvme_transport(Path::new("/sys/block"), &disk.name);
+        }
+    }
     Ok(tree.blockdevices)
+}
+
+/// How an NVMe disk is connected, such as `nvme-pcie` or `nvme-tcp`. `lsblk`
+/// calls all of them `nvme`. Returns `None` unless all paths to it agree.
+fn nvme_transport(sys_block: &Path, name: &str) -> Option<String> {
+    let device = sys_block.join(name).join("device");
+    let read = |controller: &Path| {
+        std::fs::read_to_string(controller.join("transport")).ok()
+    };
+    let transport = read(&device).or_else(|| {
+        // With multipath support, this is a subsystem with its controllers.
+        let controllers =
+            std::fs::read_dir(&device).ok()?.flatten().filter(|entry| {
+                is_nvme_controller(&entry.file_name().to_string_lossy())
+            });
+        let paths: Option<BTreeSet<String>> =
+            controllers.map(|entry| read(&entry.path())).collect();
+        let mut paths = paths?.into_iter();
+        paths.next().filter(|_| paths.next().is_none())
+    })?;
+    Some(format!("nvme-{}", transport.trim()))
+}
+
+/// Whether `name` is like `nvme0`, and not like the disk `nvme0n1`.
+fn is_nvme_controller(name: &str) -> bool {
+    name.strip_prefix("nvme").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 fn claim(finding: &Finding, occasion: Occasion) -> Result<PathBuf> {
@@ -194,6 +227,28 @@ mod tests {
         std::fs::write(dir.join("state.json"), "{}").unwrap();
         assert_eq!(occasion_for(&dir), Occasion::Running);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nvme_disks_behind_a_network_are_told_apart() {
+        let sys = scratch_file("sys");
+        let connect = |folder: &str, transport: &str| {
+            let at = sys.join(folder);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("transport"), transport).unwrap();
+        };
+        connect("nvme0n1/device", "pcie\n");
+        connect("nvme1n1/device", "tcp\n");
+        connect("nvme2n1/device/nvme2", "pcie\n");
+        connect("nvme3n1/device/nvme3", "pcie\n");
+        connect("nvme3n1/device/nvme4", "rdma\n");
+
+        let found = ["nvme0n1", "nvme1n1", "nvme2n1", "nvme3n1", "nvme9n1"]
+            .map(|name| nvme_transport(&sys, name));
+        std::fs::remove_dir_all(&sys).unwrap();
+        let found = found.each_ref().map(Option::as_deref);
+        let pcie = Some("nvme-pcie");
+        assert_eq!(found, [pcie, Some("nvme-tcp"), pcie, None, None]);
     }
 
     #[test]
