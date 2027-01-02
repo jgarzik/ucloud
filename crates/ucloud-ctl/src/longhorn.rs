@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use ucloud_core::{NodeRecord, NodeState};
 
 use crate::distro::load_package_record;
@@ -69,8 +69,9 @@ fn node_down_policy(settings: Option<&Value>) -> &str {
 /// Lets Longhorn drop nodes that left the cluster.
 ///
 /// Longhorn does so by itself, but not while a node is still marked as taking
-/// volumes. A server that joins later under the same name could not provide
-/// storage, because Longhorn would expect the old disk.
+/// volumes or has old copies, and it does not try again later. A server that
+/// joins under the same name could not provide storage, because Longhorn would
+/// expect the old disk.
 async fn forget_removed_nodes(
     kc_path: &Path,
     fleet: &[NodeRecord],
@@ -80,13 +81,19 @@ async fn forget_removed_nodes(
     for hostname in find_removed_nodes(&known, fleet) {
         let patch = json!({ "spec": { "allowScheduling": false } });
         patch_longhorn(kc_path, "nodes.longhorn.io", hostname, &patch).await?;
-        info!(node = %hostname, "told Longhorn that a node is gone for good");
+        let delete = ["delete", "nodes.longhorn.io", hostname];
+        match kubectl(kc_path, &delete, &["--wait=false"]).await {
+            Ok(_) => info!(node = %hostname, "removed old node from Longhorn"),
+            Err(why) => {
+                debug!(node = %hostname, why, "Longhorn keeps old node for now");
+            }
+        }
     }
     Ok(())
 }
 
 /// Names nodes that are gone from Kubernetes and from `fleet`, but that
-/// Longhorn still holds ready for volumes.
+/// Longhorn still has on record.
 fn find_removed_nodes<'a>(
     known: &'a [Value],
     fleet: &[NodeRecord],
@@ -99,7 +106,8 @@ fn find_removed_nodes<'a>(
     let (revoked, members) = (names(revoked), names(members));
     known
         .iter()
-        .filter(|n| n["spec"]["allowScheduling"] == true && is_gone(n))
+        .filter(|n| n["metadata"]["deletionTimestamp"].is_null())
+        .filter(|n| is_gone(n))
         .filter_map(|n| n["metadata"]["name"].as_str())
         .filter(|name| revoked.contains(*name) && !members.contains(*name))
         .collect()
@@ -182,8 +190,9 @@ mod tests {
         ];
         assert_eq!(find_removed_nodes(&known, &fleet), ["worker-11"]);
 
-        let already_told = [longhorn_node("worker-11", false, gone)];
-        assert_eq!(find_removed_nodes(&already_told, &fleet), [""; 0]);
+        // Longhorn refuses while old copies remain, so this must try again.
+        let refused_before = [longhorn_node("worker-11", false, gone)];
+        assert_eq!(find_removed_nodes(&refused_before, &fleet), ["worker-11"]);
     }
 
     #[test]

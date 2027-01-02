@@ -51,7 +51,7 @@ max_concurrent_nodes = 1
 
 [storage]
 phase1_local_path = true
-distributed_block_engine = "longhorn" # activates once enrolled nodes >= min_nodes
+distributed_block_engine = "longhorn" # installed once enrolled nodes >= min_nodes
 object_storage_engine = "garage"
 auto_enable_distributed_min_nodes = 1
 

@@ -1006,6 +1006,18 @@ pub fn is_longhorn_enabled_for_fleet(
     enrolled >= min_nodes
 }
 
+/// Whether there is a Longhorn to look after. Once installed, it needs that
+/// even when nodes leave and too few remain to have it installed.
+async fn is_longhorn_installed(
+    state: &AppState,
+    kc_path: &Path,
+) -> Result<bool, String> {
+    if state.config().storage.distributed_block_engine != "longhorn" {
+        return Ok(false);
+    }
+    Ok(probe_longhorn_manager_version(kc_path).await?.is_some())
+}
+
 /// Probes the installed `longhorn-manager` DaemonSet image version.
 /// Distinguishes `NotFound` (`Ok(None)`) from transient `kubectl` failures
 /// (`Err`) so an API hiccup can never misclassify an existing cluster as a
@@ -1330,7 +1342,9 @@ pub async fn reconcile_cluster_storage(
     let nodes = load_effective_nodes(state)
         .await
         .map_err(|e| e.to_string())?;
-    if !is_longhorn_enabled_for_fleet(state, &nodes) {
+    if !is_longhorn_enabled_for_fleet(state, &nodes)
+        && !is_longhorn_installed(state, kc_path).await?
+    {
         return Ok(());
     }
 
