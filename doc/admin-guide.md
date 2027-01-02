@@ -433,10 +433,16 @@ Offline nodes do not hold up an upgrade. A node counts as offline after two
 minutes without a heartbeat:
 
 - **Offline workers** are skipped once every other node is done. `clu upgrade
-  status` lists them. When they are back, run `clu sudo clu upgrade` again.
+  status` lists them. Each one upgrades by itself after it reconnects, to the
+  versions you approved for the rest of the cluster. Pausing maintenance
+  (`clu sudo clu maintenance pause`) holds this back.
 - **An offline controller** pauses the upgrade, because workers wait until every
   controller runs the new version. Bring it back and run `clu sudo clu upgrade
   retry`, or stop with `clu sudo clu upgrade abort`.
+
+A returning worker gets one automatic attempt. If that fails, `clu upgrade
+status` shows the reason and the cluster carries on without waiting. Run `clu
+sudo clu upgrade` to try again.
 
 ## Service exposure
 

@@ -525,6 +525,12 @@ pub async fn try_distro_tx_status(
         Err(err) if is_not_found_err(&err) => return Ok(false),
         Err(err) => return Err(err),
     };
+    if !resp.awaiting_catch_up.is_empty() {
+        println!(
+            "Offline, will upgrade on reconnecting: {}",
+            resp.awaiting_catch_up.join(", ")
+        );
+    }
     if let Some(tx) = &resp.active {
         print_transaction(tx, "Active");
         return Ok(true);
@@ -1141,8 +1147,13 @@ fn print_transaction(tx: &DistroTransaction, heading: &str) {
             n.phase
         );
     }
+    let skipped_note = if tx.state == DistroTransactionState::Aborted {
+        "skipped: offline"
+    } else {
+        "skipped: offline; upgrades when it reconnects"
+    };
     for n in &tx.skipped_nodes {
-        println!("    - {:<18} (worker    ) skipped: offline", n.hostname);
+        println!("    - {:<18} (worker    ) {skipped_note}", n.hostname);
     }
     if let Some(reason) = &tx.pause_reason {
         println!("  Pause reason: {reason}");

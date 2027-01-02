@@ -581,7 +581,10 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   `.tgz` delivered inline via `chartContent` (`HelmChart`), and coordinated
   `NodeReboot` phases—inside one durable HA-CAS transaction. Host drivers
   auto-rollback failed nodes and trip the circuit breaker (`Paused`), while
-  stateful Kubernetes drivers never blindly downgrade CRDs or storage.
+  stateful Kubernetes drivers never blindly downgrade CRDs or storage. Workers
+  that stay offline are skipped; `ucloud-ctl` records the exact phases each one
+  missed and replays them when it reconnects. Replaying, rather than solving
+  again, keeps a returning node from installing a release no admin approved.
 
 ## Core security invariants
 

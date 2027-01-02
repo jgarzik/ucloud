@@ -268,6 +268,10 @@ pub struct DistroTransaction {
     /// Workers left behind because they were offline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_nodes: Vec<SkippedNode>,
+    /// Set when this transaction upgrades only one worker that was offline
+    /// during an earlier upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up_node: Option<NodeId>,
     /// Diagnostic explanation when `state == Paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
@@ -299,6 +303,9 @@ pub struct DistroTransactionStatusResponse {
     /// Most recently completed or aborted transaction, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<DistroTransaction>,
+    /// Hostnames of offline workers that upgrade once they reconnect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_catch_up: Vec<String>,
 }
 
 /// Host-scoped distro phase directive sent to `clud` on heartbeat responses.

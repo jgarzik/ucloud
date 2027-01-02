@@ -1,4 +1,5 @@
 pub mod acme;
+mod catch_up;
 pub mod distro;
 pub mod distro_tx;
 pub mod elevation;

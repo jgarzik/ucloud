@@ -28,6 +28,10 @@ use ucloud_distro::{
 };
 use uuid::Uuid;
 
+use crate::catch_up::{
+    catch_up_artifact_digests, forget_catch_up, hosts_awaiting_catch_up,
+    record_catch_ups, start_next_catch_up,
+};
 use crate::distro::{
     deep_merge_json, ensure_cached_artifact, gc_distro_cache,
     hydrate_cluster_package_state, load_active_catalog, load_package_record,
@@ -147,6 +151,7 @@ pub async fn create_distro_transaction(
             phases: Vec::new(),
             current_nodes: Vec::new(),
             skipped_nodes: Vec::new(),
+            catch_up_node: None,
             pause_reason: None,
             drain_override,
             include_os,
@@ -171,6 +176,7 @@ pub async fn create_distro_transaction(
         phases: plan.phases,
         current_nodes,
         skipped_nodes: Vec::new(),
+        catch_up_node: None,
         pause_reason: None,
         drain_override,
         include_os,
@@ -195,7 +201,7 @@ pub async fn create_distro_transaction(
     Ok(tx)
 }
 
-fn spawn_background_prewarm(state: AppState, phase: PlannedPhase) {
+pub(crate) fn spawn_background_prewarm(state: AppState, phase: PlannedPhase) {
     // Pre-warm phase 0 artifacts asynchronously so POST /v1/distro/upgrade
     // never exceeds the CLI's 30s request timeout on slow links.
     tokio::spawn(async move {
@@ -249,7 +255,11 @@ pub async fn get_distro_transaction_status(
     let last =
         get_json::<DistroTransaction>(state.store(), LAST_DISTRO_TX_KEY)
             .await?;
-    Ok(Json(DistroTransactionStatusResponse { active, last }))
+    Ok(Json(DistroTransactionStatusResponse {
+        active,
+        last,
+        awaiting_catch_up: hosts_awaiting_catch_up(&state).await?,
+    }))
 }
 
 /// `POST /v1/distro/transactions/retry` — resumes a `Paused` transaction.
@@ -314,7 +324,7 @@ pub async fn abort_distro_transaction(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
 
-    let Some(mut tx) =
+    let Some(tx) =
         get_json::<DistroTransaction>(state.store(), ACTIVE_DISTRO_TX_KEY)
             .await?
     else {
@@ -322,6 +332,18 @@ pub async fn abort_distro_transaction(
             "active Cluster Distribution transaction".into(),
         ));
     };
+    Ok(Json(archive_aborted_tx(&state, tx).await?))
+}
+
+/// Ends `tx` without finishing it. An aborted catch-up is not tried again, so
+/// a worker that cannot upgrade never blocks the cluster in a loop.
+async fn archive_aborted_tx(
+    state: &AppState,
+    mut tx: DistroTransaction,
+) -> Result<DistroTransaction, CtlError> {
+    if let Some(node_id) = &tx.catch_up_node {
+        forget_catch_up(state, node_id).await?;
+    }
 
     for node in &tx.current_nodes {
         if matches!(
@@ -341,8 +363,8 @@ pub async fn abort_distro_transaction(
     put_json(state.store(), LAST_DISTRO_TX_KEY, &tx).await?;
     let _ = state.store().delete(ACTIVE_DISTRO_TX_KEY).await;
     let _ = state.store().delete(K8S_PHASE_LOCK_KEY).await;
-    gc_distro_cache(&state, &BTreeSet::new()).await;
-    Ok(Json(tx))
+    gc_distro_cache(state, &catch_up_artifact_digests(state).await?).await;
+    Ok(tx)
 }
 
 /// Evaluates whether `node_id` should receive a [`HeartbeatDistroDirective`]
@@ -599,7 +621,7 @@ pub async fn tick_distro_transaction(state: &AppState) {
 }
 
 async fn tick_distro_transaction_at(state: &AppState, now: DateTime<Utc>) {
-    let Ok(Some((mut tx, rev))) = get_json_with_rev::<DistroTransaction>(
+    let Ok(active) = get_json_with_rev::<DistroTransaction>(
         state.store(),
         ACTIVE_DISTRO_TX_KEY,
     )
@@ -607,8 +629,26 @@ async fn tick_distro_transaction_at(state: &AppState, now: DateTime<Utc>) {
     else {
         return;
     };
+    let Some((mut tx, rev)) = active else {
+        if let Err(err) = start_next_catch_up(state, now).await {
+            warn!(error = %err, "failed checking for returning workers");
+        }
+        return;
+    };
     if tx.state == DistroTransactionState::Completed {
         let _ = archive_and_clear_completed_tx(state, &tx).await;
+        return;
+    }
+    if tx.state == DistroTransactionState::Paused && tx.catch_up_node.is_some()
+    {
+        // No admin is watching a catch-up, so a failed one must not sit there
+        // blocking upgrades and maintenance for the whole cluster.
+        warn!(
+            tx_id = %tx.tx_id,
+            reason = tx.pause_reason.as_deref().unwrap_or("unknown"),
+            "upgrade of a returning worker failed; giving up"
+        );
+        let _ = archive_aborted_tx(state, tx).await;
         return;
     }
     if tx.state != DistroTransactionState::Running {
@@ -1230,10 +1270,7 @@ async fn advance_after_phase_done_cas(
         }
 
         tx.current_phase_index = next_idx;
-        tx.current_nodes = build_phase_nodes(state, &next_phase).await?;
-        tx.current_nodes.retain(|n| {
-            !tx.skipped_nodes.iter().any(|s| s.node_id == n.node_id)
-        });
+        tx.current_nodes = phase_nodes_for_tx(state, &tx, &next_phase).await?;
         tx.updated_at = Utc::now();
         if compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
             .await?
@@ -1330,10 +1367,11 @@ async fn archive_and_clear_completed_tx(
     state: &AppState,
     tx: &DistroTransaction,
 ) -> Result<(), CtlError> {
+    record_catch_ups(state, tx).await?;
     put_json(state.store(), LAST_DISTRO_TX_KEY, tx).await?;
     let _ = state.store().delete(ACTIVE_DISTRO_TX_KEY).await;
 
-    let mut keep = BTreeSet::new();
+    let mut keep = catch_up_artifact_digests(state).await?;
     for phase in &tx.phases {
         if phase.package == "ucloud-node" {
             for art in phase.artifacts.values() {
@@ -1382,6 +1420,22 @@ async fn prewarm_phase_artifacts(
         }
     }
     Ok(())
+}
+
+/// Nodes that take part in `phase` of `tx`.
+pub(crate) async fn phase_nodes_for_tx(
+    state: &AppState,
+    tx: &DistroTransaction,
+    phase: &PlannedPhase,
+) -> Result<Vec<NodeUpgradeProgress>, CtlError> {
+    let mut nodes = build_phase_nodes(state, phase).await?;
+    nodes.retain(|n| {
+        let skipped = tx.skipped_nodes.iter().any(|s| s.node_id == n.node_id);
+        let in_scope =
+            tx.catch_up_node.as_ref().is_none_or(|id| id == &n.node_id);
+        in_scope && !skipped
+    });
+    Ok(nodes)
 }
 
 /// Nodes already running the target version have nothing to do, so a repeated
@@ -1782,6 +1836,7 @@ mod tests {
             phases,
             current_nodes,
             skipped_nodes: Vec::new(),
+            catch_up_node: None,
             pause_reason: None,
             drain_override: None,
             include_os: false,
@@ -1949,6 +2004,188 @@ mod tests {
         );
     }
 
+    /// Runs a finished upgrade that skipped `worker`, which then returns.
+    async fn upgrade_without(
+        state: &AppState,
+        worker: &NodeId,
+        phases: Vec<PlannedPhase>,
+        now: DateTime<Utc>,
+    ) {
+        let mut nodes = build_phase_nodes(state, &phases[0]).await.unwrap();
+        nodes.retain(|n| &n.node_id == worker);
+        start_tx(state, &running_tx("tx_first", phases, nodes)).await;
+        for _ in 0..8 {
+            tick_distro_transaction_at(state, now).await;
+            finish_online_nodes(state).await;
+        }
+        assert!(active_tx(state).await.is_none(), "upgrade should finish");
+    }
+
+    /// Stands in for `clud` on every node that is not being skipped.
+    async fn finish_online_nodes(state: &AppState) {
+        let Some(mut tx) = active_tx(state).await else {
+            return;
+        };
+        let fleet = state.load_merged_nodes().await.unwrap();
+        for node in &mut tx.current_nodes {
+            let role_is_controller = fleet.iter().any(|n| {
+                n.node_id == node.node_id && n.role == NodeRole::Controller
+            });
+            if role_is_controller {
+                node.phase = NodeUpgradePhase::Completed;
+            }
+        }
+        start_tx(state, &tx).await;
+    }
+
+    fn two_host_phases() -> Vec<PlannedPhase> {
+        let mut k3s = dummy_phase("k3s", PackageDriver::HostBinary, true);
+        k3s.phase_index = 1;
+        k3s.to_version = Some("v1.38.1+k3s1".into());
+        vec![
+            dummy_phase("ucloud-node", PackageDriver::HostDeb, true),
+            k3s,
+        ]
+    }
+
+    #[tokio::test]
+    async fn returning_worker_gets_exactly_the_phases_it_missed() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+        upgrade_without(&state, &worker, two_host_phases(), now).await;
+
+        // Still offline: nothing starts.
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_none());
+
+        set_heartbeat(&state, &worker, "0.2.2", now).await;
+        tick_distro_transaction_at(&state, now).await;
+
+        let tx = active_tx(&state).await.expect("catch-up starts by itself");
+        assert_eq!(tx.catch_up_node.as_ref(), Some(&worker));
+        let packages: Vec<&str> =
+            tx.phases.iter().map(|p| p.package.as_str()).collect();
+        assert_eq!(packages, ["ucloud-node", "k3s"]);
+        assert_eq!(tx.current_nodes.len(), 1, "only the returning worker");
+        assert_eq!(tx.current_nodes[0].node_id, worker);
+
+        let directive =
+            evaluate_distro_tx_for_heartbeat(&state, worker.as_str(), now)
+                .await
+                .unwrap()
+                .expect("returning worker is told to upgrade");
+        assert_eq!(directive.package, "ucloud-node");
+    }
+
+    #[tokio::test]
+    async fn finished_catch_up_does_not_run_again() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+        let phases =
+            vec![dummy_phase("ucloud-node", PackageDriver::HostDeb, true)];
+        upgrade_without(&state, &worker, phases, now).await;
+        set_heartbeat(&state, &worker, "0.2.2", now).await;
+        tick_distro_transaction_at(&state, now).await;
+
+        let mut tx = active_tx(&state).await.expect("catch-up running");
+        tx.current_nodes[0].phase = NodeUpgradePhase::Completed;
+        start_tx(&state, &tx).await;
+        tick_until_settled(&state, now).await;
+
+        assert!(active_tx(&state).await.is_none());
+        let last = last_tx(&state).await.unwrap();
+        assert_eq!(last.state, DistroTransactionState::Completed);
+        assert_eq!(last.tx_id, tx.tx_id);
+    }
+
+    #[tokio::test]
+    async fn failed_catch_up_ends_instead_of_blocking_the_cluster() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+        let phases =
+            vec![dummy_phase("ucloud-node", PackageDriver::HostDeb, true)];
+        upgrade_without(&state, &worker, phases, now).await;
+        set_heartbeat(&state, &worker, "0.2.2", now).await;
+        tick_distro_transaction_at(&state, now).await;
+
+        let mut tx = active_tx(&state).await.expect("catch-up running");
+        tx.state = DistroTransactionState::Paused;
+        tx.pause_reason = Some("dpkg failed".into());
+        start_tx(&state, &tx).await;
+        tick_until_settled(&state, now).await;
+
+        assert!(active_tx(&state).await.is_none(), "one attempt only");
+        let last = last_tx(&state).await.unwrap();
+        assert_eq!(last.state, DistroTransactionState::Aborted);
+        assert_eq!(last.pause_reason.as_deref(), Some("dpkg failed"));
+    }
+
+    #[tokio::test]
+    async fn paused_maintenance_holds_back_catch_up() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+        let phases =
+            vec![dummy_phase("ucloud-node", PackageDriver::HostDeb, true)];
+        upgrade_without(&state, &worker, phases, now).await;
+        set_heartbeat(&state, &worker, "0.2.2", now).await;
+
+        let mut maintenance =
+            crate::maintenance::load_maintenance_state(&state)
+                .await
+                .unwrap();
+        maintenance.paused = true;
+        put_json(
+            state.store(),
+            crate::maintenance::MAINTENANCE_STATE_KEY,
+            &maintenance,
+        )
+        .await
+        .unwrap();
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_none());
+
+        maintenance.paused = false;
+        put_json(
+            state.store(),
+            crate::maintenance::MAINTENANCE_STATE_KEY,
+            &maintenance,
+        )
+        .await
+        .unwrap();
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn newer_upgrade_replaces_an_older_catch_up() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+        upgrade_without(&state, &worker, two_host_phases(), now).await;
+
+        let mut newer =
+            dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        newer.to_version = Some("0.4.0".into());
+        upgrade_without(&state, &worker, vec![newer], now).await;
+
+        set_heartbeat(&state, &worker, "0.2.2", now).await;
+        tick_distro_transaction_at(&state, now).await;
+        let tx = active_tx(&state).await.expect("catch-up starts");
+        let targets: Vec<_> = tx
+            .phases
+            .iter()
+            .map(|p| (p.package.as_str(), p.to_version.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            targets,
+            [("k3s", "v1.38.1+k3s1"), ("ucloud-node", "0.4.0")]
+        );
+    }
+
     #[tokio::test]
     async fn silence_shorter_than_the_grace_period_is_not_a_skip() {
         let (state, ..) = seeded_ha_state().await;
@@ -2019,6 +2256,7 @@ mod tests {
             phases: vec![phase.clone()],
             current_nodes: phase_nodes,
             skipped_nodes: Vec::new(),
+            catch_up_node: None,
             pause_reason: None,
             drain_override: None,
             include_os: false,
@@ -2108,6 +2346,7 @@ mod tests {
             phases: vec![phase.clone()],
             current_nodes: nodes,
             skipped_nodes: Vec::new(),
+            catch_up_node: None,
             pause_reason: None,
             drain_override: None,
             include_os: false,
@@ -2165,6 +2404,7 @@ mod tests {
             phases: Vec::new(),
             current_nodes: Vec::new(),
             skipped_nodes: Vec::new(),
+            catch_up_node: None,
             pause_reason: None,
             drain_override: None,
             include_os: false,
