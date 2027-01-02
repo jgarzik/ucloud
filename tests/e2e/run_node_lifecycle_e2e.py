@@ -38,7 +38,8 @@ ETCDCTL = (
     "--key=/var/lib/ucloud/ctl/etcd-client.key"
 )
 
-# Prefers worker-1 but may run anywhere.
+# Prefers worker-1 but may run anywhere. It gives up on a dead node after 30
+# seconds instead of the usual 5 minutes, to save time.
 KEEPER = """
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -59,6 +60,11 @@ spec:
     metadata: {labels: {app: keeper}}
     spec:
       terminationGracePeriodSeconds: 1
+      tolerations:
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
       affinity:
         nodeAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:

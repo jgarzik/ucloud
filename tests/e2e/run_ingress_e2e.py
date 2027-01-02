@@ -135,7 +135,8 @@ asyncio.run(main())
 
 
 def log(msg: str) -> None:
-    print(f"[e2e-ingress] {msg}", flush=True)
+    now = time.strftime("%H:%M:%S")
+    print(f"{now} [e2e-ingress] {msg}", flush=True)
 
 
 class Cluster:
