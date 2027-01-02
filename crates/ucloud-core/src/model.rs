@@ -786,6 +786,9 @@ pub struct ClusterStatus {
     pub total_gpus: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_user_quota: Option<crate::UserQuotaDefaults>,
+    /// Things an admin should know about, one sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 #[cfg(test)]

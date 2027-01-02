@@ -449,6 +449,68 @@ A returning worker gets one automatic attempt. If that fails, `clu upgrade
 status` shows the reason and the cluster carries on without waiting. Run `clu
 sudo clu upgrade` to try again.
 
+## Servers that disappear
+
+Servers die, get reclaimed by a provider, or stay unplugged for weeks. The
+cluster carries on with the nodes that are present:
+
+| A worker is silent for | What happens |
+|---|---|
+| 2 minutes | Upgrades stop waiting for it. |
+| 7 days | It is lost: it no longer counts toward capacity, automatic user quotas, storage pools, or upgrade plans. It counts again as soon as it returns. |
+| 30 days | It is removed, as if by `clu node revoke`. To bring it back, add it again. |
+
+```bash
+clu node absence                                   # who is silent, what is next
+clu sudo clu node absence --lost-after 3 --remove-after 14
+clu sudo clu node absence --remove-after never
+```
+
+If you know that a server is gone for good, run `clu sudo clu node revoke
+<node>` right away. Its disks may still hold keys that the cluster trusts.
+
+A worker stays past its limit, and `clu status` says why, while:
+
+- it holds the only copy of a volume,
+- more than half of the cluster is silent, which looks like a network fault, or
+  was silent within the last day, or
+- maintenance is paused.
+
+### Rented servers
+
+Give a worker that is already in the cluster an end date with `set-until`:
+
+```bash
+clu sudo clu node set-until sgp1 2027-02-28        # set or change the date
+clu sudo clu node set-until sgp1 never             # keep the worker
+```
+
+For a new worker, pass the date when you add it:
+
+```bash
+clu sudo clu node add sgp2 --ssh ubuntu@203.0.113.11 --until 2027-01-31
+```
+
+Three days before the date, the worker takes no new work and Longhorn copies
+its volumes elsewhere. Once every volume has a copy on another node, its pods
+restart there. While a node-local volume remains, they keep running where they
+are. At 00:00 UTC on the date the worker is removed, so choose the last day of
+the rental or earlier.
+
+Today's date removes the worker as soon as its work has moved, so `set-until`
+asks first. Scripts confirm with `--yes`.
+
+`clu node list` shows leaving dates, and `clu status` announces a departure once
+work starts to move. If something cannot move, the worker stays
+until that is resolved, and `clu node absence` shows what it is. Pausing
+maintenance also holds a departure, but not its cancellation. A worker with a
+leaving date cannot be promoted to a controller.
+
+### What is never automatic
+
+Controllers are never removed automatically. Time during which no controller
+was running does not count as silence.
+
 ## Service exposure
 
 Services are private by default. Pods and connected workstations reach them,

@@ -43,7 +43,7 @@ use crate::distro_tx::{
     retry_distro_transaction,
 };
 use crate::k8s::probe_cert_manager_version;
-use crate::planning::{plan_for_fleet, PlanRequest};
+use crate::planning::{plan_for_fleet, plannable_nodes, PlanRequest};
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -765,7 +765,7 @@ pub async fn gc_distro_cache(
 pub async fn hydrate_cluster_package_state(
     state: &AppState,
 ) -> Result<ClusterPackageState, CtlError> {
-    let nodes = state.load_merged_nodes().await?;
+    let nodes = plannable_nodes(state).await?;
     package_state_of(state, &nodes).await
 }
 

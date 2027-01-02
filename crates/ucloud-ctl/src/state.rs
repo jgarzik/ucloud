@@ -24,6 +24,7 @@ use ucloud_pki::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::absence::without_lost;
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
     list_json, put_json, StateStore,
@@ -273,7 +274,8 @@ impl AppState {
     pub async fn effective_default_user_quota(
         &self,
     ) -> Result<UserQuotaDefaults, CtlError> {
-        let nodes = self.load_merged_nodes().await?;
+        let nodes =
+            without_lost(self, self.load_merged_nodes().await?).await?;
         Ok(compute_auto_user_quotas(&nodes, &self.config().user_quotas))
     }
 
@@ -820,7 +822,7 @@ impl AppState {
         let needle_in = format!("/{peer_id}");
         for (key, _) in rows {
             if key.starts_with(&needle_out) || key.ends_with(&needle_in) {
-                let _ = self.store().delete(&key).await;
+                self.store().delete(&key).await?;
             }
         }
         Ok(())

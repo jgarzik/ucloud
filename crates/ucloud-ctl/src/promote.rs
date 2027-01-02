@@ -27,14 +27,18 @@ use ucloud_bundle::{ControllerApplyPayload, HaControllerJoinInfo};
 use ucloud_core::{
     authorize, Action, HaMode, NodeId, NodeRecord, NodeRole, NodeState,
 };
+use ucloud_manifest::GlobalManifest;
 
+use crate::departure::refuse_if_leaving;
 use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
 use crate::maintenance::lock_key;
 use crate::server::{
     authenticate_caller, sync_controller_acme_endpoints, PeerClientCert,
 };
 use crate::state::AppState;
-use crate::store::{compare_and_put_json, get_json, list_json, put_json};
+use crate::store::{
+    compare_and_put_json, get_json, get_json_with_rev, list_json, put_json,
+};
 use crate::CtlError;
 
 pub fn promotion_key(node_id: &str) -> String {
@@ -99,6 +103,7 @@ pub async fn begin_node_promote(
     }
 
     let node = load_promotable_worker(&state, &node_id).await?;
+    refuse_if_leaving(&state, &node).await?;
     if get_json::<serde_json::Value>(state.store(), &lock_key(&node.node_id))
         .await?
         .is_some()
@@ -247,7 +252,7 @@ pub async fn commit_node_promote(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::EnableHa)?;
 
-    let (current, manifest_rev) = state.current_manifest_with_rev().await?;
+    let current = state.current_manifest().await?;
     if current.authoritative.governance.ha_mode != HaMode::Ha {
         return Err(CtlError::BadRequest(
             "Cluster 0 must be in HA mode before promoting workers".into(),
@@ -257,7 +262,8 @@ pub async fn commit_node_promote(
         .verify_update(&req.updated_manifest)
         .map_err(|e| CtlError::BadRequest(e.to_string()))?;
 
-    let mut node = load_promotable_worker(&state, &node_id).await?;
+    let node = load_promotable_worker(&state, &node_id).await?;
+    refuse_if_leaving(&state, &node).await?;
     validate_manifest_has_controller_cas(
         &req.updated_manifest,
         &node.node_id,
@@ -277,27 +283,13 @@ pub async fn commit_node_promote(
         )));
     }
 
-    if !compare_and_put_json(
-        state.store(),
-        "/ucloud/manifest",
-        manifest_rev,
-        &req.updated_manifest,
-    )
-    .await?
-    {
-        return Err(CtlError::Conflict(
-            "Global Manifest was updated concurrently; retry".into(),
-        ));
-    }
-
     cordon_and_drain_for_promotion(&state, &node.hostname).await;
 
-    // Preserve node_id, wireguard_ip, wireguard_pubkey, and existing wg0 PSK!
-    let prev_node = node.clone();
-    node.role = NodeRole::Controller;
-    node.cordoned = true;
+    // The worker may have been revoked while it was drained. Its CAs become
+    // trusted only after its record says that it is a controller.
     let node_key = format!("/ucloud/nodes/{}", node.node_id);
-    put_json(state.store(), &node_key, &node).await?;
+    let node = change_role(&state, &node_key, NodeRole::Controller).await?;
+    admit_or_demote(&state, &node, &req.updated_manifest).await?;
 
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
@@ -311,13 +303,6 @@ pub async fn commit_node_promote(
     let etcd_initial_cluster = build_etcd_initial_cluster(&all_nodes);
     let manifest = state.refresh_manifest_cache().await?;
     sync_controller_acme_endpoints(&state, &all_nodes).await;
-
-    let peer_url = format!("https://{}:2480", node.wireguard_ip);
-    if let Err(err) = state.store().etcd_add_member(&peer_url, true).await {
-        let _ = put_json(state.store(), &node_key, &prev_node).await;
-        let _ = state.refresh_manifest_cache().await;
-        return Err(err);
-    }
 
     let payload = build_promotion_apply_payload(
         &state,
@@ -510,7 +495,7 @@ async fn load_promotable_worker(
 }
 
 fn validate_manifest_has_controller_cas(
-    manifest: &ucloud_manifest::GlobalManifest,
+    manifest: &GlobalManifest,
     node_id: &NodeId,
 ) -> Result<(), CtlError> {
     let has_id = manifest
@@ -531,6 +516,88 @@ fn validate_manifest_has_controller_cas(
         ));
     }
     Ok(())
+}
+
+/// Adds the new controller to `ucloud-etcd` as a learner and then makes its
+/// CAs trusted. If either fails, the node becomes a worker again. Publishing
+/// comes last, so a worker never has trusted CAs.
+async fn admit_or_demote(
+    state: &AppState,
+    node: &NodeRecord,
+    manifest: &GlobalManifest,
+) -> Result<(), CtlError> {
+    let peer_url = format!("https://{}:2480", node.wireguard_ip);
+    let (learner, outcome) =
+        match state.store().etcd_add_member(&peer_url, true).await {
+            Ok(id) => (Some(id), publish_manifest(state, manifest).await),
+            Err(err) => (None, Err(err)),
+        };
+    let Err(err) = outcome else {
+        return Ok(());
+    };
+
+    // The write may have succeeded although its answer was lost.
+    let stored = state.current_manifest().await?;
+    if validate_manifest_has_controller_cas(&stored, &node.node_id).is_ok() {
+        return Ok(());
+    }
+    if let Some(member) = &learner {
+        let _ = state.store().etcd_remove_member(member).await;
+    }
+    let node_key = format!("/ucloud/nodes/{}", node.node_id);
+    change_role(state, &node_key, NodeRole::Worker).await?;
+    let _ = uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
+    Err(err)
+}
+
+/// Replaces the manifest with a newer one. The stored one is read again each
+/// time, because its cached part may be refreshed at any moment.
+async fn publish_manifest(
+    state: &AppState,
+    manifest: &GlobalManifest,
+) -> Result<(), CtlError> {
+    for _ in 0..8 {
+        let (current, rev) = state.current_manifest_with_rev().await?;
+        current
+            .verify_update(manifest)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+        let key = "/ucloud/manifest";
+        if compare_and_put_json(state.store(), key, rev, manifest).await? {
+            return Ok(());
+        }
+    }
+    Err(CtlError::Conflict(
+        "Global Manifest was updated concurrently; retry".into(),
+    ))
+}
+
+/// Changes the role of a node that is being promoted, unless it was revoked.
+/// Everything else about the node stays as it is, and a controller remains
+/// cordoned until its promotion is complete.
+async fn change_role(
+    state: &AppState,
+    node_key: &str,
+    role: NodeRole,
+) -> Result<NodeRecord, CtlError> {
+    for _ in 0..8 {
+        let Some((mut node, rev)) =
+            get_json_with_rev::<NodeRecord>(state.store(), node_key).await?
+        else {
+            break;
+        };
+        // Another request may have promoted the node in the meantime.
+        if node.state == NodeState::Revoked || node.role == role {
+            break;
+        }
+        node.role = role;
+        node.cordoned = role == NodeRole::Controller;
+        if compare_and_put_json(state.store(), node_key, rev, &node).await? {
+            return Ok(node);
+        }
+    }
+    Err(CtlError::Conflict(
+        "the node was revoked, promoted, or changed in the meantime".into(),
+    ))
 }
 
 /// Preserves any existing WireGuard PSK (such as the worker's live ML-KEM-1024
@@ -564,7 +631,7 @@ async fn assign_controller_psks_preserving_existing(
 async fn build_promotion_apply_payload(
     state: &AppState,
     node: &NodeRecord,
-    manifest: ucloud_manifest::GlobalManifest,
+    manifest: GlobalManifest,
     identity_ca_cert_pem: String,
     infra_ca_cert_pem: String,
     etcd_initial_cluster: String,
@@ -637,4 +704,60 @@ fn strip_wg_port(ep: &str) -> &str {
         }
     }
     ep.rsplit_once(':').map_or(ep, |(h, _)| h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_revoked_while_draining_is_not_promoted() {
+        let state = crate::testing::single_node_state().await;
+        let now = Utc::now();
+        let worker = crate::testing::add_worker(&state, 11, now).await;
+        let key = format!("/ucloud/nodes/{}", worker.node_id);
+        let promoted = change_role(&state, &key, NodeRole::Controller)
+            .await
+            .unwrap();
+        assert_eq!(promoted.role, NodeRole::Controller);
+        // A second request at the same time must not go on, or its failure
+        // would demote the controller.
+        let again = change_role(&state, &key, NodeRole::Controller).await;
+        assert!(matches!(again, Err(CtlError::Conflict(_))));
+
+        let revoked = NodeRecord {
+            state: NodeState::Revoked,
+            ..worker
+        };
+        put_json(state.store(), &key, &revoked).await.unwrap();
+        assert!(change_role(&state, &key, NodeRole::Controller)
+            .await
+            .is_err());
+        let stored: NodeRecord =
+            get_json(state.store(), &key).await.unwrap().unwrap();
+        assert_eq!(stored, revoked);
+    }
+
+    #[tokio::test]
+    async fn worker_stays_a_worker_if_its_cas_cannot_be_published() {
+        let state = crate::testing::single_node_state().await;
+        let now = Utc::now();
+        let worker = crate::testing::add_worker(&state, 11, now).await;
+        let key = format!("/ucloud/nodes/{}", worker.node_id);
+        let node = change_role(&state, &key, NodeRole::Controller)
+            .await
+            .unwrap();
+
+        let mut manifest = state.current_manifest().await.unwrap();
+        manifest.authoritative.org_name = "forged".into();
+        assert!(admit_or_demote(&state, &node, &manifest).await.is_err());
+        let stored: NodeRecord =
+            get_json(state.store(), &key).await.unwrap().unwrap();
+        assert_eq!(stored, worker);
+        let members = state.store().etcd_list_members().await.unwrap();
+        let peer = worker.wireguard_ip.to_string();
+        assert!(members
+            .iter()
+            .all(|m| m.peer_urls.iter().all(|u| !u.contains(&peer))));
+    }
 }

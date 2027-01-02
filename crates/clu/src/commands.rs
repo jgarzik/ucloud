@@ -27,6 +27,10 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
 
+use crate::absence::{
+    check_leaving_date, format_leaving, format_node_state, load_departures,
+    set_first_date,
+};
 use crate::ansible::{
     apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker,
     run_stage2_worker_deb, SshTarget,
@@ -573,6 +577,9 @@ pub async fn cmd_status(
             .to_string()
     };
     println!("SSH Policy:   {ssh_note}");
+    for notice in &st.notices {
+        println!("Notice:       {notice}");
+    }
     warn_if_plaintext_backups_linger(&st.org_name);
     Ok(())
 }
@@ -1382,6 +1389,7 @@ pub struct NodeAddOpts {
     pub hostname: Option<String>,
     pub role: NodeRole,
     pub site: Option<String>,
+    pub until: Option<chrono::NaiveDate>,
     pub node_endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub out_dir: Option<PathBuf>,
@@ -1396,10 +1404,18 @@ pub struct NodeAddOpts {
     pub shares: Vec<String>,
 }
 
-pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+fn check_node_add(opts: &NodeAddOpts) -> Result<()> {
     if let Some(site) = opts.site.as_deref() {
         ucloud_core::validate_site_name(site)?;
     }
+    if let Some(date) = opts.until {
+        check_leaving_date(opts.role, date)?;
+    }
+    Ok(())
+}
+
+pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+    check_node_add(&opts)?;
     let ctx = load_active_context(opts.org.as_deref())?;
     let wg_port = manifest_wg_port(&ctx.manifest);
     let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;
@@ -1486,6 +1502,9 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         "Created worker `{hostname}` ({}, wg_ip={})",
         resp.node_id, resp.join_bundle.assigned_wg_ip
     );
+    if let Some(date) = opts.until {
+        set_first_date(&client, &hostname, &resp.node_id, date).await;
+    }
 
     if let Some(ssh) = ssh {
         push_worker_over_ssh(
@@ -1658,10 +1677,12 @@ pub async fn cmd_node_list(
         before - nodes.len()
     };
     nodes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    let departures = load_departures(&client).await;
     let rows: Vec<Vec<String>> = nodes
         .into_iter()
         .map(|n| {
-            let maint = format_node_maintenance(&n);
+            let leaving = format_leaving(departures.get(&n.node_id));
+            let maint = format_node_maintenance(&n, leaving);
             let ep = n
                 .endpoint
                 .as_deref()
@@ -1669,11 +1690,12 @@ pub async fn cmd_node_list(
                 .to_string();
             let hw = format_node_hw_summary(&n.capabilities);
             let storage = format_node_storage_summary(&n.capabilities.disks);
+            let state = format_node_state(&n);
             vec![
                 n.hostname,
                 format!("{:?}", n.role).to_lowercase(),
-                n.site,
-                format!("{:?}", n.state).to_lowercase(),
+                n.site.clone(),
+                state,
                 n.wireguard_ip.to_string(),
                 ep,
                 hw,
@@ -1782,16 +1804,22 @@ pub async fn cmd_node_show(
     };
 
     let now = chrono::Utc::now();
+    let departures = load_departures(&client).await;
     for (idx, node) in selected.iter().enumerate() {
         if idx > 0 {
             println!("\n------------------------------------------------------------");
         }
-        print_node_detail(node, now);
+        let leaving = format_leaving(departures.get(&node.node_id));
+        print_node_detail(node, leaving, now);
     }
     Ok(())
 }
 
-fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
+fn print_node_detail(
+    node: &NodeRecord,
+    leaving: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
     let caps = &node.capabilities;
     println!("Node:          {} ({})", node.hostname, node.node_id);
     println!(
@@ -1844,7 +1872,7 @@ fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
         crate::format::format_utc_ts(node.last_seen),
         crate::format::format_relative_age(node.last_seen, now)
     );
-    let maint = format_node_maintenance(node);
+    let maint = format_node_maintenance(node, leaving);
     if node.reboot_required_pkgs.is_empty() {
         println!("Maintenance:   {maint}");
     } else {
@@ -1970,15 +1998,22 @@ fn format_node_storage_summary(disks: &[ucloud_core::DiskDevice]) -> String {
     parts.join(" + ")
 }
 
-fn format_node_maintenance(n: &NodeRecord) -> String {
-    if n.cordoned {
-        "cordoned/rebooting".to_string()
+fn format_node_maintenance(n: &NodeRecord, leaving: Option<String>) -> String {
+    let reboot = if n.cordoned {
+        Some("cordoned/rebooting")
     } else if n.reboot_requested_at.is_some() {
-        "reboot-scheduled".to_string()
+        Some("reboot-scheduled")
     } else if n.reboot_required {
-        "reboot-required".to_string()
+        Some("reboot-required")
     } else {
+        None
+    };
+    let notes: Vec<String> =
+        reboot.map(Into::into).into_iter().chain(leaving).collect();
+    if notes.is_empty() {
         "-".to_string()
+    } else {
+        notes.join(", ")
     }
 }
 
@@ -2163,6 +2198,12 @@ pub async fn cmd_node_revoke(
         .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
         .await?;
     println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
+    if resp.cleanup_pending {
+        println!(
+            "Some cleanup did not finish; the controller keeps trying. Run \
+             this again to check."
+        );
+    }
     Ok(())
 }
 

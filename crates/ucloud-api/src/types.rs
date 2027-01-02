@@ -613,6 +613,9 @@ pub struct IssueServiceCertRequest {
 pub struct RevokeResponse {
     pub revoked: bool,
     pub target: String,
+    /// Access is revoked, but some cleanup is still being retried.
+    #[serde(default)]
+    pub cleanup_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

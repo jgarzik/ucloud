@@ -1054,73 +1054,113 @@ fn is_transient_longhorn_discovery_pod(
     !has_owner_refs && name.starts_with("discover-proc-")
 }
 
-/// Removes Longhorn's transient unmanaged `discover-proc-*` pods in
-/// `longhorn-system` on `hostname` so routine drains (without `--force`) are
-/// never blocked while user bare pods stay protected.
-async fn delete_longhorn_discovery_pods_on_node(
-    kc_path: &Path,
-    hostname: &str,
-) {
+/// Longhorn deployments that `kubectl drain` cannot evict while a volume is in
+/// use: each runs a single pod, and its disruption budget wants one running.
+const LONGHORN_SINGLETONS: [&str; 2] = ["csi-attacher", "csi-provisioner"];
+
+/// What has to happen to a Longhorn pod before its node can be drained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreDrain {
+    Leave,
+    Delete(String),
+    /// Delete the pod and wait until the deployment runs on another node.
+    Move {
+        pod: String,
+        deployment: String,
+    },
+}
+
+fn plan_pre_drain(pod: &serde_json::Value) -> PreDrain {
+    let text = |path: &str| {
+        pod.pointer(path)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let name = text("/metadata/name");
+    let is_owned = pod
+        .pointer("/metadata/ownerReferences")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|owners| !owners.is_empty());
+    let app = text("/metadata/labels/app");
+    if is_transient_longhorn_discovery_pod(&name, is_owned) {
+        PreDrain::Delete(name)
+    } else if is_owned && LONGHORN_SINGLETONS.contains(&app.as_str()) {
+        PreDrain::Move {
+            pod: name,
+            deployment: app,
+        }
+    } else {
+        PreDrain::Leave
+    }
+}
+
+/// Clears Longhorn pods off the cordoned node `hostname` that a routine drain
+/// would stop at, while the pods of users stay protected.
+async fn clear_longhorn_drain_blockers(kc_path: &Path, hostname: &str) {
     let field_sel = format!("spec.nodeName={hostname}");
     let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
-        .args([
-            "-n",
-            "longhorn-system",
-            "get",
-            "pods",
-            "--field-selector",
-            &field_sel,
-            "-o",
-            "json",
-            "--request-timeout=10s",
-        ])
+        .args(["-n", "longhorn-system", "get", "pods", "-o", "json"])
+        .args(["--field-selector", &field_sel, "--request-timeout=10s"])
         .output()
         .await
     else {
         return;
     };
-    if !out.status.success() {
-        return;
-    }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    let Ok(list) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
     else {
         return;
     };
-    let Some(items) = val.get("items").and_then(serde_json::Value::as_array)
-    else {
-        return;
-    };
-    for pod in items {
-        let Some(name) = pod
-            .pointer("/metadata/name")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        let has_owners = pod
-            .pointer("/metadata/ownerReferences")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        if !is_transient_longhorn_discovery_pod(name, has_owners) {
-            continue;
+    let pods = list.get("items").and_then(serde_json::Value::as_array);
+    for pod in pods.into_iter().flatten() {
+        match plan_pre_drain(pod) {
+            PreDrain::Leave => {}
+            PreDrain::Delete(pod) => delete_longhorn_pod(kc_path, &pod).await,
+            PreDrain::Move { pod, deployment } => {
+                delete_longhorn_pod(kc_path, &pod).await;
+                let target = format!("deployment/{deployment}");
+                run_on_longhorn(
+                    kc_path,
+                    &["rollout", "status", &target, "--timeout=60s"],
+                )
+                .await;
+            }
         }
-        let _ = Command::new(kubectl_bin())
-            .env("KUBECONFIG", kc_path)
-            .args([
-                "-n",
-                "longhorn-system",
-                "delete",
-                "pod",
-                name,
-                "--ignore-not-found",
-                "--request-timeout=10s",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
     }
+}
+
+async fn delete_longhorn_pod(kc_path: &Path, pod: &str) {
+    let args = ["delete", "pod", pod, "--ignore-not-found", "--timeout=45s"];
+    run_on_longhorn(kc_path, &args).await;
+}
+
+/// Runs `kubectl` in Longhorn's namespace. Failures surface in the drain.
+async fn run_on_longhorn(kc_path: &Path, args: &[&str]) {
+    let _ = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["-n", "longhorn-system"])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Reduces the output of a failed drain to what stopped it. `kubectl` repeats
+/// a line for each retry, every five seconds.
+fn summarize_drain_error(stderr: &str) -> String {
+    let mut causes: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("error when evicting"))
+        .filter(|l| !l.contains("will retry"))
+        .collect();
+    causes.dedup();
+    if causes.is_empty() {
+        return stderr.trim().to_string();
+    }
+    causes.join("; ")
 }
 
 /// Drains evictable workloads off `hostname` while honoring PodDisruptionBudgets
@@ -1136,7 +1176,7 @@ pub async fn drain_k8s_node(
         return Ok(());
     };
     if !force {
-        delete_longhorn_discovery_pods_on_node(kc_path, hostname).await;
+        clear_longhorn_drain_blockers(kc_path, hostname).await;
     }
     let args = build_drain_args(hostname, force, timeout_secs);
     let out = Command::new(kubectl_bin())
@@ -1146,7 +1186,8 @@ pub async fn drain_k8s_node(
         .await
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(summarize_drain_error(&stderr));
     }
     Ok(())
 }
@@ -2275,5 +2316,48 @@ mod tests {
             ),
             CertManagerReconcileAction::VerifyRolloutAndMarkDone
         );
+    }
+
+    #[test]
+    fn single_longhorn_controllers_move_before_a_drain() {
+        let pod = |name: &str, app: &str| {
+            serde_json::json!({"metadata": {
+                "name": name,
+                "labels": {"app": app},
+                "ownerReferences": [{"kind": "ReplicaSet"}],
+            }})
+        };
+        assert_eq!(
+            plan_pre_drain(&pod(
+                "csi-provisioner-58c9-q4gvq",
+                "csi-provisioner"
+            )),
+            PreDrain::Move {
+                pod: "csi-provisioner-58c9-q4gvq".into(),
+                deployment: "csi-provisioner".into(),
+            }
+        );
+        let manager = pod("longhorn-manager-gnp55", "longhorn-manager");
+        assert_eq!(plan_pre_drain(&manager), PreDrain::Leave);
+        let probe =
+            serde_json::json!({"metadata": {"name": "discover-proc-x"}});
+        assert_eq!(
+            plan_pre_drain(&probe),
+            PreDrain::Delete("discover-proc-x".into())
+        );
+    }
+
+    #[test]
+    fn drain_error_names_the_cause_once() {
+        let retry = "error when evicting pods/\"db\" -n \"app\" (will retry \
+                     after 5s): Cannot evict pod\n";
+        let cause = "error when evicting pods/\"db\" -n \"app\": global \
+                     timeout reached: 2m0s";
+        let output = format!(
+            "{}There are pending pods in node\n{cause}\n{cause}",
+            retry.repeat(20)
+        );
+        assert_eq!(summarize_drain_error(&output), cause);
+        assert_eq!(summarize_drain_error("no such node\n"), "no such node");
     }
 }

@@ -60,7 +60,12 @@ use ucloud_pki::{
 };
 use uuid::Uuid;
 
+use crate::absence::{
+    absence_notices, get_node_absence, set_absence_policy,
+    spawn_node_lifecycle_task, without_lost,
+};
 use crate::acme;
+use crate::departure::set_node_until;
 use crate::distro::{distro_routes, spawn_distro_refresh_task};
 use crate::distro_tx::{
     distro_tx_blocks_legacy_reconcilers, evaluate_distro_tx_for_heartbeat,
@@ -92,6 +97,7 @@ use crate::promote::{
     get_node_promote_status, load_heartbeat_promotion_directive,
     report_promotion_result, submit_promotion_csrs,
 };
+use crate::retire::retire_worker;
 use crate::state::{merge_node_status, AppState};
 use crate::storage::{
     create_storage_pool, delete_storage_pool, get_storage_df,
@@ -119,6 +125,13 @@ pub struct PeerClientCert(pub Option<String>);
 #[derive(Clone, Copy)]
 pub struct PeerSocketAddr(pub SocketAddr);
 
+fn node_absence_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/node-absence", get(get_node_absence))
+        .route("/v1/node-absence/policy", put(set_absence_policy))
+        .route("/v1/nodes/{node_id}/until", put(set_node_until))
+}
+
 fn storage_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/nodes/{node_id}/site", put(set_node_site))
@@ -143,6 +156,7 @@ fn storage_routes() -> Router<AppState> {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(storage_routes())
+        .merge(node_absence_routes())
         .route("/v1/health", get(health))
         .route("/v1/manifest", get(get_manifest))
         .route("/v1/status", get(get_status))
@@ -599,6 +613,7 @@ pub async fn serve_tls(
     spawn_upgrade_orchestrator_task(state.clone());
     spawn_distro_refresh_task(state.clone());
     spawn_distro_tx_orchestrator_task(state.clone());
+    spawn_node_lifecycle_task(state.clone());
 
     let router = build_router(state);
     let addr = listener
@@ -995,7 +1010,8 @@ async fn get_status(
         .ssh_unsealed_until
         .filter(|until| manifest.bootstrap_cache.ssh_sealed && *until > now);
 
-    let cap = aggregate_fleet_capacity(&nodes);
+    let counted = without_lost(&state, nodes.clone()).await?;
+    let cap = aggregate_fleet_capacity(&counted);
     let pools = load_storage_pools_readonly(&state, &nodes)
         .await
         .unwrap_or_default();
@@ -1015,7 +1031,7 @@ async fn get_status(
             )
         };
     let default_user_quota = Some(compute_auto_user_quotas(
-        &nodes,
+        &counted,
         &state.config().user_quotas,
     ));
 
@@ -1048,6 +1064,7 @@ async fn get_status(
         storage_engine_ready,
         total_gpus: cap.gpus,
         default_user_quota,
+        notices: absence_notices(&state, now).await?,
     }))
 }
 
@@ -1510,6 +1527,7 @@ async fn revoke_controller(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: node_id,
+        cleanup_pending: false,
     }))
 }
 
@@ -2179,6 +2197,7 @@ async fn revoke_user(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: username,
+        cleanup_pending: false,
     }))
 }
 
@@ -2368,6 +2387,7 @@ async fn revoke_wg_device(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: device_id,
+        cleanup_pending: false,
     }))
 }
 
@@ -2972,6 +2992,7 @@ async fn revoke_elevation_lease(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: lease_id,
+        cleanup_pending: false,
     }))
 }
 
@@ -3611,7 +3632,7 @@ async fn revoke_node(
     authorize(&caller, &Action::ManageNodes)?;
 
     let key = format!("/ucloud/nodes/{node_id}");
-    let mut node: NodeRecord = get_json(state.store(), &key)
+    let node: NodeRecord = get_json(state.store(), &key)
         .await?
         .ok_or_else(|| CtlError::NotFound(format!("node `{node_id}`")))?;
     if node.role == NodeRole::Controller {
@@ -3621,25 +3642,11 @@ async fn revoke_node(
              ceremony (`clu sudo -- clu node revoke {node_id}`)"
         )));
     }
-    node.state = NodeState::Revoked;
-    put_json(state.store(), &key, &node).await?;
-    let _ = state
-        .store()
-        .delete(&format!("/ucloud/node-status/{node_id}"))
-        .await;
-    let _ = state.store().delete(&lock_key(&node.node_id)).await;
-    let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
-    let _ = state.release_wireguard_ip(node.wireguard_ip).await;
-    let _ = revoke_node_certs(&state, &node).await;
-    let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
-    let _ = state.refresh_manifest_cache().await?;
-    let all_nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
-    sync_controller_acme_endpoints(&state, &all_nodes).await;
-
+    let outcome = retire_worker(&state, &node.node_id).await?;
     Ok(Json(RevokeResponse {
         revoked: true,
         target: node_id,
+        cleanup_pending: !outcome.complete,
     }))
 }
 
@@ -3662,7 +3669,7 @@ async fn list_certs(
     Ok(Json(filtered))
 }
 
-async fn is_cluster_read_observer(
+pub(crate) async fn is_cluster_read_observer(
     state: &AppState,
     caller: &CallerIdentity,
 ) -> bool {
@@ -3779,6 +3786,7 @@ async fn revoke_cert(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: rec.serial_hex,
+        cleanup_pending: false,
     }))
 }
 
@@ -3881,7 +3889,7 @@ async fn record_issued_cert(
 /// Cascades revocation onto all active node mTLS certificates owned by `node`
 /// (matching exact `owner_node_id`, plus legacy records without `owner_node_id`
 /// matching `system:nodes` + `subject_cn`).
-async fn revoke_node_certs(
+pub(crate) async fn revoke_node_certs(
     state: &AppState,
     node: &NodeRecord,
 ) -> Result<(), CtlError> {

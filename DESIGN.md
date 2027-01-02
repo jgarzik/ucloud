@@ -232,7 +232,10 @@ authoritative governance records from high-frequency telemetry:
 - `/ucloud/nodes/{id}` vs. `/ucloud/node-status/{id}`: authoritative node
   records split from mutable 5-second heartbeat telemetry so heartbeats never
   race with control-plane revocations or reboot flags.
-- `/ucloud/wg-devices/{id}`, `/ucloud/wg-ips/{ip}`, `/ucloud/psks/{a}:{b}`:
+- `/ucloud/node-absence/*`, `/ucloud/node-until/{id}`,
+  `/ucloud/node-teardown/{id}`: limits for silent nodes, planned departures,
+  and removals that are not finished.
+- `/ucloud/wg-devices/{id}`, `/ucloud/wg-ips/{ip}`, `/ucloud/psks/{a}/{b}`:
   workstation peers, IP reservations, and ML-KEM-1024 preshared keys.
 - `/ucloud/elevation-auth/{user}`, `/ucloud/elevation-leases/{id}`: step-up
   verifiers, lockout counters, and active elevation leases.
@@ -493,9 +496,11 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
      them to a new authoritative Global Manifest revision, and commits
      (`POST /v1/nodes/{id}/promote/commit`). `ucloud-ctl` cordons/drains the
      worker, promotes `NodeRecord` preserving `node_id`, `wg0` IP, and existing
-     ML-KEM-1024 WireGuard PSKs, refreshes `cert-manager` ACME
-     `EndpointSlice`, adds the host as a non-voting `ucloud-etcd` Raft
-     learner, and stages `ApplyController`.
+     ML-KEM-1024 WireGuard PSKs, and adds the host as a non-voting
+     `ucloud-etcd` Raft learner. Only then does it publish the manifest that
+     makes the new CAs trusted, so a failure up to that point leaves a plain
+     worker. It refreshes `cert-manager` ACME `EndpointSlice` and stages
+     `ApplyController`.
   3. On the next heartbeat, `clud` downloads `ucloud-ctl` over mTLS
      (`GET /v1/nodes/{id}/promote/binary/ucloud-ctl`), verifies its SHA-256
      digest, reconciles `wg0` and controller `nftables` while preserving the
@@ -512,6 +517,26 @@ Two paths expand Cluster 0 to a 3-controller Raft quorum:
   4. Runs Stage 2b: brings up `wg0`, starts `ucloud-etcd`, promotes the synced
      learner to a voting member over `wg0:2479`, starts `ucloud-ctl`, joins
      `k3s server` over `wg0`, and enables `clud.service`.
+
+### Absent nodes
+
+The cluster is whoever shows up. Work never waits long for a node that is
+silent, and a worker that stays silent is removed, because a server that is
+gone cannot say so and may leave trusted keys on its disks.
+
+- **Silence is measured only while controllers run.** The database keeps the
+  time since when controllers have been listening, and starts over after a gap
+  of a day. A cluster that was switched off, or whose clock jumps, does not
+  mistake its own absence for that of its workers.
+- **Removal needs a healthy majority** and a usable copy of every volume on
+  another node that is up and not leaving itself. Failing to check counts as
+  unsafe. After most of the cluster was silent, a day must pass before anyone
+  is removed for silence, so that slow returners are not taken for gone.
+- **Leaving dates beat detection.** Work moves off a rented server while it
+  still runs, which loses nothing. Detection is for servers that vanish without
+  notice.
+- **Controllers are exempt.** They hold Raft votes and signing keys, so
+  removing one takes the Org Root.
 
 ### Controller revocation and offline recovery
 
