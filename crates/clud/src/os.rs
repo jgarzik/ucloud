@@ -324,6 +324,8 @@ impl OsDriver for UbuntuLtsDriver {
             ucloud_version,
             etcd_version,
             root_fs,
+            data_filesystems: Vec::new(),
+            unused_devices: Vec::new(),
         }
     }
 

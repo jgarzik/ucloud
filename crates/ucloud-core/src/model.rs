@@ -125,6 +125,13 @@ pub struct RootFilesystemStats {
 }
 
 impl RootFilesystemStats {
+    /// The folder that takes volumes on a filesystem other than the main one.
+    /// Other files next to it stay untouched.
+    #[must_use]
+    pub fn volumes_path(&self) -> String {
+        format!("{}/ucloud-storage", self.mountpoint.trim_end_matches('/'))
+    }
+
     /// Total filesystem capacity allocatable to cluster storage pools after
     /// subtracting the OS/container reserve.
     #[must_use]
@@ -247,7 +254,10 @@ impl StoragePoolRecord {
             return false;
         }
         let site_ok = self.site == "*" || node.site == self.site;
-        site_ok && self.media.matches(node.capabilities.root_media_type())
+        let caps = &node.capabilities;
+        site_ok
+            && (self.media.matches(caps.root_media_type())
+                || caps.filesystems_for(self.media).next().is_some())
     }
 }
 
@@ -384,9 +394,37 @@ pub struct NodeCapabilities {
     pub etcd_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_fs: Option<RootFilesystemStats>,
+    /// Further filesystems that take volumes, besides the one in `root_fs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_filesystems: Vec<RootFilesystemStats>,
+    /// Devices that hold no volumes, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_devices: Vec<UnusedDevice>,
+}
+
+/// A disk, partition or array that adds nothing to the storage pools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusedDevice {
+    pub path: String,
+    pub size_bytes: u64,
+    /// Short explanation for admins.
+    pub reason: String,
 }
 
 impl NodeCapabilities {
+    /// The filesystems that take volumes of a pool with this media filter.
+    pub fn filesystems_for(
+        &self,
+        media: StorageMediaFilter,
+    ) -> impl Iterator<Item = &RootFilesystemStats> {
+        let main_matches = media.matches(self.root_media_type());
+        self.root_fs.iter().filter(move |_| main_matches).chain(
+            self.data_filesystems
+                .iter()
+                .filter(move |fs| media.matches(fs.media_type)),
+        )
+    }
+
     /// Returns the discovered GPU count (preferring `gpus.len()` when
     /// populated, falling back to `gpu_count` for legacy telemetry).
     #[must_use]

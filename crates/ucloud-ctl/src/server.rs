@@ -49,8 +49,8 @@ use ucloud_core::{
     EnrollmentTokenRecord, HaMode, IssuedCertRecord, MaintenanceState,
     NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
     NodeStatusRecord, PolicyConstraints, PrincipalId, PrincipalKind,
-    PrincipalRecord, Role, TokenPurpose, UserQuotaMode, WgDeviceRecord,
-    DETECTING_SITE,
+    PrincipalRecord, Role, StorageMediaFilter, TokenPurpose, UserQuotaMode,
+    WgDeviceRecord, DETECTING_SITE,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -947,7 +947,7 @@ fn aggregate_fleet_capacity(nodes: &[NodeRecord]) -> FleetCapacityTotals {
         totals.gpus = totals
             .gpus
             .saturating_add(n.capabilities.effective_gpu_count());
-        if let Some(fs) = &n.capabilities.root_fs {
+        for fs in n.capabilities.filesystems_for(StorageMediaFilter::Any) {
             totals.fs_bytes = totals.fs_bytes.saturating_add(fs.total_bytes);
             totals.available_fs_bytes =
                 totals.available_fs_bytes.saturating_add(fs.available_bytes);
@@ -8405,7 +8405,7 @@ mod tests {
                     arch: Some("amd64".into()),
                     ucloud_version: Some("0.2.2".into()),
                     etcd_version: Some("v3.5.37".into()),
-                    root_fs: None,
+                    ..NodeCapabilities::default()
                 },
                 k3s_ready: true,
                 boot_id: Some("boot-1".into()),
@@ -8699,7 +8699,7 @@ mod tests {
                     arch: Some("amd64".into()),
                     ucloud_version: Some("0.2.2".into()),
                     etcd_version: Some("v3.5.37".into()),
-                    root_fs: None,
+                    ..NodeCapabilities::default()
                 },
                 k3s_ready: true,
                 boot_id: Some("boot-1".into()),
