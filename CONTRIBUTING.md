@@ -53,6 +53,7 @@ nice python3 tests/e2e/run_reboot_e2e.py
 nice python3 tests/e2e/run_promote_e2e.py
 nice python3 tests/e2e/run_upgrade_e2e.py
 nice python3 tests/e2e/run_archive_upgrade_e2e.py
+nice python3 tests/e2e/run_node_lifecycle_e2e.py
 nice python3 tests/e2e/run_hardware_quota_e2e.py
 nice python3 tests/e2e/run_storage_e2e.py
 nice python3 tests/e2e/run_ingress_e2e.py
@@ -76,6 +77,10 @@ nice python3 tests/e2e/run_ingress_e2e.py
 - `run_archive_upgrade_e2e.py`: upgrades from a signed package archive with one
   worker powered off and Longhorn running. Proves the upgrade finishes without
   that worker, and that the worker upgrades itself after it reconnects.
+- `run_node_lifecycle_e2e.py`: moves pods and volume copies off a worker with a
+  leaving date, cancels and repeats the departure, and removes the worker. Then
+  removes a worker that looks silent for 31 days, but only once it no longer
+  holds the last copy of a volume.
 - `run_hardware_quota_e2e.py`: proves real `lsblk -J` OS vs. unclaimed raw
   disk discovery (filtering read-only cloud-init ISOs), QEMU virtual VGA
   filtering, live `ucloud.io/*` `k3s` node labeling, and live `k3s`
