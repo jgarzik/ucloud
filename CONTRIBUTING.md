@@ -59,6 +59,7 @@ nice python3 tests/e2e/run_storage_e2e.py
 nice python3 tests/e2e/run_ingress_e2e.py
 nice python3 tests/e2e/run_placement_e2e.py
 nice python3 tests/e2e/run_dead_worker_e2e.py
+nice python3 tests/e2e/run_disks_e2e.py
 ```
 
 - `run_kvm_e2e.py`: boots 4 VMs (`node1`, `worker-1`, `node2`, `node3`),
@@ -85,6 +86,10 @@ nice python3 tests/e2e/run_dead_worker_e2e.py
 - `run_dead_worker_e2e.py`: powers off a worker and proves that its pod restarts
   elsewhere with its data. Then removes the worker once it looks silent for 31
   days and no longer holds the last copy of a volume.
+- `run_disks_e2e.py`: joins a worker with an old data disk, an idle RAID, a
+  filesystem in use, and a volume group member. Proves that Longhorn uses the
+  first three, that a blank disk added later is used too, and that files and
+  disks with data survive.
 - `run_placement_e2e.py`: proves that new nodes find their site by network
   delay.
 - `run_hardware_quota_e2e.py`: proves real `lsblk -J` OS vs. unclaimed raw

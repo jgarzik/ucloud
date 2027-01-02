@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,8 @@ NODE1_LAN_IP = "192.168.77.10"
 WORKER1_LAN_IP = "192.168.77.11"
 WORKER2_LAN_IP = "192.168.77.12"
 RECOVERY_PASS = "e2e-recovery-passphrase"
+# Large enough to be worth using. The image files are sparse.
+EXTRA_DISK_BYTES = 12 * 1024**3
 E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
 
 
@@ -268,6 +271,7 @@ class QemuVm:
         mcast_port: int,
         mac_suffix: str,
         ram_mb: int = 2560,
+        extra_disks: Sequence[str] = (),
     ) -> None:
         self.name = name
         self.ssh_port = ssh_port
@@ -310,7 +314,10 @@ class QemuVm:
             "-serial",
             f"file:{self.serial_log}",
             "-drive",
-            f"file={self.disk},if=virtio,format=qcow2",
+            f"file={self.disk},if=none,id=root,format=qcow2",
+            "-device",
+            # Extra disks would come first otherwise, and they cannot boot.
+            "virtio-blk-pci,drive=root,bootindex=1",
             "-drive",
             f"file={seed_iso},if=virtio,media=cdrom,readonly=on",
             "-netdev",
@@ -322,8 +329,22 @@ class QemuVm:
             "-device",
             f"virtio-net-pci,netdev=lan0,mac=52:54:00:56:78:{mac_suffix}",
         ]
+        for serial in extra_disks:
+            self.argv += self.extra_disk_args(serial)
         self.proc: subprocess.Popen[bytes] | None = None
         self.start()
+
+    def extra_disk_args(self, serial: str) -> list[str]:
+        """Adds a blank disk, seen by the VM as `/dev/disk/by-id/virtio-...`"""
+        image = self.disk.with_name(f"{self.name}-{serial}.raw")
+        with image.open("wb") as out:
+            out.truncate(EXTRA_DISK_BYTES)
+        return [
+            "-drive",
+            f"file={image},if=none,id={serial},format=raw",
+            "-device",
+            f"virtio-blk-pci,drive={serial},serial={serial}",
+        ]
 
     def start(self) -> None:
         if self.proc is not None and self.proc.poll() is None:

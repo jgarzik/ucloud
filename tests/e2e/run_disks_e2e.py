@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Rootless 2-VM QEMU/KVM check that nodes contribute the disks they have.
+
+`worker-1` is delivered with disks in many states, and no step or flag tells
+Ulti-cloud about them:
+
+  1. While joining, it erases and uses an unmounted disk with old data and an
+     idle RAID. It shares a mounted filesystem without touching its files, and
+     leaves the member of a volume group alone.
+  2. Longhorn can store volumes on each of these disks, and does.
+  3. A blank disk that is plugged in later is used as well. One with data is
+     not, and `clu node show` says why.
+  4. All of them are back after a reboot.
+"""
+
+from __future__ import annotations
+
+import shutil
+import signal
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from run_archive_upgrade_e2e import OLD_VERSION, wait_until
+from run_node_lifecycle_e2e import LifecycleCluster, start_keeper
+from run_upgrade_e2e import REPO_ROOT, build_deb, log, run_cmd
+
+WORKER = "worker-1"
+MAIN_PATH = "/var/lib/ucloud/storage"
+CLAIMED_DIR = "/var/lib/ucloud/disks/"
+SHARED_PATH = "/srv/data/ucloud-storage"
+
+PREPARE_DISKS = """
+set -eux
+cd /dev/disk/by-id
+
+# An old data disk that nobody mounts.
+echo 'type=linux' | sudo sfdisk -q virtio-old
+sudo udevadm settle
+sudo mkfs.ext4 -q virtio-old-part1
+
+# A filesystem that is in use.
+sudo mkfs.ext4 -q virtio-shared
+sudo mkdir -p /srv/data
+echo '/dev/disk/by-id/virtio-shared /srv/data ext4 defaults 0 2' \
+  | sudo tee -a /etc/fstab
+sudo mount /srv/data
+echo precious | sudo tee /srv/data/file
+
+# An idle RAID, and a member of a volume group.
+sudo mdadm --create /dev/md/idle --run --assume-clean --level=1 \
+  --raid-devices=2 virtio-raid1 virtio-raid2
+sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf
+sudo update-initramfs -u
+sudo pvcreate $PWD/virtio-lvm
+sudo vgcreate someone $PWD/virtio-lvm
+
+# A disk with data that is plugged in later.
+sudo mkfs.ext4 -q virtio-later-full
+"""
+
+DRIVER = "/sys/bus/virtio/drivers/virtio_blk"
+
+
+class DiskCluster(LifecycleCluster):
+    workers = (WORKER,)
+    extra_disks = {
+        WORKER: (
+            "old",
+            "shared",
+            "raid1",
+            "raid2",
+            "lvm",
+            "later-full",
+            "later-blank",
+        )
+    }
+
+    def __init__(self, work: Path, bin_dir: Path) -> None:
+        super().__init__(work, bin_dir)
+        self.unplugged: dict[str, str] = {}
+
+    def unplug(self, serial: str) -> None:
+        """Takes a disk away from the kernel, as if it was not there yet."""
+        name = self.ssh(
+            WORKER, f"basename $(readlink /dev/disk/by-id/virtio-{serial})"
+        ).strip()
+        device = self.ssh(
+            WORKER, f"basename $(readlink /sys/block/{name}/device)"
+        ).strip()
+        self.ssh(WORKER, f"echo {device} | sudo tee {DRIVER}/unbind")
+        self.unplugged[serial] = device
+
+    def plug_in(self, serial: str) -> None:
+        device = self.unplugged.pop(serial)
+        self.ssh(WORKER, f"echo {device} | sudo tee {DRIVER}/bind")
+
+    def usable_disks(self) -> set[str]:
+        """Paths on the worker that Longhorn can store volumes in."""
+        node: dict[str, Any] = self.kubectl_json(
+            f"-n longhorn-system get nodes.longhorn.io {WORKER}"
+        )
+        # Longhorn fills this in a little later.
+        states = node["status"].get("diskStatus") or {}
+        usable = set()
+        for key, disk in node["spec"]["disks"].items():
+            status = states.get(key, {})
+            conditions = {
+                c["type"]: c["status"] for c in status.get("conditions", [])
+            }
+            if (
+                conditions.get("Ready") == "True"
+                and conditions.get("Schedulable") == "True"
+            ):
+                usable.add(disk["path"].rstrip("/"))
+        return usable
+
+    def claimed(self) -> set[str]:
+        return {p for p in self.usable_disks() if p.startswith(CLAIMED_DIR)}
+
+    def volume_paths(self) -> set[str]:
+        """Where the worker keeps its copies of volumes."""
+        replicas = self.kubectl_json(
+            "-n longhorn-system get replicas.longhorn.io"
+        )["items"]
+        return {
+            r["spec"]["diskPath"].rstrip("/")
+            for r in replicas
+            if r["spec"].get("nodeID") == WORKER
+        }
+
+    def stop_using_main_disk(self) -> None:
+        disks = self.kubectl_json(
+            f"-n longhorn-system get nodes.longhorn.io {WORKER}"
+        )["spec"]["disks"]
+        for key, disk in disks.items():
+            if disk["path"].rstrip("/") == MAIN_PATH:
+                patch = (
+                    '{"spec":{"disks":{"%s":{"allowScheduling":false}}}}' % key
+                )
+                self.kubectl(
+                    f"-n longhorn-system patch nodes.longhorn.io {WORKER} "
+                    f"--type=merge -p '{patch}'"
+                )
+
+    def diagnose(self) -> None:
+        for command in (
+            "lsblk -o NAME,SIZE,TYPE,FSTYPE,PTTYPE,SERIAL,MOUNTPOINTS",
+            "cat /etc/fstab",
+            "sudo journalctl -u clud --no-pager -n 60",
+        ):
+            log(self.ssh(WORKER, f"{command} 2>&1 || true", check=False))
+        log(self.clu("node", "show", WORKER, check=False))
+        log(
+            self.kubectl(
+                f"-n longhorn-system get nodes.longhorn.io {WORKER} -o yaml"
+            )
+        )
+        super().diagnose()
+
+
+def verify_delivered_disks_are_used(cluster: DiskCluster) -> None:
+    log("waiting until Longhorn can use the disks of worker-1")
+    wait_until(
+        "the old disk, the RAID and the shared filesystem",
+        lambda: len(cluster.claimed()) == 2
+        and {MAIN_PATH, SHARED_PATH} <= cluster.usable_disks(),
+        timeout=300,
+    )
+    assert cluster.ssh(WORKER, "cat /srv/data/file").strip() == "precious"
+    assert "someone" in cluster.ssh(WORKER, "sudo vgs --noheadings")
+
+    shown = cluster.clu("node", "show", WORKER)
+    assert "/srv/data" in shown, shown
+    assert "not used: belongs to a volume group" in shown, shown
+
+
+def verify_volumes_land_on_them(cluster: DiskCluster) -> None:
+    log("storing a volume without the main disk of worker-1")
+    cluster.stop_using_main_disk()
+    start_keeper(cluster)
+    wait_until(
+        "a copy on one of the further disks",
+        lambda: bool(cluster.volume_paths())
+        and MAIN_PATH not in cluster.volume_paths(),
+        timeout=120,
+    )
+
+
+def verify_disks_added_later(cluster: DiskCluster) -> None:
+    log("plugging in a blank disk and one with data")
+    cluster.plug_in("later-full")
+    cluster.plug_in("later-blank")
+    wait_until(
+        "the blank disk to be used",
+        lambda: len(cluster.claimed()) == 3,
+        timeout=240,
+    )
+    wait_until(
+        "the reason for the other one",
+        lambda: "not used: has content"
+        in cluster.clu("node", "show", WORKER),
+        timeout=60,
+    )
+    full = "/dev/disk/by-id/virtio-later-full"
+    kind = cluster.ssh(WORKER, f"sudo blkid -o value -s TYPE {full}")
+    assert kind.strip() == "ext4"
+
+
+def verify_reboot(cluster: DiskCluster) -> None:
+    log("rebooting worker-1")
+    before = cluster.claimed()
+    boot_id = "cat /proc/sys/kernel/random/boot_id"
+    old_boot = cluster.ssh(WORKER, boot_id)
+    cluster.ssh(WORKER, "sudo systemctl reboot", check=False)
+    wait_until(
+        "worker-1 to start again",
+        lambda: cluster.ssh(WORKER, boot_id) != old_boot,
+        timeout=180,
+    )
+    mounted = cluster.ssh(WORKER, "findmnt -rno TARGET -t ext4").split()
+    for path in before:
+        assert path.removesuffix("/ucloud-storage") in mounted, mounted
+    wait_until(
+        "Longhorn to use all disks again",
+        lambda: cluster.claimed() == before and cluster.volumes_are_healthy(),
+        timeout=420,
+    )
+    assert cluster.keeper_exec("cat /data/file") == "precious"
+
+
+def main() -> int:
+    work = Path(tempfile.mkdtemp(prefix="ucloud-disks-e2e-"))
+    bin_dir = REPO_ROOT / "target" / "release"
+    cluster = DiskCluster(work, bin_dir)
+
+    def cleanup() -> None:
+        cluster.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+    signal.signal(signal.SIGINT, lambda *_: (cleanup(), sys.exit(130)))
+    signal.signal(signal.SIGTERM, lambda *_: (cleanup(), sys.exit(143)))
+
+    try:
+        log("building release binaries")
+        run_cmd(
+            ["nice", "cargo", "build", "--release", "--workspace"],
+            cwd=REPO_ROOT,
+        )
+        debs = work / "debs"
+        debs.mkdir()
+        cluster.boot()
+        cluster.ssh(WORKER, PREPARE_DISKS)
+        cluster.unplug("later-full")
+        cluster.unplug("later-blank")
+        cluster.install(build_deb(bin_dir, debs, OLD_VERSION))
+
+        verify_delivered_disks_are_used(cluster)
+        verify_volumes_land_on_them(cluster)
+        verify_disks_added_later(cluster)
+        verify_reboot(cluster)
+        log("ALL DISK ASSERTIONS PASSED!")
+        return 0
+    except Exception:
+        log("E2E FAILED; collecting diagnostics...")
+        try:
+            cluster.diagnose()
+        except Exception as err:  # Keep the original failure visible.
+            log(f"diagnostics failed: {err}")
+        raise
+    finally:
+        cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

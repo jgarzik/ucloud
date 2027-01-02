@@ -119,6 +119,8 @@ class Cluster:
 
     workers: tuple[str, ...] = ("worker-1", "worker-2")
     preseed = PRESEED
+    # Serial numbers of blank disks to add, by node.
+    extra_disks: dict[str, tuple[str, ...]] = {}
 
     def __init__(self, work: Path, bin_dir: Path) -> None:
         self.work = work
@@ -193,6 +195,7 @@ class Cluster:
                 mcast_port,
                 suffix,
                 ram_mb=3072,
+                extra_disks=self.extra_disks.get(name, ()),
             )
         for name, vm in self.vms.items():
             wait_for_stage1_ready(name, vm.ssh_port, self.key)
