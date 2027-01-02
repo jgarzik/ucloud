@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use chrono::{DateTime, Utc};
@@ -66,6 +67,40 @@ pub fn validate_site_name(site: &str) -> Result<(), crate::CoreError> {
         ));
     }
     Ok(())
+}
+
+/// Chooses the site of a node that is about to join `fleet`.
+///
+/// Without a `requested` site, the node joins the only site there is. Storage
+/// is shared within a site, so a wrong guess would split or slow it down.
+///
+/// # Errors
+///
+/// Fails if `requested` is not a valid name, or if it is missing and the
+/// fleet has several sites.
+pub fn site_for_new_node(
+    requested: Option<&str>,
+    fleet: &[NodeRecord],
+) -> Result<String, crate::CoreError> {
+    if let Some(site) = requested {
+        validate_site_name(site)?;
+        return Ok(site.to_string());
+    }
+    let sites: BTreeSet<&str> = fleet
+        .iter()
+        .filter(|n| n.state != NodeState::Revoked)
+        .map(|n| n.site.as_str())
+        .collect();
+    let sites: Vec<&str> = sites.into_iter().collect();
+    match sites[..] {
+        [] => Ok(default_node_site()),
+        [only] => Ok(only.to_string()),
+        _ => Err(crate::CoreError::InvalidConfig(format!(
+            "this cluster has several sites; say where the node is with \
+             `--site <site>` (existing sites: {})",
+            sites.join(", ")
+        ))),
+    }
 }
 
 /// Validates a storage pool name (lowercase DNS label, 1..=48 chars).
@@ -1038,6 +1073,14 @@ mod tests {
         assert!(scratch.matches_node(&east_nvme));
         assert!(scratch.matches_node(&west_hdd));
         assert!(!scratch.matches_node(&rev));
+
+        assert_eq!(site_for_new_node(None, &[]).unwrap(), "default");
+        let east_only = [east_nvme.clone(), rev.clone()];
+        assert_eq!(site_for_new_node(None, &east_only).unwrap(), "east");
+        let both = [east_nvme.clone(), west_hdd.clone()];
+        assert!(site_for_new_node(None, &both).is_err());
+        assert_eq!(site_for_new_node(Some("north"), &both).unwrap(), "north");
+        assert!(site_for_new_node(Some("*"), &both).is_err());
 
         assert!(validate_site_name("east").is_ok());
         assert!(validate_site_name("eu-west-1").is_ok());
