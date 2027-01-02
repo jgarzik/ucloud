@@ -68,6 +68,10 @@ pub struct NodeStateFile {
     /// (used to detect cluster seal/unseal transitions and local unseal expiry).
     #[serde(default)]
     pub applied_allow_breakglass_ssh: Option<bool>,
+    /// Whether `--storage` was given: the node may erase its unused disks and
+    /// store volumes on everything it has.
+    #[serde(default)]
+    pub claim_storage: bool,
 }
 
 /// Why the firewall is being rendered from the locally persisted manifest.
@@ -239,7 +243,9 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             Ok(reconciled) => {
                 if reconciled {
                     needs_startup_reconcile = false;
-                    disk_keeper.poll();
+                    if state.claim_storage {
+                        disk_keeper.poll();
+                    }
                     poll_background_storage_prereqs(
                         &mut startup_tasks,
                         Duration::from_secs(60),
@@ -336,12 +342,17 @@ fn reconcile_local_firewall(
 
 fn build_heartbeat_request(
     driver: &dyn OsDriver,
-    role: NodeRole,
+    state: &NodeStateFile,
     delays: Vec<NodeDelay>,
 ) -> NodeHeartbeatRequest {
-    let capabilities = driver.collect_capabilities();
+    let mut capabilities = driver.collect_capabilities();
+    if state.claim_storage {
+        let found = driver.prepare_contribution(&capabilities.disks);
+        capabilities.data_filesystems = found.filesystems;
+        capabilities.unused_devices = found.unused;
+    }
     let k3s_ready =
-        capabilities.k3s_version.is_some() && driver.is_k3s_active(role);
+        capabilities.k3s_version.is_some() && driver.is_k3s_active(state.role);
     let boot_id = driver.read_boot_id();
     let (reboot_required, reboot_required_pkgs) =
         driver.detect_reboot_required();
@@ -376,8 +387,7 @@ async fn heartbeat_once(
         &key_pem,
     )?;
 
-    let req =
-        build_heartbeat_request(driver, state.role, std::mem::take(delays));
+    let req = build_heartbeat_request(driver, state, std::mem::take(delays));
 
     for ep in &current_manifest.bootstrap_cache.cluster0_endpoints {
         let url = format!(
@@ -1154,9 +1164,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ucloud_bundle::init_organization;
-    use ucloud_core::{ClusterConfig, NodeCapabilities, WireGuardPeer};
+    use ucloud_core::{
+        ClusterConfig, DiskDevice, NodeCapabilities, WireGuardPeer,
+    };
 
     use super::*;
+    use crate::sharing::Contribution;
 
     struct CountingDriver {
         wg_calls: AtomicUsize,
@@ -1233,6 +1246,16 @@ mod tests {
         fn collect_capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::default()
         }
+        fn prepare_contribution(&self, _: &[DiskDevice]) -> Contribution {
+            Contribution {
+                filesystems: Vec::new(),
+                unused: vec![ucloud_core::UnusedDevice {
+                    path: "/dev/sdb".into(),
+                    size_bytes: 1,
+                    reason: "test".into(),
+                }],
+            }
+        }
         fn is_k3s_active(&self, _: NodeRole) -> bool {
             true
         }
@@ -1245,6 +1268,29 @@ mod tests {
         fn trigger_reboot(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn storage_is_touched_only_if_the_admin_allowed_it() {
+        // A state file from a release that did not know the choice.
+        let old = serde_json::json!({
+            "node_id": NodeId::new(),
+            "hostname": "worker-1",
+            "role": NodeRole::Worker,
+            "wireguard_ip": "10.90.0.2",
+            "wireguard_prefix_len": 16,
+            "wireguard_port": 51820,
+            "wireguard_private_key": "PRIV",
+        });
+        let mut state: NodeStateFile = serde_json::from_value(old).unwrap();
+        let driver = CountingDriver::new(0);
+        let reported = |state: &NodeStateFile| {
+            let req = build_heartbeat_request(&driver, state, Vec::new());
+            req.capabilities.unused_devices.len()
+        };
+        assert_eq!(reported(&state), 0);
+        state.claim_storage = true;
+        assert_eq!(reported(&state), 1);
     }
 
     #[test]
@@ -1276,6 +1322,7 @@ mod tests {
             expose_public_ingress: false,
             allow_breakglass_ssh: false,
             applied_allow_breakglass_ssh: Some(false),
+            claim_storage: false,
         };
         let driver = CountingDriver::new(0);
         let empty_hb = || NodeHeartbeatResponse {
@@ -1356,6 +1403,7 @@ mod tests {
             expose_public_ingress: false,
             allow_breakglass_ssh: false,
             applied_allow_breakglass_ssh: Some(false),
+            claim_storage: false,
         };
         let driver = CountingDriver::new(1);
         let hb = || NodeHeartbeatResponse {
@@ -1427,6 +1475,7 @@ mod tests {
             expose_public_ingress: false,
             allow_breakglass_ssh: true,
             applied_allow_breakglass_ssh: Some(true),
+            claim_storage: false,
         };
         let driver = CountingDriver::new(0);
 
@@ -1558,6 +1607,7 @@ mod tests {
             expose_public_ingress: false,
             allow_breakglass_ssh: true,
             applied_allow_breakglass_ssh: Some(true),
+            claim_storage: false,
         };
         let driver = CountingDriver::new(0);
         let mut reconcile = |trigger| {
@@ -1612,6 +1662,7 @@ mod tests {
             expose_public_ingress: false,
             allow_breakglass_ssh: true,
             applied_allow_breakglass_ssh: Some(false),
+            claim_storage: false,
         };
 
         // Emergency temporary unseal arrives alongside a PSK update while

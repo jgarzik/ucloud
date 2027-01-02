@@ -863,6 +863,7 @@ fn build_genesis_apply_payload(
         ha_join: None,
         admin_csr_pem: Some(admin_csr_pem),
         admin_principal_id: Some(PrincipalId::new()),
+        claim_storage: false,
     }
 }
 
@@ -1544,6 +1545,8 @@ pub struct ControllerAddOpts {
     pub endpoint: Option<String>,
     pub hostname: String,
     pub site: Option<String>,
+    /// Erase unused disks, and use all storage of the node.
+    pub claim_storage: bool,
     pub node_endpoint: Option<String>,
     pub ssh: SshTarget,
     pub stage_bins: Option<PathBuf>,
@@ -1606,7 +1609,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         &org_root.org_id,
         &opts.hostname,
     )?;
-    let (node_id, payload) = register_ha_controller_and_build_payload(
+    let (node_id, mut payload) = register_ha_controller_and_build_payload(
         &mut client,
         &current,
         &root_kp,
@@ -1619,6 +1622,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         csrs,
     )
     .await?;
+    payload.claim_storage = opts.claim_storage;
     println!(
         "Stage 2b: starting HA controller `{}` (wg_ip={assigned_wg_ip})...",
         opts.hostname
@@ -1754,6 +1758,7 @@ fn build_ha_controller_payload(
         }),
         admin_csr_pem: None,
         admin_principal_id: None,
+        claim_storage: false,
     }
 }
 

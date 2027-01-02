@@ -680,6 +680,8 @@ async fn build_promotion_apply_payload(
         }),
         admin_csr_pem: None,
         admin_principal_id: None,
+        // A promoted worker keeps the choice that was made when it joined.
+        claim_storage: false,
     })
 }
 

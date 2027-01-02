@@ -160,7 +160,9 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
         controller_wg_ips,
         cluster_node_wg_ips,
     })?;
-    claim_unused_disks(occasion_for(Path::new(NODE_STATE_DIR)));
+    if payload.claim_storage {
+        claim_unused_disks(occasion_for(Path::new(NODE_STATE_DIR)));
+    }
 
     if let Some(ha) = &payload.ha_join {
         wait_for_ha_raft_peer(&ha.etcd_initial_cluster, payload.wireguard_ip)
@@ -739,6 +741,7 @@ fn persist_controller_node_state(
         applied_allow_breakglass_ssh: Some(
             payload.config.node0.keep_breakglass_ssh,
         ),
+        claim_storage: payload.claim_storage,
     };
     write_file_mode(
         &node_dir.join("state.json"),

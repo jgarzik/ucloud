@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Rootless 2-VM QEMU/KVM check that nodes contribute the disks they have.
+"""Rootless 3-VM QEMU/KVM check that `node add --storage` uses all disks.
 
-`worker-1` is delivered with disks in many states, and no step or flag tells
-Ulti-cloud about them:
+`worker-1` is added with the flag and has disks in many states:
 
   1. While joining, it erases and uses an unmounted disk with old data and an
      idle RAID. It shares a mounted filesystem without touching its files, and
@@ -11,6 +10,8 @@ Ulti-cloud about them:
   3. A blank disk that is plugged in later is used as well. One with data is
      not, and `clu node show` says why.
   4. All of them are back after a reboot.
+
+`worker-2` is added without the flag. None of its disks may change.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from run_node_lifecycle_e2e import LifecycleCluster, start_keeper
 from run_upgrade_e2e import REPO_ROOT, build_deb, log, run_cmd
 
 WORKER = "worker-1"
+BYSTANDER = "worker-2"
 MAIN_PATH = "/var/lib/ucloud/storage"
 CLAIMED_DIR = "/var/lib/ucloud/disks/"
 SHARED_PATH = "/srv/data/ucloud-storage"
@@ -60,11 +62,19 @@ sudo vgcreate someone $PWD/virtio-lvm
 sudo mkfs.ext4 -q virtio-later-full
 """
 
+PREPARE_BYSTANDER = """
+set -eux
+cd /dev/disk/by-id
+sudo mkfs.ext4 -q virtio-old
+sudo mkfs.ext4 -q virtio-shared
+sudo mkdir -p /srv/data
+sudo mount virtio-shared /srv/data
+"""
+
 DRIVER = "/sys/bus/virtio/drivers/virtio_blk"
 
 
 class DiskCluster(LifecycleCluster):
-    workers = (WORKER,)
     extra_disks = {
         WORKER: (
             "old",
@@ -74,7 +84,8 @@ class DiskCluster(LifecycleCluster):
             "lvm",
             "later-full",
             "later-blank",
-        )
+        ),
+        BYSTANDER: ("old", "shared", "blank"),
     }
 
     def __init__(self, work: Path, bin_dir: Path) -> None:
@@ -96,10 +107,10 @@ class DiskCluster(LifecycleCluster):
         device = self.unplugged.pop(serial)
         self.ssh(WORKER, f"echo {device} | sudo tee {DRIVER}/bind")
 
-    def usable_disks(self) -> set[str]:
-        """Paths on the worker that Longhorn can store volumes in."""
+    def usable_disks(self, worker: str = WORKER) -> set[str]:
+        """Paths on a worker that Longhorn can store volumes in."""
         node: dict[str, Any] = self.kubectl_json(
-            f"-n longhorn-system get nodes.longhorn.io {WORKER}"
+            f"-n longhorn-system get nodes.longhorn.io {worker}"
         )
         # Longhorn fills this in a little later.
         states = node["status"].get("diskStatus") or {}
@@ -129,6 +140,14 @@ class DiskCluster(LifecycleCluster):
             for r in replicas
             if r["spec"].get("nodeID") == WORKER
         }
+
+    def disk_state(self, worker: str) -> str:
+        """Everything that claiming a disk would change."""
+        return self.ssh(
+            worker,
+            "lsblk -rno SERIAL,NAME,FSTYPE,UUID,MOUNTPOINTS; cat /etc/fstab; "
+            "sudo ls /srv/data",
+        )
 
     def stop_using_main_disk(self) -> None:
         disks = self.kubectl_json(
@@ -179,6 +198,11 @@ def verify_delivered_disks_are_used(cluster: DiskCluster) -> None:
 def verify_volumes_land_on_them(cluster: DiskCluster) -> None:
     log("storing a volume without the main disk of worker-1")
     cluster.stop_using_main_disk()
+    # Leaves worker-1 as the only place for the second copy.
+    cluster.kubectl(
+        f"-n longhorn-system patch nodes.longhorn.io {BYSTANDER} "
+        "--type=merge -p '{\"spec\":{\"allowScheduling\":false}}'"
+    )
     start_keeper(cluster)
     wait_until(
         "a copy on one of the further disks",
@@ -186,6 +210,15 @@ def verify_volumes_land_on_them(cluster: DiskCluster) -> None:
         and MAIN_PATH not in cluster.volume_paths(),
         timeout=120,
     )
+
+
+def verify_bystander(cluster: DiskCluster, before: str) -> None:
+    log("checking that worker-2 kept its disks as they were")
+    now = cluster.disk_state(BYSTANDER)
+    assert now == before, f"before:\n{before}\nnow:\n{now}"
+    assert cluster.usable_disks(BYSTANDER) == {MAIN_PATH}
+    shown = cluster.clu("node", "show", BYSTANDER)
+    assert "/srv/data" not in shown.split("Storage pool space:")[1], shown
 
 
 def verify_disks_added_later(cluster: DiskCluster) -> None:
@@ -254,11 +287,17 @@ def main() -> int:
         cluster.ssh(WORKER, PREPARE_DISKS)
         cluster.unplug("later-full")
         cluster.unplug("later-blank")
-        cluster.install(build_deb(bin_dir, debs, OLD_VERSION))
+        cluster.ssh(BYSTANDER, PREPARE_BYSTANDER)
+        before = cluster.disk_state(BYSTANDER)
+        cluster.install(
+            build_deb(bin_dir, debs, OLD_VERSION), {WORKER: ["--storage"]}
+        )
 
         verify_delivered_disks_are_used(cluster)
         verify_volumes_land_on_them(cluster)
         verify_disks_added_later(cluster)
+        # By now, worker-2 had several minutes to look for blank disks.
+        verify_bystander(cluster, before)
         verify_reboot(cluster)
         log("ALL DISK ASSERTIONS PASSED!")
         return 0

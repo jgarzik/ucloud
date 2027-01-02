@@ -1390,6 +1390,8 @@ pub struct NodeAddOpts {
     pub role: NodeRole,
     pub site: Option<String>,
     pub until: Option<chrono::NaiveDate>,
+    /// Erase unused disks, and use all storage of the node.
+    pub claim_storage: bool,
     pub node_endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub out_dir: Option<PathBuf>,
@@ -1443,6 +1445,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             endpoint: opts.endpoint,
             hostname,
             site: opts.site,
+            claim_storage: opts.claim_storage,
             node_endpoint: opts.node_endpoint,
             ssh,
             stage_bins: opts.stage_bins_dir,
@@ -1468,7 +1471,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         opts.ssh_target.as_deref(),
         wg_port,
     );
-    let resp: CreateNodeResponse = client
+    let mut resp: CreateNodeResponse = client
         .post_json(
             "/v1/nodes",
             &CreateNodeRequest {
@@ -1480,6 +1483,8 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             },
         )
         .await?;
+
+    resp.join_bundle.claim_storage = opts.claim_storage;
 
     let src = BinarySource {
         base_url: opts.binary_base_url,

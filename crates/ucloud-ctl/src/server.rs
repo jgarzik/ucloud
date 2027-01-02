@@ -3176,6 +3176,8 @@ async fn create_node(
             .prefix_len(),
         wireguard_port: state.config().network.wireguard_port,
         keep_breakglass_ssh: req.keep_breakglass_ssh,
+        // Only `clu` knows, and sets it before the node sees the bundle.
+        claim_storage: false,
         join_token: token,
     };
     Ok(Json(CreateNodeResponse {

@@ -94,6 +94,9 @@ pub trait OsDriver: Send + Sync {
     fn reconcile_k3s_reservations(&self, role: NodeRole) -> Result<bool>;
     fn ensure_storage_host_prereqs(&self) -> Result<()>;
     fn collect_capabilities(&self) -> NodeCapabilities;
+    /// Makes further filesystems ready to take volumes, and reports them. Only
+    /// for nodes that were added with `--storage`.
+    fn prepare_contribution(&self, disks: &[DiskDevice]) -> Contribution;
     fn is_k3s_active(&self, role: NodeRole) -> bool;
     fn read_boot_id(&self) -> Option<String>;
     fn detect_reboot_required(&self) -> (bool, Vec<String>);
@@ -310,7 +313,6 @@ impl OsDriver for UbuntuLtsDriver {
         let root_media =
             resolve_storage_media_for_path(&disks, &storage_probe_path);
         let root_fs = discover_storage_fs(&storage_probe_path, root_media);
-        let contribution = last_known_contribution(&disks);
         let gpus = discover_gpus();
         let gpu_count = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
 
@@ -327,9 +329,13 @@ impl OsDriver for UbuntuLtsDriver {
             ucloud_version,
             etcd_version,
             root_fs,
-            data_filesystems: contribution.filesystems,
-            unused_devices: contribution.unused,
+            data_filesystems: Vec::new(),
+            unused_devices: Vec::new(),
         }
+    }
+
+    fn prepare_contribution(&self, disks: &[DiskDevice]) -> Contribution {
+        last_known_contribution(disks)
     }
 
     fn is_k3s_active(&self, role: NodeRole) -> bool {

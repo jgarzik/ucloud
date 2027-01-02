@@ -54,7 +54,8 @@ co-tenancy:
   `nftables` (including IMDS drops and SSH sealing), WireGuard `wg0`,
   `sysctl`, `unattended-upgrades` with quorum-safe coordinated reboots, and
   zero-SSH rolling `ucloud-node` (`.deb`), `ucloud-etcd`, and `k3s`
-  upgrades. It also erases and formats unused disks for the storage pools.
+  upgrades. On nodes added with `--storage`, it also erases and formats unused
+  disks for the storage pools.
   Active unowned-file and package pruning and bare-metal firmware updates
   (`fwupd`) are tracked in [doc/roadmap.md](doc/roadmap.md).
 
@@ -250,19 +251,21 @@ Ulti-cloud models distributed storage after single-server Linux LVM/ZFS
 (`PV -> VG -> LV` / `vdev -> zpool -> dataset`) so cluster storage stays
 legible at 1, 10, or 2,000 nodes:
 
-- **Node storage (Disks):** Admins deliver nodes with any disk layout, and
-  `clud` decides what each device can contribute. Partitions and RAID arrays are
+- **Node storage (Disks):** A node contributes its main filesystem, below
+  `/var/lib/ucloud/storage`. Erasing disks needs consent, so only nodes added
+  with `clu node add --storage` use the rest. There, `clud` decides what each
+  device can contribute, whatever the layout. Partitions and RAID arrays are
   taken as delivered. Every mounted `ext4` or `xfs` filesystem is shared:
-  the main one in `/var/lib/ucloud/storage`, others in a `ucloud-storage` folder
-  next to the files that are there. Unused devices are formatted and mounted
-  below `/var/lib/ucloud/disks`. While a node joins, that includes devices with
-  old data. Later an admin may be working with a disk, so only whole disks that
-  are blank are taken. The kernel decides what counts as unused: a device is
-  formatted only after it was opened exclusively. Boot partitions, swap,
-  volume group and inactive RAID members, and removable or network disks are
-  never touched. Each filesystem becomes one Longhorn disk. `ucloud-ctl` adds
-  these disks but never removes one, because it may hold the last copy of a
-  volume.
+  further ones take volumes in a `ucloud-storage` folder next to the files that
+  are there, unless users other than root could replace that folder. Unused
+  devices are formatted and mounted below `/var/lib/ucloud/disks`. While a node
+  joins, that includes devices with old data. Later an admin may be working with
+  a disk, so only whole disks that are blank are taken. The kernel decides what
+  counts as unused: a device is formatted only after it was opened exclusively.
+  Boot partitions, swap, volume group and inactive RAID members, and disks that
+  are removable or not known to be local are never touched. Each filesystem
+  becomes one Longhorn disk. `ucloud-ctl` adds these disks but never removes
+  one, because it may hold the last copy of a volume.
 - **Capacity:** `clud` reports honest
   `stat -f` totals (`total`, `used`, `available`), OS disk media type
   (`nvme`/`ssd`/`hdd`), and a clamped OS/container reserve (`15%`, floored

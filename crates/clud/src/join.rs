@@ -105,7 +105,9 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
              --role controller --ssh <target>` (CSR ceremony)"
         );
     }
-    claim_unused_disks(Occasion::Joining);
+    if bundle.claim_storage {
+        claim_unused_disks(Occasion::Joining);
+    }
     install_k3s_agent(
         &driver,
         bundle.assigned_wg_ip,
@@ -207,6 +209,7 @@ fn persist_joined_node(
         expose_public_ingress: false,
         allow_breakglass_ssh: bundle.keep_breakglass_ssh,
         applied_allow_breakglass_ssh,
+        claim_storage: bundle.claim_storage,
     };
     write_file_mode(
         &node_dir.join("state.json"),
