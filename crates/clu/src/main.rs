@@ -872,6 +872,9 @@ struct NodeAddArgs {
     /// Site label for this node (defaults to `default`; e.g. `us`, `sgp`).
     #[arg(long)]
     site: Option<String>,
+    /// End of a rental: the worker leaves at 00:00 UTC on this date.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    until: Option<chrono::NaiveDate>,
     /// Optional WireGuard endpoint (`host` or `host:port`; auto-inferred from `--ssh`, or `none` for NAT-only).
     #[arg(long)]
     node_endpoint: Option<String>,
@@ -952,7 +955,15 @@ enum NodeCmd {
         /// Site label (lowercase DNS label, e.g. `us`, `eu`, `sgp`).
         site: String,
     },
-    /// Show silent nodes, and set when silent workers are removed.
+    /// Set the date on which a worker leaves, or `never` (requires `clu sudo`).
+    SetUntil {
+        /// Node hostname or ID (`node_...`).
+        node: String,
+        /// Leaves at 00:00 UTC on this date; its work moves off 3 days before.
+        #[arg(value_name = "YYYY-MM-DD|never", value_parser = absence::parse_leaving)]
+        date: absence::Leaving,
+    },
+    /// Show silent and departing nodes, and set when silent workers are removed.
     Absence {
         /// Days of silence after which a worker stops counting as capacity.
         #[arg(long, value_name = "DAYS")]
@@ -1799,6 +1810,7 @@ async fn dispatch_node(
     org: Option<String>,
     endpoint: Option<String>,
 ) -> Result<()> {
+    let org_name = org.as_deref();
     match action {
         NodeCmd::Add(a) => {
             commands::cmd_node_add(NodeAddOpts {
@@ -1807,6 +1819,7 @@ async fn dispatch_node(
                 hostname: a.hostname,
                 role: a.role.into(),
                 site: a.site,
+                until: a.until,
                 node_endpoint: a.node_endpoint,
                 keep_breakglass_ssh: a.keep_breakglass_ssh,
                 out_dir: a.out_dir,
@@ -1823,16 +1836,11 @@ async fn dispatch_node(
             .await
         }
         NodeCmd::List { all } => {
-            commands::cmd_node_list(org.as_deref(), endpoint, all).await
+            commands::cmd_node_list(org_name, endpoint, all).await
         }
         NodeCmd::Show { node, all } => {
-            commands::cmd_node_show(
-                org.as_deref(),
-                endpoint,
-                node.as_deref(),
-                all,
-            )
-            .await
+            commands::cmd_node_show(org_name, endpoint, node.as_deref(), all)
+                .await
         }
         NodeCmd::Promote {
             node,
@@ -1841,7 +1849,7 @@ async fn dispatch_node(
             shares,
         } => {
             ceremony::cmd_node_promote(
-                org.as_deref(),
+                org_name,
                 endpoint,
                 &node,
                 kit.as_deref(),
@@ -1855,25 +1863,21 @@ async fn dispatch_node(
             force,
             reason,
         } => {
-            commands::cmd_node_reboot(
-                org.as_deref(),
-                endpoint,
-                &node,
-                force,
-                reason,
-            )
-            .await
+            commands::cmd_node_reboot(org_name, endpoint, &node, force, reason)
+                .await
         }
         NodeCmd::SetSite { node, site } => {
-            storage::cmd_node_set_site(org.as_deref(), endpoint, &node, &site)
-                .await
+            storage::cmd_node_set_site(org_name, endpoint, &node, &site).await
+        }
+        NodeCmd::SetUntil { node, date } => {
+            absence::cmd_node_set_until(org_name, endpoint, &node, date).await
         }
         NodeCmd::Absence {
             lost_after,
             remove_after,
         } => {
             absence::cmd_node_absence(
-                org.as_deref(),
+                org_name,
                 endpoint,
                 lost_after,
                 remove_after,
@@ -1887,7 +1891,7 @@ async fn dispatch_node(
             shares,
         } => {
             commands::cmd_node_revoke(
-                org.as_deref(),
+                org_name,
                 endpoint,
                 &node,
                 kit.as_deref(),

@@ -65,6 +65,7 @@ use crate::absence::{
     spawn_node_lifecycle_task, without_lost,
 };
 use crate::acme;
+use crate::departure::set_node_until;
 use crate::distro::{distro_routes, spawn_distro_refresh_task};
 use crate::distro_tx::{
     distro_tx_blocks_legacy_reconcilers, evaluate_distro_tx_for_heartbeat,
@@ -128,6 +129,7 @@ fn node_absence_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/node-absence", get(get_node_absence))
         .route("/v1/node-absence/policy", put(set_absence_policy))
+        .route("/v1/nodes/{node_id}/until", put(set_node_until))
 }
 
 fn storage_routes() -> Router<AppState> {

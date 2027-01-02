@@ -14,6 +14,9 @@ use ucloud_core::{
     authorize, Action, NodeId, NodeRecord, NodeRole, NodeState,
 };
 
+use crate::departure::{
+    advance_departures, departing_nodes, departure_notices,
+};
 use crate::liveness::SILENT_NODE_GRACE_SECS;
 use crate::removal::{reason_to_keep_absent, remove_long_absent};
 use crate::retire::finish_teardowns;
@@ -54,6 +57,7 @@ pub(crate) fn spawn_node_lifecycle_task(state: AppState) {
 async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<(), CtlError> {
     record_observation(state, now).await?;
     finish_teardowns(state, now).await?;
+    advance_departures(state, now).await?;
     remove_long_absent(state, now).await
 }
 
@@ -212,12 +216,13 @@ pub(crate) async fn absence_notices(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>, CtlError> {
-    let notices: Vec<String> = absent_nodes(state, now)
+    let mut notices: Vec<String> = absent_nodes(state, now)
         .await?
         .iter()
         .filter(|n| n.lost || n.role == NodeRole::Controller)
         .map(describe_absence)
         .collect();
+    notices.extend(departure_notices(state, now).await?);
     Ok(notices)
 }
 
@@ -260,6 +265,9 @@ pub async fn get_node_absence(
         for node in &mut resp.absent {
             node.only_copies.clear();
         }
+        for node in &mut resp.departing {
+            node.problem = None;
+        }
     }
     Ok(Json(resp))
 }
@@ -286,7 +294,7 @@ pub(crate) async fn absence_response(
     Ok(NodeAbsenceResponse {
         policy: AbsenceView::load(state, now).await?.policy,
         absent: absent_nodes(state, now).await?,
-        departing: Vec::new(),
+        departing: departing_nodes(state).await?,
     })
 }
 

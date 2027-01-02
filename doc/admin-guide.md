@@ -475,6 +475,24 @@ A worker stays past its limit, and `clu status` says why, while:
 - more than half of the cluster is silent, which looks like a network fault, or
 - maintenance is paused.
 
+### Rented servers
+
+Give a rented worker its end date when you add it, or later:
+
+```bash
+clu sudo clu node add sgp1 --ssh ubuntu@203.0.113.11 --until 2027-01-31
+clu sudo clu node set-until sgp1 2027-02-28        # extended
+clu sudo clu node set-until sgp1 never             # kept
+```
+
+Three days before the date, the worker takes no new work, its pods restart on
+other nodes, and Longhorn copies its volumes elsewhere. At 00:00 UTC on the date
+it is removed, so choose the last day of the rental or earlier. `clu status`
+announces the departure. If something cannot move, the worker stays until that
+is resolved, and `clu node absence` shows what it is.
+
+### What is never automatic
+
 Controllers are never removed automatically. Time during which no controller
 was running does not count as silence.
 

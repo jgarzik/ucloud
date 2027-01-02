@@ -1760,6 +1760,49 @@ async fn reconcile_longhorn_node(
     Ok(())
 }
 
+/// Whether Longhorn should move its copies off a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LonghornEviction {
+    On,
+    Off,
+}
+
+/// Asks Longhorn to move its copies off `hostname`, or to use it again.
+pub(crate) async fn set_longhorn_eviction(
+    state: &AppState,
+    hostname: &str,
+    eviction: LonghornEviction,
+) -> Result<(), String> {
+    let Some(kc_path) = state.kubeconfig() else {
+        return Ok(());
+    };
+    if !kc_path.exists() {
+        return Err("Kubernetes is not available yet".into());
+    }
+    let evict = eviction == LonghornEviction::On;
+    let patch = serde_json::json!({
+        "spec": { "allowScheduling": !evict, "evictionRequested": evict },
+    });
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["-n", LONGHORN_NAMESPACE, "patch", "nodes.longhorn.io"])
+        .args([hostname, "--type=merge", "-p", &patch.to_string()])
+        .arg("--request-timeout=10s")
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // Without Longhorn, or before it knows the node, there is nothing to move.
+    if err.contains("NotFound") || err.contains("doesn't have a resource type")
+    {
+        return Ok(());
+    }
+    Err(err)
+}
+
 async fn find_pool_longhorn_handles(
     kc_path: &Path,
     storage_class: &str,

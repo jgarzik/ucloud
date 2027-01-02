@@ -1,6 +1,7 @@
 mod absence;
 pub mod acme;
 mod catch_up;
+mod departure;
 pub mod distro;
 pub mod distro_tx;
 pub mod elevation;

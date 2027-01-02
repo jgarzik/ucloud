@@ -27,6 +27,9 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
 
+use crate::absence::{
+    check_leaving_date, format_node_state, set_until, Leaving,
+};
 use crate::ansible::{
     apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker,
     run_stage2_worker_deb, SshTarget,
@@ -1385,6 +1388,7 @@ pub struct NodeAddOpts {
     pub hostname: Option<String>,
     pub role: NodeRole,
     pub site: Option<String>,
+    pub until: Option<chrono::NaiveDate>,
     pub node_endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub out_dir: Option<PathBuf>,
@@ -1399,10 +1403,18 @@ pub struct NodeAddOpts {
     pub shares: Vec<String>,
 }
 
-pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+fn check_node_add(opts: &NodeAddOpts) -> Result<()> {
     if let Some(site) = opts.site.as_deref() {
         ucloud_core::validate_site_name(site)?;
     }
+    if let Some(date) = opts.until {
+        check_leaving_date(opts.role, date)?;
+    }
+    Ok(())
+}
+
+pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
+    check_node_add(&opts)?;
     let ctx = load_active_context(opts.org.as_deref())?;
     let wg_port = manifest_wg_port(&ctx.manifest);
     let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;
@@ -1489,6 +1501,10 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         "Created worker `{hostname}` ({}, wg_ip={})",
         resp.node_id, resp.join_bundle.assigned_wg_ip
     );
+    if let Some(date) = opts.until {
+        let leaving = Leaving::On(date);
+        set_until(&client, &hostname, &resp.node_id, leaving).await?;
+    }
 
     if let Some(ssh) = ssh {
         push_worker_over_ssh(
@@ -1672,7 +1688,7 @@ pub async fn cmd_node_list(
                 .to_string();
             let hw = format_node_hw_summary(&n.capabilities);
             let storage = format_node_storage_summary(&n.capabilities.disks);
-            let state = crate::absence::format_node_state(&n);
+            let state = format_node_state(&n);
             vec![
                 n.hostname,
                 format!("{:?}", n.role).to_lowercase(),
