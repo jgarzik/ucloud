@@ -860,7 +860,8 @@ async fn tidy_stopped_tx(
     }
 }
 
-/// Stops an upgrade from waiting forever on nodes that are offline.
+/// Stops an upgrade from waiting forever on nodes that are offline or have
+/// been revoked. Revoked nodes simply drop out.
 ///
 /// Workers are skipped once they are all that is left. Controllers are not:
 /// every controller must run the same version before workers move, so a missing
@@ -872,6 +873,19 @@ async fn settle_silent_nodes(
     now: DateTime<Utc>,
 ) -> Result<(), CtlError> {
     let fleet = state.load_merged_nodes().await?;
+    let nodes_before = tx.current_nodes.len();
+    tx.current_nodes.retain(|n| {
+        fleet
+            .iter()
+            .any(|f| f.node_id == n.node_id && f.state != NodeState::Revoked)
+    });
+    if tx.current_nodes.len() < nodes_before {
+        tx.updated_at = now;
+        compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+            .await?;
+        return Ok(());
+    }
+
     let silent = silent_node_ids(state, &fleet, now);
     let (waiting, settled): (Vec<_>, Vec<_>) = tx
         .current_nodes
@@ -2093,6 +2107,29 @@ mod tests {
             .map(|n| n.hostname.as_str())
             .collect();
         assert_eq!(skipped, ["worker-2"]);
+    }
+
+    #[tokio::test]
+    async fn revoking_a_worker_lets_a_waiting_upgrade_finish() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, now).await;
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let mut nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        nodes.retain(|n| n.node_id == worker);
+        start_tx(&state, &running_tx("tx_revoke", vec![phase], nodes)).await;
+
+        let key = format!("/ucloud/nodes/{worker}");
+        let mut rec: NodeRecord =
+            get_json(state.store(), &key).await.unwrap().unwrap();
+        rec.state = NodeState::Revoked;
+        put_json(state.store(), &key, &rec).await.unwrap();
+        tick_until_settled(&state, now).await;
+
+        assert!(active_tx(&state).await.is_none());
+        let last = last_tx(&state).await.expect("archived transaction");
+        assert_eq!(last.state, DistroTransactionState::Completed);
+        assert!(last.skipped_nodes.is_empty(), "nothing to catch up on");
     }
 
     #[tokio::test]
