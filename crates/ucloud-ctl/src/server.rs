@@ -96,6 +96,7 @@ use crate::promote::{
     get_node_promote_status, load_heartbeat_promotion_directive,
     report_promotion_result, submit_promotion_csrs,
 };
+use crate::retire::retire_worker;
 use crate::state::{merge_node_status, AppState};
 use crate::storage::{
     create_storage_pool, delete_storage_pool, get_storage_df,
@@ -3642,59 +3643,6 @@ async fn revoke_node(
     }))
 }
 
-/// Takes a worker out of the cluster: revokes its keys and certificates and
-/// deletes it from Kubernetes.
-///
-/// Returns `false` if it was already revoked. Only the caller that revokes it
-/// cleans up, because its address may belong to another node soon after.
-pub(crate) async fn retire_worker(
-    state: &AppState,
-    node_id: &NodeId,
-) -> Result<bool, CtlError> {
-    let Some(node) = mark_worker_revoked(state, node_id).await? else {
-        return Ok(false);
-    };
-    let _ = state
-        .store()
-        .delete(&format!("/ucloud/node-status/{node_id}"))
-        .await;
-    let _ = state.store().delete(&lock_key(&node.node_id)).await;
-    let _ = state.delete_peer_psks_for_peer(&node.node_id).await;
-    let _ = state.release_wireguard_ip(node.wireguard_ip).await;
-    let _ = revoke_node_certs(state, &node).await;
-    let _ = delete_k8s_node(state.kubeconfig(), &node.hostname).await;
-    let _ = state.refresh_manifest_cache().await?;
-    let all_nodes: Vec<NodeRecord> =
-        list_json(state.store(), "/ucloud/nodes/").await?;
-    sync_controller_acme_endpoints(state, &all_nodes).await;
-    Ok(true)
-}
-
-async fn mark_worker_revoked(
-    state: &AppState,
-    node_id: &NodeId,
-) -> Result<Option<NodeRecord>, CtlError> {
-    let key = format!("/ucloud/nodes/{node_id}");
-    for _ in 0..8 {
-        let Some((mut node, rev)) =
-            get_json_with_rev::<NodeRecord>(state.store(), &key).await?
-        else {
-            return Ok(None);
-        };
-        // A worker can be promoted while its removal is being decided.
-        if node.state == NodeState::Revoked || node.role != NodeRole::Worker {
-            return Ok(None);
-        }
-        node.state = NodeState::Revoked;
-        if compare_and_put_json(state.store(), &key, rev, &node).await? {
-            return Ok(Some(node));
-        }
-    }
-    Err(CtlError::Conflict(format!(
-        "node `{node_id}` kept changing; try again"
-    )))
-}
-
 async fn list_certs(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerClientCert>,
@@ -3933,7 +3881,7 @@ async fn record_issued_cert(
 /// Cascades revocation onto all active node mTLS certificates owned by `node`
 /// (matching exact `owner_node_id`, plus legacy records without `owner_node_id`
 /// matching `system:nodes` + `subject_cn`).
-async fn revoke_node_certs(
+pub(crate) async fn revoke_node_certs(
     state: &AppState,
     node: &NodeRecord,
 ) -> Result<(), CtlError> {

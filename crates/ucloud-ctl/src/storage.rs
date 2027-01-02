@@ -2631,9 +2631,12 @@ pub(crate) async fn only_copies_on(
     hostname: &str,
     others: &[&str],
 ) -> Result<Vec<String>, String> {
-    let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) else {
+    let Some(kc_path) = state.kubeconfig() else {
         return Ok(Vec::new());
     };
+    if !kc_path.exists() {
+        return Err("Kubernetes is not available yet".into());
+    }
     let (volumes, replicas) = tokio::join!(
         kubectl_list(kc_path, &["get", "pv"]),
         kubectl_list(

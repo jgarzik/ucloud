@@ -822,7 +822,7 @@ impl AppState {
         let needle_in = format!("/{peer_id}");
         for (key, _) in rows {
             if key.starts_with(&needle_out) || key.ends_with(&needle_in) {
-                let _ = self.store().delete(&key).await;
+                self.store().delete(&key).await?;
             }
         }
         Ok(())

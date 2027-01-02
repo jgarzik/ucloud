@@ -10,7 +10,7 @@ use ucloud_core::{NodeRecord, NodeRole, NodeState};
 
 use crate::absence::AbsenceView;
 use crate::maintenance::load_maintenance_state;
-use crate::server::retire_worker;
+use crate::retire::retire_worker;
 use crate::state::AppState;
 use crate::storage::only_copies_on;
 use crate::CtlError;

@@ -16,6 +16,7 @@ use ucloud_core::{
 
 use crate::liveness::SILENT_NODE_GRACE_SECS;
 use crate::removal::{reason_to_keep_absent, remove_long_absent};
+use crate::retire::finish_teardowns;
 use crate::server::{
     authenticate_caller, is_cluster_read_observer, PeerClientCert,
 };
@@ -52,6 +53,7 @@ pub(crate) fn spawn_node_lifecycle_task(state: AppState) {
 
 async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<(), CtlError> {
     record_observation(state, now).await?;
+    finish_teardowns(state, now).await?;
     remove_long_absent(state, now).await
 }
 
@@ -210,12 +212,13 @@ pub(crate) async fn absence_notices(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>, CtlError> {
-    Ok(absent_nodes(state, now)
+    let notices: Vec<String> = absent_nodes(state, now)
         .await?
         .iter()
         .filter(|n| n.lost || n.role == NodeRole::Controller)
         .map(describe_absence)
-        .collect())
+        .collect();
+    Ok(notices)
 }
 
 fn describe_absence(node: &AbsentNode) -> String {
@@ -276,7 +279,7 @@ pub async fn set_absence_policy(
     absence_response(&state).await.map(Json)
 }
 
-async fn absence_response(
+pub(crate) async fn absence_response(
     state: &AppState,
 ) -> Result<NodeAbsenceResponse, CtlError> {
     let now = Utc::now();

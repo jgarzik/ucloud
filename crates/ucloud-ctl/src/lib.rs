@@ -13,6 +13,7 @@ mod planning;
 mod private_dns;
 pub mod promote;
 mod removal;
+mod retire;
 pub mod server;
 pub mod state;
 pub mod storage;
