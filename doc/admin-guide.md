@@ -463,7 +463,8 @@ cluster carries on with the nodes that are present:
 
 | A worker is silent for | What happens |
 |---|---|
-| 2 minutes | Upgrades stop waiting for it. |
+| 2 minutes | Upgrades stop waiting for it, and its disks no longer count as free space. |
+| About 10 minutes | Pods of its `Deployment`s and `StatefulSet`s start on other nodes. Volumes with a copy elsewhere follow them. |
 | 7 days | It is lost: it no longer counts toward capacity, automatic user quotas, storage pools, or upgrade plans. It counts again as soon as it returns. |
 | 30 days | It is removed, as if by `clu node revoke`. To bring it back, add it again. |
 
@@ -471,6 +472,14 @@ cluster carries on with the nodes that are present:
 clu node absence                                   # who is silent, what is next
 clu sudo clu node absence --lost-after 3 --remove-after 14
 clu sudo clu node absence --remove-after never
+```
+
+Volumes can move because Longhorn deletes the pods of a node that is down. To
+keep those pods waiting for the node instead:
+
+```bash
+clu sudo clu pkg config longhorn \
+  --set defaultSettings.nodeDownPodDeletionPolicy=do-nothing
 ```
 
 If you know that a server is gone for good, run `clu sudo clu node revoke

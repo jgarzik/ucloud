@@ -26,6 +26,7 @@ use crate::k8s::{
     platform_bom, probe_k8s_server_version,
 };
 use crate::liveness::silent_node_ids;
+use crate::longhorn::{self, NODE_DOWN_POLICY};
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -723,7 +724,8 @@ pub(crate) fn longhorn_default_values_json() -> serde_json::Value {
             "storageOverProvisioningPercentage": 100,
             "storageMinimalAvailablePercentage": 5,
             "deletingConfirmationFlag": false,
-            "nodeDrainPolicy": "allow-if-replica-is-stopped"
+            "nodeDrainPolicy": "allow-if-replica-is-stopped",
+            "nodeDownPodDeletionPolicy": NODE_DOWN_POLICY
         },
         "csi": {
             "kubeletRootDir": "/var/lib/kubelet",
@@ -776,6 +778,7 @@ pub fn render_longhorn_helmchart_yaml_for_version(version: &str) -> String {
          \x20     storageMinimalAvailablePercentage: 5\n\
          \x20     deletingConfirmationFlag: false\n\
          \x20     nodeDrainPolicy: allow-if-replica-is-stopped\n\
+         \x20     nodeDownPodDeletionPolicy: {NODE_DOWN_POLICY}\n\
          \x20   csi:\n\
          \x20     kubeletRootDir: /var/lib/kubelet\n\
          \x20     attacherReplicaCount: 1\n\
@@ -1355,6 +1358,8 @@ pub async fn reconcile_cluster_storage(
             );
         }
     }
+
+    longhorn::follow_fleet(state, kc_path, &nodes).await;
 
     // 4. Reconcile each StoragePool 1:1 into its Kubernetes StorageClass FIRST
     //    (counting enrolled nodes including rebooting `Pending` nodes so
@@ -2694,7 +2699,7 @@ pub(crate) async fn only_copies_on(
 
 /// Returns the `items` of a list, or nothing if the resource type does not
 /// exist because its operator was never installed.
-async fn kubectl_list(
+pub(crate) async fn kubectl_list(
     kc_path: &Path,
     args: &[&str],
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -3209,6 +3214,7 @@ mod tests {
         assert!(chart.contains("failurePolicy: abort"));
         assert!(chart.contains("deletingConfirmationFlag: false"));
         assert!(chart.contains("nodeDrainPolicy: allow-if-replica-is-stopped"));
+        assert!(chart.contains(NODE_DOWN_POLICY));
         assert!(chart.contains("kubeletRootDir: /var/lib/kubelet"));
 
         // Stepped Longhorn version selection:

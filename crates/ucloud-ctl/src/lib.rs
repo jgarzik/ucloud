@@ -9,6 +9,7 @@ pub mod error;
 mod isolation;
 pub mod k8s;
 mod liveness;
+mod longhorn;
 pub mod maintenance;
 mod planning;
 mod private_dns;
