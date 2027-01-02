@@ -1527,6 +1527,7 @@ async fn revoke_controller(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: node_id,
+        cleanup_pending: false,
     }))
 }
 
@@ -2196,6 +2197,7 @@ async fn revoke_user(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: username,
+        cleanup_pending: false,
     }))
 }
 
@@ -2385,6 +2387,7 @@ async fn revoke_wg_device(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: device_id,
+        cleanup_pending: false,
     }))
 }
 
@@ -2989,6 +2992,7 @@ async fn revoke_elevation_lease(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: lease_id,
+        cleanup_pending: false,
     }))
 }
 
@@ -3638,10 +3642,11 @@ async fn revoke_node(
              ceremony (`clu sudo -- clu node revoke {node_id}`)"
         )));
     }
-    retire_worker(&state, &node.node_id).await?;
+    let outcome = retire_worker(&state, &node.node_id).await?;
     Ok(Json(RevokeResponse {
         revoked: true,
         target: node_id,
+        cleanup_pending: !outcome.complete,
     }))
 }
 
@@ -3781,6 +3786,7 @@ async fn revoke_cert(
     Ok(Json(RevokeResponse {
         revoked: true,
         target: rec.serial_hex,
+        cleanup_pending: false,
     }))
 }
 

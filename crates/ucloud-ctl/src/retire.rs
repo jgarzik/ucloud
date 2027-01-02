@@ -26,18 +26,27 @@ struct Teardown {
     started_at: DateTime<Utc>,
 }
 
+/// What [`retire_worker`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Retirement {
+    /// `false` if the node is not a worker or was revoked before.
+    pub newly_revoked: bool,
+    /// `false` if a step failed and will be tried again.
+    pub complete: bool,
+}
+
 fn teardown_key(node_id: &NodeId) -> String {
     format!("{TEARDOWN_PREFIX}{node_id}")
 }
 
 /// Revokes a worker's keys and certificates and deletes it from Kubernetes.
 ///
-/// Returns `false` if it is not a worker or was revoked before. Steps that
-/// fail are tried again in the background, and when this is called again.
+/// Steps that fail are tried again in the background, and when this is called
+/// again.
 pub(crate) async fn retire_worker(
     state: &AppState,
     node_id: &NodeId,
-) -> Result<bool, CtlError> {
+) -> Result<Retirement, CtlError> {
     let teardown = Teardown {
         node_id: node_id.clone(),
         started_at: Utc::now(),
@@ -45,8 +54,11 @@ pub(crate) async fn retire_worker(
     put_json(state.store(), &teardown_key(node_id), &teardown).await?;
 
     let newly_revoked = mark_revoked(state, node_id).await?;
-    finish_teardown(state, node_id).await?;
-    Ok(newly_revoked)
+    let complete = finish_teardown(state, node_id).await?;
+    Ok(Retirement {
+        newly_revoked,
+        complete,
+    })
 }
 
 /// Completes teardowns that were interrupted or had a step fail.
@@ -90,57 +102,73 @@ async fn mark_revoked(
     )))
 }
 
+/// Returns whether nothing is left to do.
 async fn finish_teardown(
     state: &AppState,
     node_id: &NodeId,
-) -> Result<(), CtlError> {
+) -> Result<bool, CtlError> {
     let node: Option<NodeRecord> =
         get_json(state.store(), &format!("/ucloud/nodes/{node_id}")).await?;
     let revoked_worker = node.filter(|n| {
         n.state == NodeState::Revoked && n.role == NodeRole::Worker
     });
     if let Some(node) = revoked_worker {
-        if let Err(err) = tear_down(state, &node).await {
+        let failures = tear_down(state, &node).await;
+        for err in &failures {
             warn!(
                 node = %node.hostname,
                 error = %err,
                 "removing a worker is not complete yet; will try again"
             );
-            return Ok(());
+        }
+        if !failures.is_empty() {
+            return Ok(false);
         }
     }
-    state.store().delete(&teardown_key(node_id)).await
+    state.store().delete(&teardown_key(node_id)).await?;
+    Ok(true)
 }
 
-/// Every step can safely run again. A later node may have the same hostname
-/// or address, so steps that go by those check first.
-async fn tear_down(
+/// Every step can safely run again, and one that fails does not stop the
+/// others. A later node may have the same hostname or address, so steps that
+/// go by those check first.
+async fn tear_down(state: &AppState, node: &NodeRecord) -> Vec<CtlError> {
+    let node_id = &node.node_id;
+    let status_key = format!("/ucloud/node-status/{node_id}");
+    // The other nodes drop the peer once it is gone from the manifest.
+    let steps = [
+        state.refresh_manifest_cache().await.map(|_| ()),
+        revoke_node_certs(state, node).await,
+        state.delete_peer_psks_for_peer(node_id).await,
+        state.store().delete(&status_key).await,
+        state.store().delete(&lock_key(node_id)).await,
+        release_address(state, node).await,
+        leave_kubernetes(state, node).await,
+    ];
+    steps.into_iter().filter_map(Result::err).collect()
+}
+
+async fn leave_kubernetes(
     state: &AppState,
     node: &NodeRecord,
 ) -> Result<(), CtlError> {
-    let node_id = &node.node_id;
-    revoke_node_certs(state, node).await?;
-    state.delete_peer_psks_for_peer(node_id).await?;
-    state
-        .store()
-        .delete(&format!("/ucloud/node-status/{node_id}"))
-        .await?;
-    state.store().delete(&lock_key(node_id)).await?;
-    release_address(state, node).await?;
-    state.refresh_manifest_cache().await?;
-
     let fleet: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
+    sync_controller_acme_endpoints(state, &fleet).await;
     let replaced = fleet
         .iter()
         .any(|n| n.state != NodeState::Revoked && n.hostname == node.hostname);
-    if !replaced {
-        delete_k8s_node(state.kubeconfig(), &node.hostname)
-            .await
-            .map_err(CtlError::Internal)?;
+    if replaced {
+        return Ok(());
     }
-    sync_controller_acme_endpoints(state, &fleet).await;
-    Ok(())
+    if state.kubeconfig().is_some_and(|path| !path.exists()) {
+        return Err(CtlError::Internal(
+            "Kubernetes is not available yet".into(),
+        ));
+    }
+    delete_k8s_node(state.kubeconfig(), &node.hostname)
+        .await
+        .map_err(CtlError::Internal)
 }
 
 async fn release_address(
@@ -204,12 +232,14 @@ mod tests {
         put_json(state.store(), &key, &"node:someone-else")
             .await
             .unwrap();
-        assert!(retire_worker(&state, &worker.node_id).await.unwrap());
+        let first = retire_worker(&state, &worker.node_id).await.unwrap();
+        assert!(first.newly_revoked && first.complete);
         assert!(exists(&state, &key).await);
 
         let own = format!("node:{}", worker.node_id);
         put_json(state.store(), &key, &own).await.unwrap();
-        assert!(!retire_worker(&state, &worker.node_id).await.unwrap());
+        let again = retire_worker(&state, &worker.node_id).await.unwrap();
+        assert!(!again.newly_revoked && again.complete);
         assert!(!exists(&state, &key).await, "revoking again cleans up");
     }
 }

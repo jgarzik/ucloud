@@ -46,7 +46,8 @@ pub(crate) async fn remove_long_absent(
             .await?
             .iter()
             .any(|n| n.node_id == due.node_id);
-        if still_due && retire_worker(state, &due.node_id).await? {
+        if still_due && retire_worker(state, &due.node_id).await?.newly_revoked
+        {
             info!(
                 node = %due.hostname,
                 last_seen = %due.last_seen,
@@ -228,6 +229,7 @@ mod tests {
         put_json(state.store(), &key, &absent).await.unwrap();
         remove_long_absent(&state, now).await.unwrap();
         assert_eq!(state_of(&state, &absent).await, NodeState::Ready);
-        assert!(!retire_worker(&state, &absent.node_id).await.unwrap());
+        let outcome = retire_worker(&state, &absent.node_id).await.unwrap();
+        assert!(!outcome.newly_revoked);
     }
 }

@@ -182,7 +182,7 @@ async fn advance(
     }
     if may_leave
         && departure.problem.is_none()
-        && retire_worker(state, &node.node_id).await?
+        && retire_worker(state, &node.node_id).await?.newly_revoked
     {
         state.store().delete(&until_key(&node.node_id)).await?;
         info!(node = %node.hostname, "node left the cluster as planned");

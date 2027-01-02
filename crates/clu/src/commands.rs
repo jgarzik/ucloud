@@ -2183,6 +2183,12 @@ pub async fn cmd_node_revoke(
         .post_empty(&format!("/v1/nodes/{}/revoke", target.node_id))
         .await?;
     println!("Revoked node `{}` (revoked={})", resp.target, resp.revoked);
+    if resp.cleanup_pending {
+        println!(
+            "Some cleanup did not finish; the controller keeps trying. Run \
+             this again to check."
+        );
+    }
     Ok(())
 }
 
