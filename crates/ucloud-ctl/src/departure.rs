@@ -87,9 +87,10 @@ pub(crate) async fn advance_departures(
 ) -> Result<(), CtlError> {
     let departures: Vec<Departure> =
         list_json(state.store(), UNTIL_PREFIX).await?;
-    if departures.is_empty() || load_maintenance_state(state).await?.paused {
+    if departures.is_empty() {
         return Ok(());
     }
+    let paused = load_maintenance_state(state).await?.paused;
     let fleet = state.load_merged_nodes().await?;
     for departure in departures {
         let node = fleet.iter().find(|n| {
@@ -100,10 +101,12 @@ pub(crate) async fn advance_departures(
             state.store().delete(&key).await?;
             continue;
         };
-        let step = if departure.is_close(now) {
-            advance(state, node, now).await
-        } else {
-            keep_in_service(state, node, now).await
+        let leaves = departure.is_close(now) && node.role == NodeRole::Worker;
+        // Maintenance that is paused must not prevent undoing.
+        let step = match (leaves, paused) {
+            (true, true) => Ok(()),
+            (true, false) => advance(state, node, now).await,
+            (false, _) => keep_in_service(state, node, now).await,
         };
         if let Err(err) = step {
             warn!(node = %node.hostname, error = %err, "departure step failed");
@@ -112,7 +115,8 @@ pub(crate) async fn advance_departures(
     Ok(())
 }
 
-/// Undoes the preparations for a departure that was called off or postponed.
+/// Undoes the preparations for a departure that was called off or postponed,
+/// or that no longer applies because the worker became a controller.
 async fn keep_in_service(
     state: &AppState,
     node: &NodeRecord,
@@ -124,19 +128,14 @@ async fn keep_in_service(
     else {
         return Ok(());
     };
-    if departure.is_close(now) {
+    let is_worker = node.role == NodeRole::Worker;
+    if is_worker && departure.is_close(now) {
         return Ok(());
     }
     if departure.moving {
-        set_longhorn_eviction(state, &node.hostname, LonghornEviction::Off)
-            .await
-            .map_err(CtlError::Internal)?;
-        uncordon_k8s_node(state.kubeconfig(), &node.hostname)
-            .await
-            .map_err(CtlError::Internal)?;
-        info!(node = %node.hostname, "node stays; it takes new work again");
+        reopen(state, node).await?;
     }
-    if departure.until.is_none() {
+    if departure.until.is_none() || !is_worker {
         state.store().compare_and_delete(&key, rev).await?;
     } else if departure.moving {
         departure = Departure {
@@ -145,6 +144,18 @@ async fn keep_in_service(
         };
         compare_and_put_json(state.store(), &key, rev, &departure).await?;
     }
+    Ok(())
+}
+
+/// Lets `node` take pods and volume copies again.
+async fn reopen(state: &AppState, node: &NodeRecord) -> Result<(), CtlError> {
+    set_longhorn_eviction(state, &node.hostname, LonghornEviction::Off)
+        .await
+        .map_err(CtlError::Internal)?;
+    uncordon_k8s_node(state.kubeconfig(), &node.hostname)
+        .await
+        .map_err(CtlError::Internal)?;
+    info!(node = %node.hostname, "node stays; it takes new work again");
     Ok(())
 }
 
@@ -162,6 +173,11 @@ async fn advance(
     departure.moved_off = departure.problem.is_none();
     // An admin may have changed the date in the meantime. That wins.
     if !save_outcome(state, &departure).await? {
+        // Another controller may have reopened the node during this attempt,
+        // which then closed it again.
+        if was_called_off(state, &node.node_id, now).await? {
+            reopen(state, node).await?;
+        }
         return Ok(());
     }
     if departure.is_due(now)
@@ -238,6 +254,17 @@ async fn save_outcome(
     compare_and_put_json(state.store(), &key, rev, departure).await
 }
 
+/// Checks whether the node is to stay in service after all.
+async fn was_called_off(
+    state: &AppState,
+    node_id: &NodeId,
+    now: DateTime<Utc>,
+) -> Result<bool, CtlError> {
+    let departure: Option<Departure> =
+        get_json(state.store(), &until_key(node_id)).await?;
+    Ok(!departure.is_some_and(|d| d.is_close(now)))
+}
+
 async fn move_work_off(
     state: &AppState,
     node: &NodeRecord,
@@ -282,7 +309,7 @@ pub(crate) async fn departing_nodes(
             })?;
             Some(DepartingNode {
                 hostname: node.hostname.clone(),
-                until: d.until?,
+                until: d.until,
                 moved_off: d.moved_off,
                 problem: d.problem,
                 node_id: d.node_id,
@@ -303,15 +330,21 @@ pub(crate) async fn departure_notices(
     let departing = departing_nodes(state).await?;
     Ok(departing
         .iter()
-        .filter(|n| now >= n.until - Duration::days(LEAD_DAYS))
+        .filter(|n| {
+            n.until
+                .is_none_or(|until| now >= until - Duration::days(LEAD_DAYS))
+        })
         .map(|n| describe_departure(n, now))
         .collect())
 }
 
 fn describe_departure(node: &DepartingNode, now: DateTime<Utc>) -> String {
     let host = &node.hostname;
-    let date = node.until.format("%Y-%m-%d");
-    if now >= node.until {
+    let Some(until) = node.until else {
+        return format!("`{host}` stays; it is being put back in service");
+    };
+    let date = until.format("%Y-%m-%d");
+    if now >= until {
         return format!(
             "`{host}` was due to leave on {date} and is still here (see `clu \
              node absence`)"
@@ -325,6 +358,23 @@ fn describe_departure(node: &DepartingNode, now: DateTime<Utc>) -> String {
         }
     };
     format!("`{host}` leaves the cluster on {date}; {progress}")
+}
+
+/// Fails if `node` has a leaving date, for operations that need it to stay.
+pub(crate) async fn refuse_if_leaving(
+    state: &AppState,
+    node: &NodeRecord,
+) -> Result<(), CtlError> {
+    let departure: Option<Departure> =
+        get_json(state.store(), &until_key(&node.node_id)).await?;
+    if departure.is_none() {
+        return Ok(());
+    }
+    let host = &node.hostname;
+    Err(CtlError::Conflict(format!(
+        "`{host}` has a leaving date; clear it with `clu node set-until \
+         {host} never`, and try again in a minute"
+    )))
 }
 
 /// `PUT /v1/nodes/{node_id}/until`
@@ -399,6 +449,7 @@ mod tests {
 
     use crate::absence::tests::observed_since;
     use crate::maintenance::MAINTENANCE_STATE_KEY;
+    use crate::removal::nodes_that_keep_copies;
     use crate::store::put_json;
     use crate::testing::{add_worker, single_node_state};
 
@@ -526,11 +577,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_maintenance_keeps_the_node() {
+    async fn two_leaving_nodes_do_not_vouch_for_each_other() {
         let (state, node, now) = cluster().await;
-        schedule_departure(&state, &node.node_id, Some(date(0)), now)
+        let fleet = state.load_merged_nodes().await.unwrap();
+        let other = fleet.iter().find(|n| n.hostname == "worker-11").unwrap();
+        for leaving in [&node, other] {
+            let id = &leaving.node_id;
+            schedule_departure(&state, id, Some(date(0)), now)
+                .await
+                .unwrap();
+            claim_attempt(&state, id, now).await.unwrap().unwrap();
+        }
+        let hosts = nodes_that_keep_copies(&state, &node, now).await.unwrap();
+        assert!(!hosts.contains(&other.hostname), "{hosts:?}");
+    }
+
+    #[tokio::test]
+    async fn attempt_notices_that_the_departure_was_called_off() {
+        let (state, node, now) = cluster().await;
+        let id = &node.node_id;
+        for new_date in [None, Some(date(60))] {
+            schedule_departure(&state, id, Some(date(1)), now)
+                .await
+                .unwrap();
+            claim_attempt(&state, id, now).await.unwrap().unwrap();
+            assert!(!was_called_off(&state, id, now).await.unwrap());
+
+            schedule_departure(&state, id, new_date, now).await.unwrap();
+            advance_departures(&state, now).await.unwrap();
+            assert!(was_called_off(&state, id, now).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn departure_can_be_called_off_while_maintenance_is_paused() {
+        let (state, node, now) = cluster().await;
+        schedule_departure(&state, &node.node_id, Some(date(2)), now)
             .await
             .unwrap();
+        advance_departures(&state, now).await.unwrap();
+        pause_maintenance(&state).await;
+
+        schedule_departure(&state, &node.node_id, None, now)
+            .await
+            .unwrap();
+        let listed = departing_nodes(&state).await.unwrap();
+        assert_eq!(listed.len(), 1, "visible until it is back in service");
+        assert!(refuse_if_leaving(&state, &node).await.is_err());
+        advance_departures(&state, now).await.unwrap();
+        assert_eq!(departure_of(&state, &node).await, None);
+        refuse_if_leaving(&state, &node).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn promoted_worker_stays_and_takes_volumes_again() {
+        let (state, mut node, now) = cluster().await;
+        schedule_departure(&state, &node.node_id, Some(date(2)), now)
+            .await
+            .unwrap();
+        advance_departures(&state, now).await.unwrap();
+
+        node.role = NodeRole::Controller;
+        let key = format!("/ucloud/nodes/{}", node.node_id);
+        put_json(state.store(), &key, &node).await.unwrap();
+        advance_departures(&state, now).await.unwrap();
+        assert_eq!(departure_of(&state, &node).await, None);
+    }
+
+    async fn pause_maintenance(state: &AppState) {
         let paused = MaintenanceState {
             paused: true,
             ..Default::default()
@@ -538,6 +652,15 @@ mod tests {
         put_json(state.store(), MAINTENANCE_STATE_KEY, &paused)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_maintenance_keeps_the_node() {
+        let (state, node, now) = cluster().await;
+        schedule_departure(&state, &node.node_id, Some(date(0)), now)
+            .await
+            .unwrap();
+        pause_maintenance(&state).await;
         advance_departures(&state, now).await.unwrap();
         assert!(!is_revoked(&state, &node).await);
     }

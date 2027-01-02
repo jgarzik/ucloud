@@ -4,11 +4,13 @@
 //! keys that the cluster trusts. Removal revokes them. It cannot be undone, so
 //! anything that suggests the server is not simply gone stops it.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use tracing::info;
 use ucloud_core::{NodeRecord, NodeRole, NodeState};
 
 use crate::absence::AbsenceView;
+use crate::departure::staying_nodes;
+use crate::liveness::SILENT_NODE_GRACE_SECS;
 use crate::maintenance::load_maintenance_state;
 use crate::retire::retire_worker;
 use crate::state::AppState;
@@ -78,18 +80,13 @@ pub(crate) async fn reason_to_keep_absent(
     node: &NodeRecord,
     now: DateTime<Utc>,
 ) -> Result<Option<KeepReason>, CtlError> {
-    let view = AbsenceView::load(state, now).await?;
-    let fleet = state.load_merged_nodes().await?;
-    let (silent, heard): (Vec<&NodeRecord>, Vec<&NodeRecord>) = fleet
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .partition(|n| view.is_silent(n));
-    if silent.len() > heard.len() {
-        return Ok(Some(KeepReason::new(
-            "most of the cluster is silent, which looks like a network fault",
-        )));
+    if let Some(why) = reason_to_keep(state, node, now).await? {
+        return Ok(Some(why));
     }
-    reason_to_keep(state, node, now).await
+    let settled = AbsenceView::load(state, now).await?.has_settled();
+    Ok((!settled).then(|| {
+        KeepReason::new("most of the cluster was silent until recently")
+    }))
 }
 
 /// Checks that apply to any automatic removal, planned or not.
@@ -104,15 +101,18 @@ pub(crate) async fn reason_to_keep(
     if load_maintenance_state(state).await?.paused {
         return Ok(Some(KeepReason::new("maintenance is paused")));
     }
-
-    let view = AbsenceView::load(state, now).await?;
     let fleet = state.load_merged_nodes().await?;
-    let others: Vec<&str> = fleet
-        .iter()
-        .filter(|n| n.node_id != node.node_id)
-        .filter(|n| n.state != NodeState::Revoked && !view.is_silent(n))
-        .map(|n| n.hostname.as_str())
-        .collect();
+    if AbsenceView::load(state, now)
+        .await?
+        .is_mostly_silent(&fleet)
+    {
+        return Ok(Some(KeepReason::new(
+            "most of the cluster is silent, which looks like a network fault",
+        )));
+    }
+
+    let others = nodes_that_keep_copies(state, node, now).await?;
+    let others: Vec<&str> = others.iter().map(String::as_str).collect();
     Ok(match only_copies_on(state, &node.hostname, &others).await {
         Err(_) => Some(KeepReason::new("its volumes could not be checked")),
         Ok(volumes) if volumes.is_empty() => None,
@@ -126,13 +126,39 @@ pub(crate) async fn reason_to_keep(
     })
 }
 
+/// Names the nodes whose volume copies can replace those on `node`.
+///
+/// This asks for a recent heartbeat, not just for a node that does not count
+/// as silent: after an outage of the controllers nobody does. Nodes that are
+/// leaving are left out, or two of them could each rely on the other.
+pub(crate) async fn nodes_that_keep_copies(
+    state: &AppState,
+    node: &NodeRecord,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>, CtlError> {
+    // Draining other nodes may have taken minutes since `now`.
+    let now = now.max(Utc::now());
+    let grace = Duration::seconds(SILENT_NODE_GRACE_SECS);
+    let is_up = |n: &NodeRecord| {
+        state.local_node_id() == Some(&n.node_id) || now - n.last_seen <= grace
+    };
+    let fleet = state.load_merged_nodes().await?;
+    Ok(staying_nodes(state, fleet)
+        .await?
+        .into_iter()
+        .filter(|n| n.node_id != node.node_id)
+        .filter(|n| n.state != NodeState::Revoked && is_up(n))
+        .map(|n| n.hostname)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
-    use chrono::Duration;
     use ucloud_api::AbsencePolicy;
     use ucloud_core::MaintenanceState;
 
     use crate::absence::tests::{observed_since, set_policy};
+    use crate::absence::tick;
     use crate::maintenance::MAINTENANCE_STATE_KEY;
     use crate::store::{get_json, put_json};
     use crate::testing::{add_worker, single_node_state};
@@ -219,6 +245,41 @@ mod tests {
         set_policy(&state, never).await;
         remove_long_absent(&state, now).await.unwrap();
         assert_eq!(state_of(&state, &absent).await, NodeState::Ready);
+    }
+
+    #[tokio::test]
+    async fn dead_nodes_hold_no_copies_right_after_an_outage() {
+        let (state, dead, now) = cluster_with_absent_worker(40).await;
+        // Controllers were down as well, so nobody counts as silent yet.
+        observed_since(&state, now).await;
+        let fleet = state.load_merged_nodes().await.unwrap();
+        let leaving =
+            fleet.iter().find(|n| n.hostname == "worker-11").unwrap();
+        let hosts =
+            nodes_that_keep_copies(&state, leaving, now).await.unwrap();
+        assert!(hosts.contains(&"worker-12".to_string()), "{hosts:?}");
+        assert!(!hosts.contains(&dead.hostname), "{hosts:?}");
+    }
+
+    #[tokio::test]
+    async fn slow_returners_survive_a_long_network_fault() {
+        let state = single_node_state().await;
+        let now = Utc::now();
+        observed_since(&state, now - Duration::days(365)).await;
+        let cut_off = now - Duration::days(31);
+        let early = add_worker(&state, 11, cut_off).await;
+        let late = add_worker(&state, 12, cut_off).await;
+        tick(&state, now).await.unwrap();
+
+        // The link is back, but only one worker has reported so far.
+        let key = format!("/ucloud/nodes/{}", early.node_id);
+        let heard = NodeRecord {
+            last_seen: now,
+            ..early
+        };
+        put_json(state.store(), &key, &heard).await.unwrap();
+        tick(&state, now + Duration::minutes(1)).await.unwrap();
+        assert_eq!(state_of(&state, &late).await, NodeState::Ready);
     }
 
     #[tokio::test]

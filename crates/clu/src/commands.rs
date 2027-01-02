@@ -27,9 +27,7 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
 
-use crate::absence::{
-    check_leaving_date, format_node_state, set_until, Leaving,
-};
+use crate::absence::{check_leaving_date, format_node_state, set_first_date};
 use crate::ansible::{
     apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker,
     run_stage2_worker_deb, SshTarget,
@@ -1502,8 +1500,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         resp.node_id, resp.join_bundle.assigned_wg_ip
     );
     if let Some(date) = opts.until {
-        let leaving = Leaving::On(date);
-        set_until(&client, &hostname, &resp.node_id, leaving).await?;
+        set_first_date(&client, &hostname, &resp.node_id, date).await;
     }
 
     if let Some(ssh) = ssh {

@@ -38,6 +38,10 @@ const OBSERVATION_STEP_MINS: i64 = 10;
 /// A longer gap means no controller was listening, or the clock jumped.
 const MAX_OBSERVATION_GAP_HOURS: i64 = 24;
 
+/// After most of the cluster was silent, removal waits for this long, so that
+/// nodes which reconnect slowly are not taken for gone.
+const SETTLING_HOURS: i64 = 24;
+
 /// How often silent nodes are looked at.
 const TICK_SECS: u64 = 60;
 
@@ -54,8 +58,12 @@ pub(crate) fn spawn_node_lifecycle_task(state: AppState) {
     });
 }
 
-async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<(), CtlError> {
+pub(crate) async fn tick(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<(), CtlError> {
     record_observation(state, now).await?;
+    record_majority(state, now).await?;
     finish_teardowns(state, now).await?;
     advance_departures(state, now).await?;
     remove_long_absent(state, now).await
@@ -69,6 +77,8 @@ async fn tick(state: &AppState, now: DateTime<Utc>) -> Result<(), CtlError> {
 pub(crate) struct Observation {
     pub since: DateTime<Utc>,
     pub last_tick: DateTime<Utc>,
+    /// Since when at most half of the cluster has been silent.
+    pub majority_since: Option<DateTime<Utc>>,
 }
 
 /// Notes that a controller is listening at `now`.
@@ -79,6 +89,7 @@ pub(crate) async fn record_observation(
     let fresh = Observation {
         since: now,
         last_tick: now,
+        majority_since: None,
     };
     let Some((seen, rev)) =
         get_json_with_rev::<Observation>(state.store(), OBSERVATION_KEY)
@@ -89,10 +100,14 @@ pub(crate) async fn record_observation(
     };
 
     let gap = now - seen.last_tick;
-    if gap < Duration::minutes(OBSERVATION_STEP_MINS) {
+    if gap.abs() < Duration::minutes(OBSERVATION_STEP_MINS) {
         return Ok(());
     }
-    let next = if gap > Duration::hours(MAX_OBSERVATION_GAP_HOURS) {
+    // A record from the future was written by a clock that ran ahead.
+    let clock_ran_ahead = gap < Duration::zero();
+    let next = if clock_ran_ahead
+        || gap > Duration::hours(MAX_OBSERVATION_GAP_HOURS)
+    {
         fresh
     } else {
         Observation {
@@ -104,12 +119,42 @@ pub(crate) async fn record_observation(
     Ok(())
 }
 
+/// Notes when most of the cluster falls silent and when it is back.
+async fn record_majority(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Result<(), CtlError> {
+    let Some((seen, rev)) =
+        get_json_with_rev::<Observation>(state.store(), OBSERVATION_KEY)
+            .await?
+    else {
+        return Ok(());
+    };
+    let view = AbsenceView::load(state, now).await?;
+    let fleet = state.load_merged_nodes().await?;
+    let majority_since = if view.is_mostly_silent(&fleet) {
+        None
+    } else {
+        seen.majority_since.or(Some(now))
+    };
+    if majority_since != seen.majority_since {
+        let next = Observation {
+            majority_since,
+            ..seen
+        };
+        compare_and_put_json(state.store(), OBSERVATION_KEY, rev, &next)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Everything needed to judge how long nodes have been away.
 #[derive(Debug, Clone)]
 pub(crate) struct AbsenceView {
     pub policy: AbsencePolicy,
     pub now: DateTime<Utc>,
     observed_since: DateTime<Utc>,
+    majority_since: Option<DateTime<Utc>>,
     local_node_id: Option<NodeId>,
 }
 
@@ -126,6 +171,7 @@ impl AbsenceView {
                 .unwrap_or_default(),
             now,
             observed_since: observation.map_or(now, |o| o.since),
+            majority_since: observation.and_then(|o| o.majority_since),
             local_node_id: state.local_node_id().cloned(),
         })
     }
@@ -143,6 +189,22 @@ impl AbsenceView {
 
     pub(crate) fn is_silent(&self, node: &NodeRecord) -> bool {
         self.silence(node).num_seconds() > SILENT_NODE_GRACE_SECS
+    }
+
+    /// Checks whether more than half of `fleet` is silent. That looks like a
+    /// network fault rather than like servers that are gone.
+    pub(crate) fn is_mostly_silent(&self, fleet: &[NodeRecord]) -> bool {
+        let enrolled =
+            || fleet.iter().filter(|n| n.state != NodeState::Revoked);
+        let silent = enrolled().filter(|n| self.is_silent(n)).count();
+        silent * 2 > enrolled().count()
+    }
+
+    /// Checks whether nodes had time to reconnect after a network fault.
+    pub(crate) fn has_settled(&self) -> bool {
+        self.majority_since.is_some_and(|since| {
+            self.now - since >= Duration::hours(SETTLING_HOURS)
+        })
     }
 
     /// Controllers are never lost: they hold database votes and signing keys,
@@ -312,6 +374,7 @@ pub(crate) mod tests {
         let observation = Observation {
             since,
             last_tick: Utc::now(),
+            majority_since: Some(since),
         };
         put_json(state.store(), OBSERVATION_KEY, &observation)
             .await
@@ -356,6 +419,20 @@ pub(crate) mod tests {
         let view = AbsenceView::load(&state, back_on).await.unwrap();
         assert!(!view.is_lost(&worker));
         assert_eq!(view.silence(&worker), Duration::zero());
+    }
+
+    #[tokio::test]
+    async fn count_recovers_from_a_clock_that_ran_ahead() {
+        let state = single_node_state().await;
+        let now = Utc::now();
+        let wrong = now + Duration::days(40);
+        record_observation(&state, wrong).await.unwrap();
+        let worker = add_worker(&state, 11, now).await;
+
+        record_observation(&state, now).await.unwrap();
+        let soon = now + Duration::hours(1);
+        let view = AbsenceView::load(&state, soon).await.unwrap();
+        assert!(view.is_silent(&worker));
     }
 
     #[tokio::test]

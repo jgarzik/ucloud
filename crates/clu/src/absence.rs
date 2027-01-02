@@ -91,10 +91,18 @@ fn print_departing(departing: &[DepartingNode]) {
     let rows: Vec<Vec<String>> = departing
         .iter()
         .map(|n| {
-            let work = if n.moved_off { "moved" } else { "on the node" };
+            let leaves_on = n.until.map_or_else(
+                || "stays".into(),
+                |until| until.format("%Y-%m-%d").to_string(),
+            );
+            let work = match (n.until, n.moved_off) {
+                (None, _) => "coming back",
+                (Some(_), true) => "moved",
+                (Some(_), false) => "on the node",
+            };
             vec![
                 n.hostname.clone(),
-                n.until.format("%Y-%m-%d").to_string(),
+                leaves_on,
                 work.into(),
                 n.problem.clone().unwrap_or_else(|| "-".into()),
             ]
@@ -144,7 +152,24 @@ pub async fn cmd_node_set_until(
     set_until(&client, &node.hostname, &node.node_id, leaving).await
 }
 
-pub async fn set_until(
+/// Sets the leaving date of a node that was just created. A failure is only a
+/// warning, because the node still has to receive its join bundle.
+pub async fn set_first_date(
+    client: &CluClient,
+    hostname: &str,
+    node_id: &NodeId,
+    date: NaiveDate,
+) {
+    let leaving = Leaving::On(date);
+    if let Err(err) = set_until(client, hostname, node_id, leaving).await {
+        eprintln!(
+            "WARNING: the leaving date was not set ({err:#}). Set it with \
+             `clu node set-until {hostname} {date}`."
+        );
+    }
+}
+
+async fn set_until(
     client: &CluClient,
     hostname: &str,
     node_id: &NodeId,

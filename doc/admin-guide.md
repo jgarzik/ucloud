@@ -473,6 +473,7 @@ A worker stays past its limit, and `clu status` says why, while:
 
 - it holds the only copy of a volume,
 - more than half of the cluster is silent, which looks like a network fault, or
+  was silent within the last day, or
 - maintenance is paused.
 
 ### Rented servers
@@ -486,10 +487,11 @@ clu sudo clu node set-until sgp1 never             # kept
 ```
 
 Three days before the date, the worker takes no new work, its pods restart on
-other nodes, and Longhorn copies its volumes elsewhere. At 00:00 UTC on the date
-it is removed, so choose the last day of the rental or earlier. `clu status`
+other nodes, and Longhorn copies its volumes elsewhere. At 00:00 UTC on the date the worker is removed, so choose the last day of the rental or earlier. `clu status`
 announces the departure. If something cannot move, the worker stays until that
-is resolved, and `clu node absence` shows what it is.
+is resolved, and `clu node absence` shows what it is. Pausing maintenance also
+holds a departure, but not its cancellation. A worker with a leaving date cannot
+be promoted to a controller.
 
 ### What is never automatic
 

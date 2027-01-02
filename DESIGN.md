@@ -527,7 +527,9 @@ gone cannot say so and may leave trusted keys on its disks.
   of a day. A cluster that was switched off, or whose clock jumps, does not
   mistake its own absence for that of its workers.
 - **Removal needs a healthy majority** and a usable copy of every volume on
-  another node that is up. Failing to check counts as unsafe.
+  another node that is up and not leaving itself. Failing to check counts as
+  unsafe. After most of the cluster was silent, a day must pass before anyone
+  is removed for silence, so that slow returners are not taken for gone.
 - **Leaving dates beat detection.** Work moves off a rented server while it
   still runs, which loses nothing. Detection is for servers that vanish without
   notice.

@@ -25,6 +25,9 @@ impl Default for AbsencePolicy {
 }
 
 impl AbsencePolicy {
+    /// Ten years. Far longer limits would not fit into a date.
+    const MAX_DAYS: u32 = 3650;
+
     /// Explains what is wrong with this policy, if anything.
     #[must_use]
     pub fn problem(&self) -> Option<&'static str> {
@@ -36,6 +39,10 @@ impl AbsencePolicy {
             .is_some_and(|days| days < self.lost_after_days)
         {
             return Some("a worker cannot be removed before it is lost");
+        }
+        let longest = self.remove_after_days.unwrap_or(self.lost_after_days);
+        if longest > Self::MAX_DAYS {
+            return Some("limits cannot be longer than 3650 days");
         }
         None
     }
@@ -68,7 +75,9 @@ pub struct AbsentNode {
 pub struct DepartingNode {
     pub node_id: NodeId,
     pub hostname: String,
-    pub until: DateTime<Utc>,
+    /// `None` once the departure was called off, until the node is back in
+    /// service.
+    pub until: Option<DateTime<Utc>>,
     /// Whether its work has moved to other nodes.
     pub moved_off: bool,
     /// What is keeping it from moving its work or from leaving.
@@ -90,4 +99,22 @@ pub struct NodeAbsenceResponse {
 pub struct SetNodeUntilRequest {
     /// The node leaves at 00:00 UTC on this date. `None` keeps it for good.
     pub until: Option<NaiveDate>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absurd_limits_are_refused() {
+        let policy = |lost, remove| AbsencePolicy {
+            lost_after_days: lost,
+            remove_after_days: remove,
+        };
+        assert_eq!(policy(1, Some(365)).problem(), None);
+        assert!(policy(0, None).problem().is_some());
+        assert!(policy(8, Some(7)).problem().is_some());
+        assert!(policy(7, Some(u32::MAX)).problem().is_some());
+        assert!(policy(u32::MAX, None).problem().is_some());
+    }
 }

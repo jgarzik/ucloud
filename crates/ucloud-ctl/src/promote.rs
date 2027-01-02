@@ -28,13 +28,16 @@ use ucloud_core::{
     authorize, Action, HaMode, NodeId, NodeRecord, NodeRole, NodeState,
 };
 
+use crate::departure::refuse_if_leaving;
 use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
 use crate::maintenance::lock_key;
 use crate::server::{
     authenticate_caller, sync_controller_acme_endpoints, PeerClientCert,
 };
 use crate::state::AppState;
-use crate::store::{compare_and_put_json, get_json, list_json, put_json};
+use crate::store::{
+    compare_and_put_json, get_json, get_json_with_rev, list_json, put_json,
+};
 use crate::CtlError;
 
 pub fn promotion_key(node_id: &str) -> String {
@@ -99,6 +102,7 @@ pub async fn begin_node_promote(
     }
 
     let node = load_promotable_worker(&state, &node_id).await?;
+    refuse_if_leaving(&state, &node).await?;
     if get_json::<serde_json::Value>(state.store(), &lock_key(&node.node_id))
         .await?
         .is_some()
@@ -257,7 +261,8 @@ pub async fn commit_node_promote(
         .verify_update(&req.updated_manifest)
         .map_err(|e| CtlError::BadRequest(e.to_string()))?;
 
-    let mut node = load_promotable_worker(&state, &node_id).await?;
+    let node = load_promotable_worker(&state, &node_id).await?;
+    refuse_if_leaving(&state, &node).await?;
     validate_manifest_has_controller_cas(
         &req.updated_manifest,
         &node.node_id,
@@ -293,11 +298,9 @@ pub async fn commit_node_promote(
     cordon_and_drain_for_promotion(&state, &node.hostname).await;
 
     // Preserve node_id, wireguard_ip, wireguard_pubkey, and existing wg0 PSK!
-    let prev_node = node.clone();
-    node.role = NodeRole::Controller;
-    node.cordoned = true;
-    let node_key = format!("/ucloud/nodes/{}", node.node_id);
-    put_json(state.store(), &node_key, &node).await?;
+    let prev_node = node;
+    let node_key = format!("/ucloud/nodes/{}", prev_node.node_id);
+    let node = mark_as_controller(&state, &node_key).await?;
 
     let all_nodes: Vec<NodeRecord> =
         list_json(state.store(), "/ucloud/nodes/").await?;
@@ -536,6 +539,32 @@ fn validate_manifest_has_controller_cas(
 /// Preserves any existing WireGuard PSK (such as the worker's live ML-KEM-1024
 /// PSK with `node1`) so `wg0` never drops mid-promotion, while generating fresh
 /// 256-bit PSKs for peers that do not yet share a PSK.
+/// Turns the worker into a controller, unless it was revoked while its work
+/// was being drained.
+async fn mark_as_controller(
+    state: &AppState,
+    node_key: &str,
+) -> Result<NodeRecord, CtlError> {
+    for _ in 0..8 {
+        let Some((mut node, rev)) =
+            get_json_with_rev::<NodeRecord>(state.store(), node_key).await?
+        else {
+            break;
+        };
+        if node.state == NodeState::Revoked {
+            break;
+        }
+        node.role = NodeRole::Controller;
+        node.cordoned = true;
+        if compare_and_put_json(state.store(), node_key, rev, &node).await? {
+            return Ok(node);
+        }
+    }
+    Err(CtlError::Conflict(
+        "the worker was revoked or changed during its promotion".into(),
+    ))
+}
+
 async fn assign_controller_psks_preserving_existing(
     state: &AppState,
     all_nodes: &[NodeRecord],
@@ -637,4 +666,29 @@ fn strip_wg_port(ep: &str) -> &str {
         }
     }
     ep.rsplit_once(':').map_or(ep, |(h, _)| h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_revoked_while_draining_is_not_promoted() {
+        let state = crate::testing::single_node_state().await;
+        let now = Utc::now();
+        let worker = crate::testing::add_worker(&state, 11, now).await;
+        let key = format!("/ucloud/nodes/{}", worker.node_id);
+        let promoted = mark_as_controller(&state, &key).await.unwrap();
+        assert_eq!(promoted.role, NodeRole::Controller);
+
+        let revoked = NodeRecord {
+            state: NodeState::Revoked,
+            ..worker
+        };
+        put_json(state.store(), &key, &revoked).await.unwrap();
+        assert!(mark_as_controller(&state, &key).await.is_err());
+        let stored: NodeRecord =
+            get_json(state.store(), &key).await.unwrap().unwrap();
+        assert_eq!(stored, revoked);
+    }
 }
