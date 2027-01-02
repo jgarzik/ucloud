@@ -54,7 +54,7 @@ use crate::storage::{
 };
 use crate::store::{
     compare_and_put_json, create_json_if_absent, get_json, get_json_with_rev,
-    put_json,
+    list_json, put_json,
 };
 use crate::upgrade::ACTIVE_UPGRADE_KEY;
 use crate::CtlError;
@@ -64,7 +64,42 @@ pub const ACTIVE_DISTRO_TX_KEY: &str = "/ucloud/distro/transactions/active";
 /// Archived last completed/aborted `DistroTransaction` etcd key.
 pub const LAST_DISTRO_TX_KEY: &str = "/ucloud/distro/transactions/last";
 const K8S_PHASE_LOCK_KEY: &str = "/ucloud/distro/transactions/k8s-lock";
+const UNFINISHED_INSTALLS_PREFIX: &str = "/ucloud/distro/unfinished-installs/";
 const DISTRO_NODE_TIMEOUT_SECS: i64 = 600;
+
+/// An install that a node was told to start and has not reported finishing.
+///
+/// Nodes report the version in their package database. A rollback that
+/// restores only the old binaries leaves that version wrong, so an unfinished
+/// install must run again whatever the node reports.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct UnfinishedInstall {
+    node_id: String,
+    package: String,
+}
+
+impl UnfinishedInstall {
+    fn key(node_id: &str, package: &str) -> String {
+        format!("{UNFINISHED_INSTALLS_PREFIX}{node_id}/{package}")
+    }
+
+    async fn record(
+        state: &AppState,
+        node_id: &str,
+        phase: &PlannedPhase,
+    ) -> Result<(), CtlError> {
+        // A reboot installs nothing, so there is no version to distrust.
+        if phase.to_version.is_none() {
+            return Ok(());
+        }
+        let install = Self {
+            node_id: node_id.to_string(),
+            package: phase.package.clone(),
+        };
+        let key = Self::key(node_id, &phase.package);
+        put_json(state.store(), &key, &install).await
+    }
+}
 
 /// Returns `true` when an active `DistroTransaction` owns add-on upgrades and
 /// legacy background add-on reconcilers must stand down.
@@ -411,7 +446,10 @@ pub async fn evaluate_distro_tx_for_heartbeat(
     };
 
     match tx.current_nodes[idx].phase {
-        NodeUpgradePhase::Applying => return Ok(Some(directive)),
+        NodeUpgradePhase::Applying => {
+            UnfinishedInstall::record(state, node_id, &phase).await?;
+            return Ok(Some(directive));
+        }
         NodeUpgradePhase::Pending => {}
         _ => return Ok(None),
     }
@@ -457,6 +495,7 @@ pub async fn evaluate_distro_tx_for_heartbeat(
     {
         return Ok(None);
     }
+    UnfinishedInstall::record(state, node_id, &phase).await?;
     Ok(Some(directive))
 }
 
@@ -559,6 +598,13 @@ async fn persist_node_applied_versions(
     applied: &BTreeMap<String, String>,
     reboot_required: bool,
 ) {
+    for package in applied.keys() {
+        let key = UnfinishedInstall::key(node_id.as_str(), package);
+        if let Err(err) = state.store().delete(&key).await {
+            warn!(error = %err, "failed clearing a finished install");
+        }
+    }
+
     let node_key = format!("/ucloud/nodes/{node_id}");
     for _ in 0..8 {
         let Ok(Some((mut rec, rev))) =
@@ -1443,13 +1489,17 @@ pub(crate) async fn phase_nodes_for_tx(
 fn initial_node_phase(
     node: &NodeRecord,
     phase: &PlannedPhase,
+    unfinished: &[UnfinishedInstall],
 ) -> NodeUpgradePhase {
+    let must_repeat = unfinished.iter().any(|i| {
+        i.node_id == node.node_id.as_str() && i.package == phase.package
+    });
     let up_to_date = reported_host_version(node, &phase.package)
         .zip(phase.to_version.as_deref())
         .is_some_and(|(running, target)| {
             compare_versions(running, target) != Ordering::Less
         });
-    if up_to_date {
+    if up_to_date && !must_repeat {
         NodeUpgradePhase::Completed
     } else {
         NodeUpgradePhase::Pending
@@ -1468,6 +1518,8 @@ async fn build_phase_nodes(
     let nodes = state.load_merged_nodes().await?;
     let now = Utc::now();
     let local_id = state.local_node_id();
+    let unfinished: Vec<UnfinishedInstall> =
+        list_json(state.store(), UNFINISHED_INSTALLS_PREFIX).await?;
     let reboot_only = phase.driver == PackageDriver::NodeReboot;
 
     let mut peer_ctrls = Vec::new();
@@ -1505,7 +1557,7 @@ async fn build_phase_nodes(
         .chain(local_ctrl)
         .chain(workers)
         .map(|n| NodeUpgradeProgress {
-            phase: initial_node_phase(&n, phase),
+            phase: initial_node_phase(&n, phase, &unfinished),
             node_id: n.node_id,
             hostname: n.hostname,
             role: n.role,
@@ -1980,6 +2032,46 @@ mod tests {
         };
         assert_eq!(phase_of(&done), NodeUpgradePhase::Completed);
         assert_eq!(phase_of(&behind), NodeUpgradePhase::Pending);
+    }
+
+    #[tokio::test]
+    async fn unfinished_install_is_repeated_whatever_version_is_reported() {
+        let (state, controller, ..) = seeded_ha_state().await;
+        let now = Utc::now();
+        let worker = add_worker(&state, "worker-1", 11, now).await;
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let mut nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        for node in &mut nodes {
+            if node.node_id != worker {
+                node.phase = NodeUpgradePhase::Completed;
+            }
+        }
+        let tx = running_tx("tx_rollback", vec![phase.clone()], nodes);
+        start_tx(&state, &tx).await;
+        evaluate_distro_tx_for_heartbeat(&state, worker.as_str(), now)
+            .await
+            .unwrap()
+            .expect("worker starts installing");
+
+        // The node restored its old binaries, but its package database still
+        // names the new version.
+        let tx = active_tx(&state).await.unwrap();
+        archive_aborted_tx(&state, tx).await.unwrap();
+        set_heartbeat(&state, &worker, "0.3.0", now).await;
+        set_heartbeat(&state, &controller.node_id, "0.3.0", now).await;
+
+        let nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        let phase_of = |id: &NodeId| {
+            nodes.iter().find(|n| &n.node_id == id).unwrap().phase
+        };
+        assert_eq!(phase_of(&worker), NodeUpgradePhase::Pending);
+        assert_eq!(phase_of(&controller.node_id), NodeUpgradePhase::Completed);
+
+        let applied = BTreeMap::from([("ucloud-node".into(), "0.3.0".into())]);
+        persist_node_applied_versions(&state, &worker, &applied, false).await;
+        let nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        let done = nodes.iter().find(|n| n.node_id == worker).unwrap();
+        assert_eq!(done.phase, NodeUpgradePhase::Completed);
     }
 
     #[tokio::test]
