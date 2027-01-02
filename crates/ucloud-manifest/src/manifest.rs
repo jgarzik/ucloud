@@ -407,6 +407,7 @@ impl GlobalManifest {
                         .into(),
                 ));
             }
+            candidate.verify_parsed_matches_signed()?;
         } else {
             // Verify authoritative transition strictly against CURRENT (`self`)
             // trusted governance signers and threshold!
@@ -426,12 +427,8 @@ impl GlobalManifest {
         candidate.verify_ca_chains_and_cache()
     }
 
-    fn verify_authoritative_inner(
-        &self,
-        trusted_signers: &[DualRootPublicKey],
-        required_signatures: usize,
-    ) -> Result<(), ManifestError> {
-        // Ensure parsed struct matches the exact raw signed payload bytes.
+    /// Everything reads the parsed section, but only the raw bytes are signed.
+    fn verify_parsed_matches_signed(&self) -> Result<(), ManifestError> {
         let reparsed: AuthoritativeSection =
             serde_json::from_str(&self.authoritative_raw)
                 .map_err(|e| ManifestError::Serialization(e.to_string()))?;
@@ -441,6 +438,15 @@ impl GlobalManifest {
                     .into(),
             ));
         }
+        Ok(())
+    }
+
+    fn verify_authoritative_inner(
+        &self,
+        trusted_signers: &[DualRootPublicKey],
+        required_signatures: usize,
+    ) -> Result<(), ManifestError> {
+        self.verify_parsed_matches_signed()?;
         if self.authoritative.schema_version != MANIFEST_SCHEMA_VERSION {
             return Err(ManifestError::Verification(format!(
                 "unsupported schema_version {}",
@@ -724,6 +730,22 @@ mod tests {
         reloaded.verify_update(&refreshed).unwrap();
         // Downgrade from rev 2 back to rev 1 must be rejected.
         assert!(refreshed.verify_update(&reloaded).is_err());
+    }
+
+    #[test]
+    fn same_revision_cannot_carry_an_altered_authoritative_section() {
+        let (manifest, _root, _root_ca, _ctl_key, _ctl_cert) =
+            sample_manifest();
+        manifest.verify_update(&manifest.clone()).unwrap();
+
+        // The signed bytes stay as they are; only the parsed copy changes.
+        let attacker = DualRootKeypair::generate().unwrap();
+        let mut forged = manifest.clone();
+        forged
+            .authoritative
+            .governance_signers
+            .push(attacker.public_key().unwrap());
+        assert!(manifest.verify_update(&forged).is_err());
     }
 
     #[test]
