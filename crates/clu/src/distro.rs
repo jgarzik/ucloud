@@ -525,8 +525,18 @@ pub async fn try_distro_tx_status(
         Err(err) if is_not_found_err(&err) => return Ok(false),
         Err(err) => return Err(err),
     };
+    for node in &resp.awaiting_catch_up {
+        match &node.blocked {
+            None => println!("{} upgrades when it reconnects.", node.hostname),
+            Some(why) => println!(
+                "{} missed an upgrade and is held back: {why}.",
+                node.hostname
+            ),
+        }
+    }
     if let Some(tx) = &resp.active {
         print_transaction(tx, "Active");
+        print_waiting_for(&resp);
         return Ok(true);
     }
     // If a legacy upgrade plan is currently active, let the legacy status
@@ -1036,8 +1046,9 @@ async fn watch_distro_transaction(client: &CluClient) -> Result<()> {
             }
             Err(err) => return Err(err),
         };
-        if let Some(tx) = st.active {
-            print_transaction(&tx, "Active");
+        if let Some(tx) = &st.active {
+            print_transaction(tx, "Active");
+            print_waiting_for(&st);
             if tx.state == DistroTransactionState::Paused {
                 bail!(
                     "transaction {} paused: {}",
@@ -1116,6 +1127,12 @@ fn print_distro_plan(resp: &DistroPlanResponse) {
     }
 }
 
+fn print_waiting_for(resp: &DistroTransactionStatusResponse) {
+    if let Some(reason) = &resp.waiting_for {
+        println!("  Waiting: {reason}.");
+    }
+}
+
 fn print_transaction(tx: &DistroTransaction, heading: &str) {
     println!(
         "{heading} transaction {} [{}] (release {}, phase {}/{})",
@@ -1140,6 +1157,14 @@ fn print_transaction(tx: &DistroTransaction, heading: &str) {
             format!("{:?}", n.role).to_ascii_lowercase(),
             n.phase
         );
+    }
+    let skipped_note = if tx.state == DistroTransactionState::Aborted {
+        "skipped: offline"
+    } else {
+        "skipped: offline; upgrades when it reconnects"
+    };
+    for n in &tx.skipped_nodes {
+        println!("    - {:<18} (worker    ) {skipped_note}", n.hostname);
     }
     if let Some(reason) = &tx.pause_reason {
         println!("  Pause reason: {reason}");

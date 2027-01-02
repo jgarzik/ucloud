@@ -4,14 +4,14 @@ pub mod tls;
 pub mod types;
 
 pub use distro::{
-    AddDistroSourceRequest, DistroArtifactUploadResponse,
+    AddDistroSourceRequest, AwaitingCatchUp, DistroArtifactUploadResponse,
     DistroPackageDetailResponse, DistroPackagesResponse, DistroPlanResponse,
     DistroSourceEntry, DistroSourcesResponse, DistroTransaction,
     DistroTransactionState, DistroTransactionStatusResponse,
     DistroUpdateRequest, DistroUpdateResponse, DistroUpgradeRequest,
     HeartbeatDistroDirective, OfflineArchiveBundle, PackageSummaryItem,
     ReportDistroPhaseResultRequest, SetDistroChannelRequest,
-    SetPackageConfigRequest,
+    SetPackageConfigRequest, SkippedNode,
 };
 pub use error::ApiError;
 pub use tls::{

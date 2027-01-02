@@ -1,11 +1,14 @@
 pub mod acme;
+mod catch_up;
 pub mod distro;
 pub mod distro_tx;
 pub mod elevation;
 pub mod error;
 mod isolation;
 pub mod k8s;
+mod liveness;
 pub mod maintenance;
+mod planning;
 mod private_dns;
 pub mod promote;
 pub mod server;
