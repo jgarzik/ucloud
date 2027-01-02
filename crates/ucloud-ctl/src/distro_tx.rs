@@ -278,11 +278,66 @@ pub async fn get_distro_transaction_status(
     let last =
         get_json::<DistroTransaction>(state.store(), LAST_DISTRO_TX_KEY)
             .await?;
+    let waiting_for = match &active {
+        Some(tx) => reason_for_waiting(&state, tx).await?,
+        None => None,
+    };
     Ok(Json(DistroTransactionStatusResponse {
         active,
+        waiting_for,
         last,
         awaiting_catch_up: awaiting_catch_up(&state).await?,
     }))
+}
+
+/// Explains why no node is upgrading, when that is down to storage.
+async fn reason_for_waiting(
+    state: &AppState,
+    tx: &DistroTransaction,
+) -> Result<Option<String>, CtlError> {
+    let phase = tx.phases.get(tx.current_phase_index);
+    let idle = tx.current_nodes.iter().all(|n| {
+        matches!(
+            n.phase,
+            NodeUpgradePhase::Pending | NodeUpgradePhase::Completed
+        )
+    });
+    if tx.state != DistroTransactionState::Running
+        || !idle
+        || phase.is_none_or(|p| p.package != "k3s")
+    {
+        return Ok(None);
+    }
+    let fleet = state.load_merged_nodes().await?;
+    let problem = storage_not_ready_for_drain(state, &fleet).await;
+    Ok(problem.map(|why| {
+        format!(
+            "{why}; upgrading now could take volumes offline. Check `sudo \
+             k3s kubectl -n longhorn-system get pods` on a controller"
+        )
+    }))
+}
+
+/// Draining a node while Longhorn managers roll or volumes are degraded could
+/// take volumes offline. Returns what is not ready yet, if anything.
+async fn storage_not_ready_for_drain(
+    state: &AppState,
+    fleet: &[NodeRecord],
+) -> Option<&'static str> {
+    let kc_path = state.kubeconfig().filter(|p| p.exists())?;
+    if !is_longhorn_enabled_for_fleet(state, fleet) {
+        return None;
+    }
+    if longhorn_helm_job_active(kc_path).await {
+        return Some("Longhorn is still being installed");
+    }
+    if !longhorn_manager_rollout_converged(state, kc_path).await {
+        return Some("Longhorn is not running on every online node");
+    }
+    if !probe_longhorn_ready(Some(kc_path)).await {
+        return Some("the Longhorn storage driver is not ready");
+    }
+    None
 }
 
 /// `POST /v1/distro/transactions/retry` — resumes a `Paused` transaction.
@@ -1672,19 +1727,12 @@ async fn can_dispatch_node(
     let total_in_flight = tx_in_flight.saturating_add(reboot_locks.len());
     let merged_nodes = state.load_merged_nodes().await?;
 
-    // Gate k3s drains on Longhorn convergence so nodes are never drained
-    // while Longhorn managers are rolling or volumes are degraded.
-    if phase.package == "k3s" {
-        if let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) {
-            if is_longhorn_enabled_for_fleet(state, &merged_nodes)
-                && (longhorn_helm_job_active(kc_path).await
-                    || !longhorn_manager_rollout_converged(state, kc_path)
-                        .await
-                    || !probe_longhorn_ready(Some(kc_path)).await)
-            {
-                return Ok(false);
-            }
-        }
+    if phase.package == "k3s"
+        && storage_not_ready_for_drain(state, &merged_nodes)
+            .await
+            .is_some()
+    {
+        return Ok(false);
     }
 
     if target.role == NodeRole::Controller {

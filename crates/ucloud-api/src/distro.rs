@@ -306,6 +306,9 @@ pub struct DistroTransactionStatusResponse {
     /// Workers that upgrade once they reconnect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting_catch_up: Vec<AwaitingCatchUp>,
+    /// Why the active transaction is not moving right now, if it is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
 }
 
 /// Worker that missed an upgrade and has not caught up yet.

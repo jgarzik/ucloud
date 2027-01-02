@@ -248,10 +248,13 @@ class Cluster:
         )
 
     def longhorn_ready_count(self) -> int:
-        status = self.kubectl_json(
-            "-n longhorn-system get daemonset longhorn-manager"
-        )["status"]
-        return int(status.get("numberReady", 0))
+        """Counts nodes whose storage driver runs. It is installed last, and
+        Longhorn cannot install it while a node is offline."""
+        found = self.kubectl_json("-n longhorn-system get daemonset")["items"]
+        for item in found:
+            if item["metadata"]["name"] == "longhorn-csi-plugin":
+                return int(item["status"].get("numberReady", 0))
+        return 0
 
     def package_version(self, node: str) -> str:
         query = "dpkg-query -W -f='${Version}' ucloud-node"

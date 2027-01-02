@@ -536,6 +536,7 @@ pub async fn try_distro_tx_status(
     }
     if let Some(tx) = &resp.active {
         print_transaction(tx, "Active");
+        print_waiting_for(&resp);
         return Ok(true);
     }
     // If a legacy upgrade plan is currently active, let the legacy status
@@ -1045,8 +1046,9 @@ async fn watch_distro_transaction(client: &CluClient) -> Result<()> {
             }
             Err(err) => return Err(err),
         };
-        if let Some(tx) = st.active {
-            print_transaction(&tx, "Active");
+        if let Some(tx) = &st.active {
+            print_transaction(tx, "Active");
+            print_waiting_for(&st);
             if tx.state == DistroTransactionState::Paused {
                 bail!(
                     "transaction {} paused: {}",
@@ -1122,6 +1124,12 @@ fn print_distro_plan(resp: &DistroPlanResponse) {
     }
     if !resp.plan.skipped_held.is_empty() {
         println!("\nSkipped held: {}", resp.plan.skipped_held.join(", "));
+    }
+}
+
+fn print_waiting_for(resp: &DistroTransactionStatusResponse) {
+    if let Some(reason) = &resp.waiting_for {
+        println!("  Waiting: {reason}.");
     }
 }
 
