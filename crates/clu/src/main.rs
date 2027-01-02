@@ -869,8 +869,7 @@ struct NodeAddArgs {
     hostname: Option<String>,
     #[arg(long, value_enum, default_value_t = CliNodeRole::Worker)]
     role: CliNodeRole,
-    /// Where this node is, e.g. `us`. Needed only once there are several sites;
-    /// until then, it joins the others.
+    /// Site label for this node (defaults to `default`; e.g. `us`, `sgp`).
     #[arg(long)]
     site: Option<String>,
     /// End of a rental: the worker leaves at 00:00 UTC on this date.

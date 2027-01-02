@@ -20,9 +20,9 @@ use ucloud_bundle::{
     BinarySource, UserInviteBundle,
 };
 use ucloud_core::{
-    site_for_new_node, ClusterConfig, ClusterStatus, IssuedCertRecord,
-    MaintenanceState, NodeRecord, NodeRole, PolicyConstraints, PrincipalKind,
-    PrincipalRecord, Role,
+    ClusterConfig, ClusterStatus, IssuedCertRecord, MaintenanceState,
+    NodeRecord, NodeRole, PolicyConstraints, PrincipalKind, PrincipalRecord,
+    Role,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
@@ -1405,6 +1405,9 @@ pub struct NodeAddOpts {
 }
 
 fn check_node_add(opts: &NodeAddOpts) -> Result<()> {
+    if let Some(site) = opts.site.as_deref() {
+        ucloud_core::validate_site_name(site)?;
+    }
     if let Some(date) = opts.until {
         check_leaving_date(opts.role, date)?;
     }
@@ -1416,11 +1419,12 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     let ctx = load_active_context(opts.org.as_deref())?;
     let wg_port = manifest_wg_port(&ctx.manifest);
     let client = CluClient::connect(ctx, opts.endpoint.clone()).await?;
-    let fleet: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
-    let site = site_for_new_node(opts.site.as_deref(), &fleet)?;
-    let hostname = opts
-        .hostname
-        .unwrap_or_else(|| resolve_next_node_hostname(opts.role, &fleet));
+    let hostname = if let Some(h) = opts.hostname {
+        h
+    } else {
+        let existing: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+        resolve_next_node_hostname(opts.role, &existing)
+    };
 
     if opts.role == NodeRole::Controller {
         let Some(target) = opts.ssh_target else {
@@ -1438,7 +1442,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             org: opts.org,
             endpoint: opts.endpoint,
             hostname,
-            site,
+            site: opts.site,
             node_endpoint: opts.node_endpoint,
             ssh,
             stage_bins: opts.stage_bins_dir,
@@ -1472,7 +1476,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
                 role: opts.role,
                 endpoint: worker_endpoint,
                 keep_breakglass_ssh: opts.keep_breakglass_ssh,
-                site: Some(site.clone()),
+                site: opts.site.clone(),
             },
         )
         .await?;
@@ -1495,7 +1499,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
     }
 
     println!(
-        "Created worker `{hostname}` in site `{site}` ({}, wg_ip={})",
+        "Created worker `{hostname}` ({}, wg_ip={})",
         resp.node_id, resp.join_bundle.assigned_wg_ip
     );
     if let Some(date) = opts.until {

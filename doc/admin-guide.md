@@ -177,24 +177,17 @@ Cluster 0 remains in `single-node` mode as workers join. Elevate once via
 
 ```bash
 clu sudo clu node add --ssh ubuntu@203.0.113.11
-# Once the cluster has several sites, say where the node is:
+# Optional multi-site placement (defaults to `default`):
 clu sudo clu node add --ssh ubuntu@203.0.113.11 --site us
 ```
 
 Hostnames (`worker-1`, `worker-2`, ...) and WireGuard endpoints are
 auto-inferred from `--ssh` (pass an explicit hostname or `--node-endpoint`
-only when overriding).
-
-A site is a place whose nodes are close to each other, such as one region.
-Nodes of a site share a storage pool, so a new node adds space only to the pool
-of its own site. Without `--site`, a node joins the only site there is. To
-change the site of an existing node:
+only when overriding). To assign or change a site on an existing node:
 
 ```bash
 clu sudo clu node set-site worker-1 us
 ```
-
-A node cannot leave its site while volumes of that site have copies on it.
 
 ### Pull join (NATted edge nodes or cloud-init VMs)
 

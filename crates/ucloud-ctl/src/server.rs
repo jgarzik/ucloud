@@ -42,15 +42,14 @@ use ucloud_bundle::{
     generate_secret_token, hash_token_sha384, NodeJoinBundle, UserInviteBundle,
 };
 use ucloud_core::{
-    authorize, compute_auto_user_quotas, site_for_new_node,
-    validate_dns_label, validate_k8s_cpu_quantity,
-    validate_k8s_memory_quantity, validate_wg_endpoint, Action,
-    CallerIdentity, ClusterSshPolicy, ClusterStatus, ElevationFactorKind,
-    ElevationLeaseRecord, EnrollmentTokenRecord, HaMode, IssuedCertRecord,
-    MaintenanceState, NodeCapabilities, NodeId, NodeRecord, NodeRole,
-    NodeState, NodeStatusRecord, PolicyConstraints, PrincipalId,
-    PrincipalKind, PrincipalRecord, Role, TokenPurpose, UserQuotaMode,
-    WgDeviceRecord,
+    authorize, compute_auto_user_quotas, validate_dns_label,
+    validate_k8s_cpu_quantity, validate_k8s_memory_quantity,
+    validate_wg_endpoint, Action, CallerIdentity, ClusterSshPolicy,
+    ClusterStatus, ElevationFactorKind, ElevationLeaseRecord,
+    EnrollmentTokenRecord, HaMode, IssuedCertRecord, MaintenanceState,
+    NodeCapabilities, NodeId, NodeRecord, NodeRole, NodeState,
+    NodeStatusRecord, PolicyConstraints, PrincipalId, PrincipalKind,
+    PrincipalRecord, Role, TokenPurpose, UserQuotaMode, WgDeviceRecord,
 };
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{
@@ -1244,11 +1243,13 @@ async fn register_controller(
     if let Some(ep) = &req.endpoint {
         validate_wg_endpoint(ep)?;
     }
+    if let Some(site) = &req.site {
+        ucloud_core::validate_site_name(site)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    }
 
     let (existing_nodes, manifest_rev) =
         validate_controller_registration(&state, &req).await?;
-    let site = site_for_new_node(req.site.as_deref(), &existing_nodes)
-        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
     reserve_controller_wg_ip(&state, &req.hostname, req.wireguard_ip).await?;
     if !compare_and_put_json(
         state.store(),
@@ -1269,7 +1270,7 @@ async fn register_controller(
         hostname: req.hostname.clone(),
         role: NodeRole::Controller,
         state: NodeState::Ready,
-        site,
+        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
         wireguard_ip: req.wireguard_ip,
         wireguard_pubkey: req.wireguard_pubkey,
         endpoint: req.endpoint,
@@ -3107,8 +3108,10 @@ async fn create_node(
         )));
     }
 
-    let site = site_for_new_node(req.site.as_deref(), &existing_nodes)
-        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    if let Some(site) = &req.site {
+        ucloud_core::validate_site_name(site)
+            .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    }
     let node_id = NodeId::new();
     let wg_ip = state
         .allocate_wireguard_ip(&format!("node:{node_id}"))
@@ -3119,7 +3122,7 @@ async fn create_node(
         hostname: req.hostname.clone(),
         role: req.role,
         state: NodeState::Pending,
-        site,
+        site: req.site.unwrap_or_else(ucloud_core::default_node_site),
         wireguard_ip: wg_ip,
         wireguard_pubkey: String::new(),
         endpoint: req.endpoint,
@@ -7977,19 +7980,22 @@ mod tests {
             sample_fs_caps(2000, DiskMediaType::Hdd),
         )
         .await;
-        // Nodes join the only site there is.
-        assert_eq!(east2.node.site, "east");
-        assert_eq!(east3.node.site, "east");
-        let moved = srv
-            .admin
-            .put(format!("{}/v1/nodes/{}/site", srv.base, west1.node.node_id))
-            .json(&SetNodeSiteRequest {
-                site: "west".to_string(),
-            })
-            .send()
-            .await
-            .unwrap();
-        assert!(moved.status().is_success());
+        for (nid, site) in [
+            (&east2.node.node_id, "east"),
+            (&east3.node.node_id, "east"),
+            (&west1.node.node_id, "west"),
+        ] {
+            let r = srv
+                .admin
+                .put(format!("{}/v1/nodes/{nid}/site", srv.base))
+                .json(&SetNodeSiteRequest {
+                    site: site.to_string(),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+        }
 
         // `east` auto-becomes default (3 ready nodes -> effective 2); `west` -> 1.
         // With node0=0 B, east-2=900 GiB pool, east-3=340 GiB pool @ 2x,
@@ -8026,33 +8032,6 @@ mod tests {
             "empty auto-managed `default` pool should be auto-pruned: {:?}",
             df1.pools
         );
-    }
-
-    #[tokio::test]
-    async fn node_must_name_its_site_once_there_are_several() {
-        let srv = spawn_test_server().await;
-        let add = |hostname: &str, site: Option<&str>| {
-            srv.admin
-                .post(format!("{}/v1/nodes", srv.base))
-                .json(&CreateNodeRequest {
-                    hostname: hostname.to_string(),
-                    role: NodeRole::Worker,
-                    endpoint: None,
-                    keep_breakglass_ssh: false,
-                    site: site.map(ToString::to_string),
-                })
-                .send()
-        };
-        let first = add("here", None).await.unwrap();
-        assert!(first.status().is_success());
-        let second = add("far", Some("west")).await.unwrap();
-        assert!(second.status().is_success());
-
-        let unplaced = add("somewhere", None).await.unwrap();
-        assert_eq!(unplaced.status(), reqwest::StatusCode::BAD_REQUEST);
-        let advice = unplaced.text().await.unwrap();
-        assert!(advice.contains("--site"), "{advice}");
-        assert!(advice.contains("default, west"), "{advice}");
     }
 
     #[tokio::test]
