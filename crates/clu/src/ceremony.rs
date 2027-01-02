@@ -1480,9 +1480,8 @@ async fn sign_and_commit_promotion(
         &infra_ca_cert,
     )?;
 
-    // `/promote/commit` synchronously cordons and drains the node (120s max)
-    // before adding the Raft learner; give the HTTP request ample headroom and
-    // avoid blind retries after transmission.
+    // `/promote/commit` synchronously cordons and drains the node before
+    // adding the Raft learner. Avoid blind retries after transmission.
     let commit_path = format!("/v1/nodes/{}/promote/commit", node.node_id);
     let _: NodePromotionStatusResponse = client
         .post_json_non_idempotent_with_timeout(
@@ -1499,8 +1498,11 @@ async fn sign_and_commit_promotion(
     Ok(())
 }
 
+/// The controller works for up to 6 minutes before it answers: it moves two
+/// single-pod Longhorn deployments (105 s each), and then drains the node
+/// (120 s). If `clu` gives up first, the promotion stops half-way.
 fn promote_commit_timeout() -> std::time::Duration {
-    std::time::Duration::from_secs(180)
+    std::time::Duration::from_secs(600)
 }
 
 async fn poll_promotion_phase(
@@ -2106,7 +2108,7 @@ mod tests {
         // Server-side `cordon_and_drain_for_promotion` allows up to 120s for
         // `kubectl drain` plus cordon + Raft member add overhead.
         assert!(
-            promote_commit_timeout() >= std::time::Duration::from_secs(150)
+            promote_commit_timeout() >= std::time::Duration::from_secs(360)
         );
     }
 
