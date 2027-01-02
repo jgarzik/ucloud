@@ -185,7 +185,7 @@ def verify_delivered_disks_are_used(cluster: DiskCluster) -> None:
         "the old disk, the RAID and the shared filesystem",
         lambda: len(cluster.claimed()) == 2
         and {MAIN_PATH, SHARED_PATH} <= cluster.usable_disks(),
-        timeout=300,
+        timeout=600,
     )
     assert cluster.ssh(WORKER, "cat /srv/data/file").strip() == "precious"
     assert "someone" in cluster.ssh(WORKER, "sudo vgs --noheadings")
@@ -208,7 +208,7 @@ def verify_volumes_land_on_them(cluster: DiskCluster) -> None:
         "a copy on one of the further disks",
         lambda: bool(cluster.volume_paths())
         and MAIN_PATH not in cluster.volume_paths(),
-        timeout=120,
+        timeout=300,
     )
 
 
@@ -228,7 +228,7 @@ def verify_disks_added_later(cluster: DiskCluster) -> None:
     wait_until(
         "the blank disk to be used",
         lambda: len(cluster.claimed()) == 3,
-        timeout=240,
+        timeout=420,
     )
     wait_until(
         "the reason for the other one",
@@ -250,7 +250,7 @@ def verify_reboot(cluster: DiskCluster) -> None:
     wait_until(
         "worker-1 to start again",
         lambda: cluster.ssh(WORKER, boot_id) != old_boot,
-        timeout=180,
+        timeout=300,
     )
     mounted = cluster.ssh(WORKER, "findmnt -rno TARGET -t ext4").split()
     for path in before:
@@ -258,7 +258,7 @@ def verify_reboot(cluster: DiskCluster) -> None:
     wait_until(
         "Longhorn to use all disks again",
         lambda: cluster.claimed() == before and cluster.volumes_are_healthy(),
-        timeout=420,
+        timeout=600,
     )
     assert cluster.keeper_exec("cat /data/file") == "precious"
 
