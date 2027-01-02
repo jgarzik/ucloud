@@ -253,6 +253,9 @@ WireGuard heartbeats with **zero SSH** (`TCP 22` remains sealed):
 clu sudo --ttl 30m clu cluster enable-ha
 ```
 
+The command waits up to two minutes for workers that are not `Ready` yet, and
+changes nothing if they do not get there.
+
 If more than two `Ready` workers exist, select the two to promote explicitly
 with `--nodes worker-1,worker-2`. You can also promote an individual worker
 later (for example, to replace a lost controller) with:
