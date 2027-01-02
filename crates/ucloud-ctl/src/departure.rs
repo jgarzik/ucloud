@@ -61,9 +61,12 @@ impl Departure {
         }
     }
 
+    fn moves_at(&self) -> Option<DateTime<Utc>> {
+        self.until.map(|until| until - Duration::days(LEAD_DAYS))
+    }
+
     fn is_close(&self, now: DateTime<Utc>) -> bool {
-        self.until
-            .is_some_and(|until| now >= until - Duration::days(LEAD_DAYS))
+        self.moves_at().is_some_and(|at| now >= at)
     }
 
     fn is_due(&self, now: DateTime<Utc>) -> bool {
@@ -326,6 +329,7 @@ pub(crate) async fn departing_nodes(
             Some(DepartingNode {
                 hostname: node.hostname.clone(),
                 until: d.until,
+                moves_at: d.moves_at(),
                 moved_off: d.moved_off,
                 problem: d.problem,
                 node_id: d.node_id,
@@ -346,10 +350,7 @@ pub(crate) async fn departure_notices(
     let departing = departing_nodes(state).await?;
     Ok(departing
         .iter()
-        .filter(|n| {
-            n.until
-                .is_none_or(|until| now >= until - Duration::days(LEAD_DAYS))
-        })
+        .filter(|n| n.moves_at.is_none_or(|at| now >= at))
         .map(|n| describe_departure(n, now))
         .collect())
 }

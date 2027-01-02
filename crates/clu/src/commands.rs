@@ -27,7 +27,10 @@ use ucloud_core::{
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::{generate_p384_csr, IssuedCertBundle, RecoveryKit};
 
-use crate::absence::{check_leaving_date, format_node_state, set_first_date};
+use crate::absence::{
+    check_leaving_date, format_leaving, format_node_state, load_departures,
+    set_first_date,
+};
 use crate::ansible::{
     apply_ssh_host_opts, resolve_stage_bins_dir, run_stage2_worker,
     run_stage2_worker_deb, SshTarget,
@@ -1674,10 +1677,12 @@ pub async fn cmd_node_list(
         before - nodes.len()
     };
     nodes.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    let departures = load_departures(&client).await;
     let rows: Vec<Vec<String>> = nodes
         .into_iter()
         .map(|n| {
-            let maint = format_node_maintenance(&n);
+            let leaving = format_leaving(departures.get(&n.node_id));
+            let maint = format_node_maintenance(&n, leaving);
             let ep = n
                 .endpoint
                 .as_deref()
@@ -1799,16 +1804,22 @@ pub async fn cmd_node_show(
     };
 
     let now = chrono::Utc::now();
+    let departures = load_departures(&client).await;
     for (idx, node) in selected.iter().enumerate() {
         if idx > 0 {
             println!("\n------------------------------------------------------------");
         }
-        print_node_detail(node, now);
+        let leaving = format_leaving(departures.get(&node.node_id));
+        print_node_detail(node, leaving, now);
     }
     Ok(())
 }
 
-fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
+fn print_node_detail(
+    node: &NodeRecord,
+    leaving: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
     let caps = &node.capabilities;
     println!("Node:          {} ({})", node.hostname, node.node_id);
     println!(
@@ -1861,7 +1872,7 @@ fn print_node_detail(node: &NodeRecord, now: chrono::DateTime<chrono::Utc>) {
         crate::format::format_utc_ts(node.last_seen),
         crate::format::format_relative_age(node.last_seen, now)
     );
-    let maint = format_node_maintenance(node);
+    let maint = format_node_maintenance(node, leaving);
     if node.reboot_required_pkgs.is_empty() {
         println!("Maintenance:   {maint}");
     } else {
@@ -1987,15 +1998,22 @@ fn format_node_storage_summary(disks: &[ucloud_core::DiskDevice]) -> String {
     parts.join(" + ")
 }
 
-fn format_node_maintenance(n: &NodeRecord) -> String {
-    if n.cordoned {
-        "cordoned/rebooting".to_string()
+fn format_node_maintenance(n: &NodeRecord, leaving: Option<String>) -> String {
+    let reboot = if n.cordoned {
+        Some("cordoned/rebooting")
     } else if n.reboot_requested_at.is_some() {
-        "reboot-scheduled".to_string()
+        Some("reboot-scheduled")
     } else if n.reboot_required {
-        "reboot-required".to_string()
+        Some("reboot-required")
     } else {
+        None
+    };
+    let notes: Vec<String> =
+        reboot.map(Into::into).into_iter().chain(leaving).collect();
+    if notes.is_empty() {
         "-".to_string()
+    } else {
+        notes.join(", ")
     }
 }
 

@@ -78,6 +78,8 @@ pub struct DepartingNode {
     /// `None` once the departure was called off, until the node is back in
     /// service.
     pub until: Option<DateTime<Utc>>,
+    /// When its work starts to move to other nodes.
+    pub moves_at: Option<DateTime<Utc>>,
     /// Whether its work has moved to other nodes.
     pub moved_off: bool,
     /// What is keeping it from moving its work or from leaving.

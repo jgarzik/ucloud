@@ -955,13 +955,17 @@ enum NodeCmd {
         /// Site label (lowercase DNS label, e.g. `us`, `eu`, `sgp`).
         site: String,
     },
-    /// Set the date on which a worker leaves, or `never` (requires `clu sudo`).
+    /// Set the date on which an existing worker leaves, or `never` (requires
+    /// `clu sudo`).
     SetUntil {
         /// Node hostname or ID (`node_...`).
         node: String,
         /// Leaves at 00:00 UTC on this date; its work moves off 3 days before.
         #[arg(value_name = "YYYY-MM-DD|never", value_parser = absence::parse_leaving)]
         date: absence::Leaving,
+        /// Do not ask before a date that removes the worker right away.
+        #[arg(long)]
+        yes: bool,
     },
     /// Show silent and departing nodes, and set when silent workers are removed.
     Absence {
@@ -1869,8 +1873,9 @@ async fn dispatch_node(
         NodeCmd::SetSite { node, site } => {
             storage::cmd_node_set_site(org_name, endpoint, &node, &site).await
         }
-        NodeCmd::SetUntil { node, date } => {
-            absence::cmd_node_set_until(org_name, endpoint, &node, date).await
+        NodeCmd::SetUntil { node, date, yes } => {
+            absence::cmd_node_set_until(org_name, endpoint, &node, date, yes)
+                .await
         }
         NodeCmd::Absence {
             lost_after,

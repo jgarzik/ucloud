@@ -157,8 +157,9 @@ class LifecycleCluster(Cluster):
         return len(self.ssh("node1", "sudo wg show wg0 peers").split())
 
 
-def set_until(cluster: LifecycleCluster, when: str) -> None:
-    log(cluster.clu_sudo("node", "set-until", "worker-1", when).strip())
+def set_until(cluster: LifecycleCluster, when: str, *flags: str) -> None:
+    command = ("node", "set-until", "worker-1", when, *flags)
+    log(cluster.clu_sudo(*command).strip())
 
 
 def utc_date(days_ahead: int) -> str:
@@ -253,6 +254,7 @@ def verify_work_moves_ahead_of_the_date(cluster: LifecycleCluster) -> None:
     status = cluster.clu("status")
     assert "`worker-1` leaves the cluster on" in status, status
     log(cluster.clu("node", "absence"))
+    assert f"leaves {utc_date(2)}" in cluster.clu("node", "list")
 
 
 def verify_cancelling_restores_the_node(cluster: LifecycleCluster) -> None:
@@ -268,10 +270,18 @@ def verify_cancelling_restores_the_node(cluster: LifecycleCluster) -> None:
 
 
 def verify_removal_on_the_date(cluster: LifecycleCluster) -> None:
-    log("worker-1 leaves today")
+    log("worker-1 leaves today, which needs a confirmation")
+    try:
+        set_until(cluster, utc_date(0))
+    except RuntimeError as err:
+        assert "Pass `--yes`" in str(err), err
+    else:
+        raise AssertionError("removed a worker without asking")
+    assert "leaves" not in cluster.clu("node", "list")
+
     assert cluster.wireguard_peers() >= 2
     peers = cluster.wireguard_peers()
-    set_until(cluster, utc_date(0))
+    set_until(cluster, utc_date(0), "--yes")
     wait_until(
         "worker-1 to be removed",
         lambda: "worker-1" not in cluster.k8s_nodes(),
