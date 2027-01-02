@@ -260,6 +260,11 @@ def verify_reboot(cluster: DiskCluster) -> None:
         lambda: cluster.claimed() == before and cluster.volumes_are_healthy(),
         timeout=600,
     )
+    wait_until(
+        "the pod to run again",
+        lambda: cluster.keeper_node() is not None,
+        timeout=300,
+    )
     assert cluster.keeper_exec("cat /data/file") == "precious"
 
 
