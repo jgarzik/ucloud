@@ -22,6 +22,8 @@ HA mode while TCP 22 stays permanently sealed:
   9. Final inspection (via temporary unseal): verify 3 voting `ucloud-etcd`
      Raft members (0 learners), 3 `k3s` `control-plane,etcd` Ready nodes,
      and `cert-manager` ACME `Endpoints` containing all 3 controller IPs
+ 10. Verify that a pod reaches the Kubernetes API of every controller, but
+     etcd on none of them
 
 Self-cleaning: tears down QEMU processes and temp directories on exit or
 SIGINT/SIGTERM.
@@ -29,6 +31,7 @@ SIGINT/SIGTERM.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -449,6 +452,35 @@ def wait_for_k8s_nodes_ready(
     )
 
 
+def assert_pods_cannot_reach_etcd(ssh_port: int, key_path: Path) -> None:
+    """Probes all controllers from a pod on `node1`. A node forwards such
+    packets with its own trusted address, so the peers cannot tell."""
+    kubectl = "sudo k3s kubectl"
+    overrides = json.dumps({"spec": {"nodeName": "node1"}})
+    ssh_exec(
+        ssh_port,
+        key_path,
+        f"{kubectl} run etcd-probe --image=busybox:1.36 --restart=Never "
+        f"--overrides='{overrides}' --command -- sleep 3600 && "
+        f"{kubectl} wait --for=condition=Ready pod/etcd-probe --timeout=180s",
+    )
+
+    probe = (
+        "for ip in 10.90.0.1 10.90.0.2 10.90.0.3; do "
+        "for port in 6443 2379 2380 2479 2480; do "
+        "nc -z -w 3 $ip $port >/dev/null 2>&1 && echo $ip:$port; "
+        "done; done; true"
+    )
+    opened = ssh_exec(
+        ssh_port,
+        key_path,
+        f"{kubectl} exec etcd-probe -- sh -c '{probe}'",
+    ).stdout.split()
+    expected = [f"10.90.0.{host}:6443" for host in (1, 2, 3)]
+    assert opened == expected, f"ports open to a pod: {opened}"
+    log("verified that pods reach the Kubernetes API but not etcd")
+
+
 def main() -> int:
     vms: list[QemuVm] = []
     work = Path(tempfile.mkdtemp(prefix="ucloud-promote-e2e-"))
@@ -834,6 +866,8 @@ def main() -> int:
             assert ip in acme_eps, (
                 f"missing controller {ip} in ACME EndpointSlice"
             )
+
+        assert_pods_cannot_reach_etcd(node1_ssh, key_path)
 
         smoke_pods = ssh_exec(
             node1_ssh,

@@ -570,6 +570,11 @@ fn format_port_set(ports: &[u16]) -> String {
     format!("{{ {joined} }}")
 }
 
+/// The ports of cluster nodes that pods may reach.
+fn pod_tcp_ports(spec: &FirewallSpec) -> String {
+    format_port_set(&[53, 80, 443, 6443, 10250, spec.api_port])
+}
+
 /// Renders a least-privilege, deny-by-default nftables ruleset:
 /// - Public/LAN NICs accept only WireGuard (+ optional external API, public
 ///   ingress 80/443, and rate-limited break-glass SSH).
@@ -587,8 +592,7 @@ fn format_port_set(ports: &[u16]) -> String {
 ///   when enabled (see [`render_forwarding_chains`]).
 pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
     let wg_general_ports = format_port_set(&[80, 443, 6443, spec.api_port]);
-    let pod_tcp_ports =
-        format_port_set(&[53, 80, 443, 6443, 10250, spec.api_port]);
+    let pod_tcp_ports = pod_tcp_ports(spec);
 
     let ctrl_rule = match format_ipv4_set(&spec.controller_wg_ips) {
         Some(set) => format!(
@@ -647,7 +651,7 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
              }}\n\
          }}\n",
         wg_port = spec.wireguard_port,
-        forwarding_chains = render_forwarding_chains(spec.expose_public_ingress),
+        forwarding_chains = render_forwarding_chains(spec),
     )
 }
 
@@ -669,8 +673,28 @@ pub fn render_nftables_rules(spec: &FirewallSpec) -> String {
 /// The prerouting chain runs before that rewrite. It drops outside packets not
 /// addressed to this node, so a LAN neighbor cannot route to pod or service
 /// IPs, even on a port that public ingress opens.
-fn render_forwarding_chains(expose_public_ingress: bool) -> String {
-    let ingress_rule = if expose_public_ingress {
+///
+/// A pod's packet to another node leaves with the address of this node, which
+/// the other one trusts with etcd, Longhorn and VXLAN. So pods are limited here
+/// to the ports that they may reach on their own node. Pods reach each other
+/// through `cni0` and `flannel.1`, where this does not apply.
+fn render_forwarding_chains(spec: &FirewallSpec) -> String {
+    let pods_to_nodes = match format_ipv4_set(&spec.cluster_node_wg_ips) {
+        Some(nodes) => {
+            let from_pods = format!(
+                "        iifname {{ \"cni0\", \"flannel.1\" }} \
+                 oifname \"wg0\" ip daddr {nodes}"
+            );
+            let ports = pod_tcp_ports(spec);
+            format!(
+                "{from_pods} tcp dport {ports} accept\n\
+                 {from_pods} icmp type echo-request accept\n\
+                 {from_pods} drop\n"
+            )
+        }
+        None => String::new(),
+    };
+    let ingress_rule = if spec.expose_public_ingress {
         "        meta l4proto tcp ct status dnat ct original proto-dst { 80, 443 } accept\n"
     } else {
         ""
@@ -687,6 +711,7 @@ fn render_forwarding_chains(expose_public_ingress: bool) -> String {
          \x20       iifname \"wg0\" tcp dport {{ 2049, 9501, 9502 }} drop\n\
          \x20       ct state related accept\n\
          \x20       ct state established ct direction reply accept\n\
+         {pods_to_nodes}\
          \x20       iifname {{ \"wg0\", \"cni0\", \"flannel.1\" }} accept\n\
          {ingress_rule}\
          \x20   }}\n"
@@ -1718,9 +1743,46 @@ mod tests {
         assert!(wg.contains("AllowedIPs = 10.90.0.2/32"));
     }
 
+    fn forwarding_chains(expose_public_ingress: bool) -> String {
+        render_forwarding_chains(&FirewallSpec {
+            wireguard_port: 51820,
+            api_port: 8443,
+            expose_api_port: None,
+            expose_public_ingress,
+            allow_breakglass_ssh: false,
+            controller_wg_ips: vec![Ipv4Addr::new(10, 90, 0, 1)],
+            cluster_node_wg_ips: vec![
+                Ipv4Addr::new(10, 90, 0, 1),
+                Ipv4Addr::new(10, 90, 0, 2),
+            ],
+        })
+    }
+
+    /// Other nodes trust the address that such packets leave with.
+    #[test]
+    fn pods_reach_only_their_own_ports_on_other_nodes() {
+        let chains = forwarding_chains(false);
+        let to_nodes = "iifname { \"cni0\", \"flannel.1\" } oifname \"wg0\" \
+                        ip daddr { 10.90.0.1, 10.90.0.2 }";
+        let position = |rule: &str| {
+            chains
+                .find(rule)
+                .unwrap_or_else(|| panic!("{rule}:\n{chains}"))
+        };
+        let replies = position("ct direction reply accept");
+        let allowed = position(&format!(
+            "{to_nodes} tcp dport {{ 53, 80, 443, 6443, 8443, 10250 }} accept"
+        ));
+        let dropped = position(&format!("{to_nodes} drop"));
+        let everything_else = position("\"flannel.1\" } accept");
+        assert!(replies < allowed, "workstations need answers:\n{chains}");
+        assert!(allowed < dropped, "{chains}");
+        assert!(dropped < everything_else, "{chains}");
+    }
+
     #[test]
     fn forwarding_from_outside_is_denied_unless_ingress_is_public() {
-        let private = render_forwarding_chains(false);
+        let private = forwarding_chains(false);
         assert!(private.contains("hook forward priority 0; policy drop;"));
         assert!(private.contains("fib daddr type unicast drop"));
         assert!(
@@ -1728,7 +1790,7 @@ mod tests {
             "private ingress must not forward 80/443:\n{private}"
         );
 
-        let public = render_forwarding_chains(true);
+        let public = forwarding_chains(true);
         assert!(public.contains("hook forward priority 0; policy drop;"));
         assert!(public.contains("fib daddr type unicast drop"));
         assert!(
@@ -1741,7 +1803,7 @@ mod tests {
 
     #[test]
     fn open_connections_must_pass_the_current_forwarding_rules() {
-        let chains = render_forwarding_chains(true);
+        let chains = forwarding_chains(true);
         assert!(
             chains.contains("ct state established ct direction reply accept"),
             "{chains}"
@@ -1797,7 +1859,7 @@ mod tests {
 
     #[test]
     fn imds_drop_precedes_pod_forwarding_accept() {
-        let chains = render_forwarding_chains(false);
+        let chains = forwarding_chains(false);
         let imds = chains.find("169.254.169.254 drop");
         let accept = chains.find("\"flannel.1\" } accept");
         assert!(imds.is_some() && accept.is_some(), "{chains}");

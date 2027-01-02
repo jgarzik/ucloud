@@ -654,6 +654,10 @@ gone cannot say so and may leave trusted keys on its disks.
   allows authenticated kubelet (`10250`) from cluster nodes and pods (for
   `metrics-server`); and drops pod traffic to IPv4/IPv6 cloud IMDS
   (`169.254.169.254/32`, `fd00:ec2::254/128`).
+- Nodes trust each other's `wg0` addresses with etcd, kubelet, Longhorn and
+  Flannel VXLAN. A node forwards its pods' packets with its own address, so
+  the receiver cannot tell them apart. The `forward` chain of the sending node
+  therefore limits pods to the ports that they may reach on their own node.
 - Nodes forward only traffic that arrives on `wg0` or a pod interface. `k3s`
   redirects `NodePort` and `LoadBalancer` traffic around the input chain, so
   this default-deny forward policy is what keeps services off public NICs and
