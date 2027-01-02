@@ -33,15 +33,14 @@ pub async fn measure_delays(nodes: Vec<Ipv4Addr>) -> Vec<NodeDelay> {
 }
 
 /// Returns the shortest of several tries, which is the least disturbed one.
+///
+/// Gives up when one gets no answer, since the next heartbeat has to wait.
 async fn measure_round_trip_us(target: SocketAddr) -> Option<u32> {
-    let mut shortest = None;
-    for _ in 0..TRIES {
-        if let Some(taken) = time_one_answer(target).await {
-            shortest =
-                Some(shortest.map_or(taken, |s: Duration| s.min(taken)));
-        }
+    let mut shortest = time_one_answer(target).await?;
+    for _ in 1..TRIES {
+        shortest = shortest.min(time_one_answer(target).await?);
     }
-    u32::try_from(shortest?.as_micros()).ok()
+    u32::try_from(shortest.as_micros()).ok()
 }
 
 /// Opening a connection takes one round trip. So does being refused.
