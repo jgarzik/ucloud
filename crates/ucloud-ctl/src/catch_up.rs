@@ -11,12 +11,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 use ucloud_api::{
-    ClusterUpgradePlan, DistroTransaction, DistroTransactionState,
+    AwaitingCatchUp, ClusterUpgradePlan, DistroTransaction,
+    DistroTransactionState,
 };
 use ucloud_core::{NodeId, NodeRecord, NodeState, NodeStatusRecord};
-use ucloud_distro::{PlannedPhase, TargetScope};
+use ucloud_distro::{PackageSpec, PlannedPhase, TargetScope};
 use uuid::Uuid;
 
+use crate::distro::{load_active_catalog, load_package_record};
 use crate::distro_tx::{
     phase_nodes_for_tx, spawn_background_prewarm, ACTIVE_DISTRO_TX_KEY,
 };
@@ -51,17 +53,75 @@ async fn list_catch_ups(
     list_json(state.store(), CATCH_UP_PREFIX).await
 }
 
-/// Hostnames of workers that upgrade once they reconnect.
-pub(crate) async fn hosts_awaiting_catch_up(
+/// Workers that still have an upgrade to catch up on, for status output.
+pub(crate) async fn awaiting_catch_up(
     state: &AppState,
-) -> Result<Vec<String>, CtlError> {
-    let mut hosts: Vec<String> = list_catch_ups(state)
-        .await?
-        .into_iter()
-        .map(|rec| rec.hostname)
-        .collect();
-    hosts.sort();
-    Ok(hosts)
+) -> Result<Vec<AwaitingCatchUp>, CtlError> {
+    let mut waiting = Vec::new();
+    for rec in list_catch_ups(state).await? {
+        waiting.push(AwaitingCatchUp {
+            blocked: reason_to_hold_back(state, &rec).await?,
+            hostname: rec.hostname,
+        });
+    }
+    waiting.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    Ok(waiting)
+}
+
+/// Explains why the recorded phases must not run now.
+///
+/// Time has passed since the admin approved them, so they have to meet the
+/// same conditions as a new upgrade: a current package index that still offers
+/// each package unchanged, no recall, and no hold. An admin who paused
+/// maintenance does not want unattended changes either.
+async fn reason_to_hold_back(
+    state: &AppState,
+    rec: &CatchUpRecord,
+) -> Result<Option<String>, CtlError> {
+    if load_maintenance_state(state).await?.paused {
+        return Ok(Some("maintenance is paused".into()));
+    }
+    let (release, packages, ..) = load_active_catalog(state).await?;
+    let Some(release) = release.filter(|r| Utc::now() < r.valid_until) else {
+        return Ok(Some(
+            "the package index is missing or expired; run `clu sudo clu \
+             update`"
+                .into(),
+        ));
+    };
+    for phase in &rec.phases {
+        let name = phase.package.as_str();
+        let Some(version) = phase.to_version.as_deref() else {
+            continue;
+        };
+        if load_package_record(state, name).await?.held {
+            return Ok(Some(format!("`{name}` is on hold")));
+        }
+        let recalled = release
+            .yanked
+            .iter()
+            .any(|y| y.package == name && y.version == version);
+        if recalled {
+            return Ok(Some(format!("`{name}` {version} was recalled")));
+        }
+        if !packages.get(name).is_some_and(|p| offers(&p.spec, phase)) {
+            return Ok(Some(format!(
+                "`{name}` {version} is no longer in the package index"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Checks that a package still offers the exact files that `phase` installs.
+/// OS phases install no files of ours, so the package alone is enough.
+fn offers(package: &PackageSpec, phase: &PlannedPhase) -> bool {
+    phase.artifacts.is_empty()
+        || phase
+            .to_version
+            .as_deref()
+            .and_then(|v| package.find_release(v))
+            .is_some_and(|entry| entry.artifacts == phase.artifacts)
 }
 
 /// Digests the artifact cache must keep. An air-gapped controller cannot
@@ -167,15 +227,13 @@ async fn save_or_forget(
 
 /// Starts upgrading one worker that has reconnected, if there is one.
 ///
-/// Call only while no transaction is active. Workers go one at a time, and not
-/// at all while an admin has paused maintenance.
+/// Call only while no transaction is active. Workers go one at a time.
 pub(crate) async fn start_next_catch_up(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<(), CtlError> {
     let records = list_catch_ups(state).await?;
     if records.is_empty()
-        || load_maintenance_state(state).await?.paused
         || get_json::<ClusterUpgradePlan>(state.store(), ACTIVE_UPGRADE_KEY)
             .await?
             .is_some()
@@ -193,7 +251,9 @@ pub(crate) async fn start_next_catch_up(
             forget_catch_up(state, &rec.node_id).await?;
             continue;
         };
-        if is_back(state, node, now).await? {
+        if is_back(state, node, now).await?
+            && reason_to_hold_back(state, rec).await?.is_none()
+        {
             return start_catch_up(state, rec, now).await;
         }
     }

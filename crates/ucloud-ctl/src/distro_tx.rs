@@ -29,7 +29,7 @@ use ucloud_distro::{
 use uuid::Uuid;
 
 use crate::catch_up::{
-    catch_up_artifact_digests, forget_catch_up, hosts_awaiting_catch_up,
+    awaiting_catch_up, catch_up_artifact_digests, forget_catch_up,
     record_catch_ups, start_next_catch_up,
 };
 use crate::distro::{
@@ -293,7 +293,7 @@ pub async fn get_distro_transaction_status(
     Ok(Json(DistroTransactionStatusResponse {
         active,
         last,
-        awaiting_catch_up: hosts_awaiting_catch_up(&state).await?,
+        awaiting_catch_up: awaiting_catch_up(&state).await?,
     }))
 }
 
@@ -359,27 +359,53 @@ pub async fn abort_distro_transaction(
     let caller = authenticate_caller(&state, &peer).await?;
     authorize(&caller, &Action::UpgradeCluster)?;
 
-    let Some(tx) =
-        get_json::<DistroTransaction>(state.store(), ACTIVE_DISTRO_TX_KEY)
-            .await?
-    else {
-        return Err(CtlError::NotFound(
-            "active Cluster Distribution transaction".into(),
-        ));
-    };
-    Ok(Json(archive_aborted_tx(&state, tx).await?))
+    for _ in 0..8 {
+        let Some((mut tx, rev)) = get_json_with_rev::<DistroTransaction>(
+            state.store(),
+            ACTIVE_DISTRO_TX_KEY,
+        )
+        .await?
+        else {
+            return Err(CtlError::NotFound(
+                "active Cluster Distribution transaction".into(),
+            ));
+        };
+        if abort_tx(&state, tx.clone(), rev).await? {
+            tx.state = DistroTransactionState::Aborted;
+            return Ok(Json(tx));
+        }
+    }
+    Err(CtlError::Conflict(
+        "the upgrade kept changing while aborting; try again".into(),
+    ))
 }
 
-/// Ends `tx` without finishing it. An aborted catch-up is not tried again, so
-/// a worker that cannot upgrade never blocks the cluster in a loop.
-async fn archive_aborted_tx(
+/// Ends `tx` without finishing it. Returns `false` if it changed meanwhile.
+async fn abort_tx(
     state: &AppState,
     mut tx: DistroTransaction,
-) -> Result<DistroTransaction, CtlError> {
+    rev: i64,
+) -> Result<bool, CtlError> {
+    tx.state = DistroTransactionState::Aborted;
+    tx.updated_at = Utc::now();
+    if !compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+        .await?
+    {
+        return Ok(false);
+    }
+    archive_and_clear_aborted_tx(state, &tx).await?;
+    Ok(true)
+}
+
+/// Cleans up after an abort. An aborted catch-up is not tried again, so a
+/// worker that cannot upgrade never blocks the cluster in a loop.
+async fn archive_and_clear_aborted_tx(
+    state: &AppState,
+    tx: &DistroTransaction,
+) -> Result<(), CtlError> {
     if let Some(node_id) = &tx.catch_up_node {
         forget_catch_up(state, node_id).await?;
     }
-
     for node in &tx.current_nodes {
         if matches!(
             node.phase,
@@ -392,14 +418,52 @@ async fn archive_aborted_tx(
                 uncordon_k8s_node(state.kubeconfig(), &node.hostname).await;
         }
     }
-
-    tx.state = DistroTransactionState::Aborted;
-    tx.updated_at = Utc::now();
-    put_json(state.store(), LAST_DISTRO_TX_KEY, &tx).await?;
-    let _ = state.store().delete(ACTIVE_DISTRO_TX_KEY).await;
-    let _ = state.store().delete(K8S_PHASE_LOCK_KEY).await;
+    put_json(state.store(), LAST_DISTRO_TX_KEY, tx).await?;
+    release_k8s_phase_lock(state, &tx.tx_id).await?;
+    clear_active_tx(state, &tx.tx_id).await?;
     gc_distro_cache(state, &catch_up_artifact_digests(state).await?).await;
-    Ok(tx)
+    Ok(())
+}
+
+/// Removes the active transaction only while it is still `tx_id`. Every
+/// controller runs this cleanup, and a slow one must not delete an upgrade
+/// that started after another controller had already cleaned up.
+async fn clear_active_tx(
+    state: &AppState,
+    tx_id: &str,
+) -> Result<(), CtlError> {
+    if let Some((active, rev)) = get_json_with_rev::<DistroTransaction>(
+        state.store(),
+        ACTIVE_DISTRO_TX_KEY,
+    )
+    .await?
+    {
+        if active.tx_id == tx_id {
+            state
+                .store()
+                .compare_and_delete(ACTIVE_DISTRO_TX_KEY, rev)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn release_k8s_phase_lock(
+    state: &AppState,
+    tx_id: &str,
+) -> Result<(), CtlError> {
+    if let Some((lock, rev)) =
+        get_json_with_rev::<K8sPhaseLock>(state.store(), K8S_PHASE_LOCK_KEY)
+            .await?
+    {
+        if lock.tx_id == tx_id {
+            state
+                .store()
+                .compare_and_delete(K8S_PHASE_LOCK_KEY, rev)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Evaluates whether `node_id` should receive a [`HeartbeatDistroDirective`]
@@ -681,23 +745,10 @@ async fn tick_distro_transaction_at(state: &AppState, now: DateTime<Utc>) {
         }
         return;
     };
-    if tx.state == DistroTransactionState::Completed {
-        let _ = archive_and_clear_completed_tx(state, &tx).await;
-        return;
-    }
-    if tx.state == DistroTransactionState::Paused && tx.catch_up_node.is_some()
-    {
-        // No admin is watching a catch-up, so a failed one must not sit there
-        // blocking upgrades and maintenance for the whole cluster.
-        warn!(
-            tx_id = %tx.tx_id,
-            reason = tx.pause_reason.as_deref().unwrap_or("unknown"),
-            "upgrade of a returning worker failed; giving up"
-        );
-        let _ = archive_aborted_tx(state, tx).await;
-        return;
-    }
     if tx.state != DistroTransactionState::Running {
+        if let Err(err) = tidy_stopped_tx(state, tx, rev).await {
+            warn!(error = %err, "failed cleaning up a stopped upgrade");
+        }
         return;
     }
     let Some(phase) = tx.phases.get(tx.current_phase_index).cloned() else {
@@ -770,6 +821,36 @@ async fn tick_distro_transaction_at(state: &AppState, now: DateTime<Utc>) {
             error = %err,
             "failed advancing transaction after host phase completed"
         );
+    }
+}
+
+/// Clears away a transaction that is no longer running, unless an admin has to
+/// decide what happens to it.
+async fn tidy_stopped_tx(
+    state: &AppState,
+    tx: DistroTransaction,
+    rev: i64,
+) -> Result<(), CtlError> {
+    match tx.state {
+        DistroTransactionState::Completed => {
+            archive_and_clear_completed_tx(state, &tx).await
+        }
+        DistroTransactionState::Aborted => {
+            archive_and_clear_aborted_tx(state, &tx).await
+        }
+        // No admin is watching a catch-up, so a failed one must not sit there
+        // blocking upgrades and maintenance for the whole cluster.
+        DistroTransactionState::Paused if tx.catch_up_node.is_some() => {
+            warn!(
+                tx_id = %tx.tx_id,
+                reason = tx.pause_reason.as_deref().unwrap_or("unknown"),
+                "upgrade of a returning worker failed; giving up"
+            );
+            abort_tx(state, tx, rev).await.map(|_| ())
+        }
+        DistroTransactionState::Paused | DistroTransactionState::Running => {
+            Ok(())
+        }
     }
 }
 
@@ -1417,7 +1498,7 @@ async fn archive_and_clear_completed_tx(
 ) -> Result<(), CtlError> {
     record_catch_ups(state, tx).await?;
     put_json(state.store(), LAST_DISTRO_TX_KEY, tx).await?;
-    let _ = state.store().delete(ACTIVE_DISTRO_TX_KEY).await;
+    clear_active_tx(state, &tx.tx_id).await?;
 
     let mut keep = catch_up_artifact_digests(state).await?;
     for phase in &tx.phases {
@@ -2059,7 +2140,7 @@ mod tests {
         // The node restored its old binaries, but its package database still
         // names the new version.
         let tx = active_tx(&state).await.unwrap();
-        archive_aborted_tx(&state, tx).await.unwrap();
+        archive_and_clear_aborted_tx(&state, &tx).await.unwrap();
         set_heartbeat(&state, &worker, "0.3.0", now).await;
         set_heartbeat(&state, &controller.node_id, "0.3.0", now).await;
 
@@ -2108,6 +2189,7 @@ mod tests {
     ) {
         let mut nodes = build_phase_nodes(state, &phases[0]).await.unwrap();
         nodes.retain(|n| &n.node_id == worker);
+        seed_catalog(state, &["ucloud-node", "k3s"], &[]).await;
         start_tx(state, &running_tx("tx_first", phases, nodes)).await;
         for _ in 0..8 {
             tick_distro_transaction_at(state, now).await;
@@ -2279,6 +2361,144 @@ mod tests {
             targets,
             [("k3s", "v1.38.1+k3s1"), ("ucloud-node", "0.4.0")]
         );
+    }
+
+    /// Caches a package index that offers `packages` with `yanked` recalled.
+    async fn seed_catalog(
+        state: &AppState,
+        packages: &[&str],
+        yanked: &[(&str, &str)],
+    ) {
+        let now = Utc::now();
+        let spec = |name: &&str| ucloud_distro::PackageSpec {
+            name: (*name).into(),
+            version: "9.9.9".into(),
+            summary: String::new(),
+            priority: ucloud_distro::PackagePriority::Essential,
+            driver: PackageDriver::HostDeb,
+            target_scope: TargetScope::ControllersFirstThenWorkers,
+            drain_policy: DrainPolicy::Never,
+            quorum_gate: true,
+            triggers_reboot: false,
+            pre_depends: Vec::new(),
+            depends: Vec::new(),
+            breaks: Vec::new(),
+            step_policy: ucloud_distro::StepPolicy::Direct,
+            phased_percent: None,
+            catalog: Vec::new(),
+            os_spec: None,
+            chart_name: None,
+            k8s_namespace: None,
+        };
+        let recall =
+            |(package, version): &(&str, &str)| ucloud_distro::YankedVersion {
+                package: (*package).into(),
+                version: (*version).into(),
+                reason: "broken".into(),
+            };
+        let cached = crate::distro::CachedSourceArchive {
+            release: ucloud_distro::DistroRelease {
+                schema_version: ucloud_distro::SCHEMA_VERSION,
+                repo: "jgarzik/dist-ucloud".into(),
+                channel: ucloud_distro::Channel::Stable,
+                release_id: "2026.12.31-1".into(),
+                serial: 1,
+                published_at: now,
+                valid_until: now + chrono::Duration::days(14),
+                min_ucloud_version: "0.2.2".into(),
+                phased_percent: 100,
+                packages_index_path: "packages.json".into(),
+                packages_index_sha256: "0".repeat(64),
+                packages_index_size: 2,
+                yanked: yanked.iter().map(recall).collect(),
+                advisories: Vec::new(),
+            },
+            index: ucloud_distro::PackageIndex {
+                schema_version: ucloud_distro::SCHEMA_VERSION,
+                packages: packages.iter().map(spec).collect(),
+            },
+            fetched_at: now,
+        };
+        put_json(
+            state.store(),
+            "/ucloud/distro/cached-archives/official",
+            &cached,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A worker that missed `ucloud-node` 0.3.0 and is now back.
+    async fn returned_worker(state: &AppState, now: DateTime<Utc>) -> NodeId {
+        let worker = add_worker(state, "worker-1", 11, Utc::now()).await;
+        let phases =
+            vec![dummy_phase("ucloud-node", PackageDriver::HostDeb, true)];
+        upgrade_without(state, &worker, phases, now).await;
+        set_heartbeat(state, &worker, "0.2.2", now).await;
+        worker
+    }
+
+    #[tokio::test]
+    async fn recalled_version_is_not_installed_on_a_returning_worker() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        returned_worker(&state, now).await;
+
+        seed_catalog(&state, &["ucloud-node"], &[("ucloud-node", "0.3.0")])
+            .await;
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_none(), "0.3.0 was recalled");
+
+        seed_catalog(&state, &["k3s"], &[]).await;
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_none(), "source dropped it");
+
+        seed_catalog(&state, &["ucloud-node"], &[]).await;
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn held_package_is_not_upgraded_on_a_returning_worker() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        seed_catalog(&state, &["ucloud-node"], &[]).await;
+        returned_worker(&state, now).await;
+
+        let mut rec =
+            load_package_record(&state, "ucloud-node").await.unwrap();
+        rec.held = true;
+        save_package_record(&state, &rec).await.unwrap();
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_none());
+
+        rec.held = false;
+        save_package_record(&state, &rec).await.unwrap();
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn late_cleanup_never_removes_a_newer_transaction() {
+        let (state, ..) = seeded_ha_state().await;
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let old = running_tx("tx_old", vec![phase.clone()], Vec::new());
+        start_tx(&state, &old).await;
+        let (_, old_rev) = get_json_with_rev::<DistroTransaction>(
+            state.store(),
+            ACTIVE_DISTRO_TX_KEY,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Another controller already ended `tx_old`, and an admin moved on.
+        start_tx(&state, &running_tx("tx_new", vec![phase], Vec::new())).await;
+        assert!(!abort_tx(&state, old.clone(), old_rev).await.unwrap());
+        archive_and_clear_completed_tx(&state, &old).await.unwrap();
+
+        let active = active_tx(&state).await.expect("newer one survives");
+        assert_eq!(active.tx_id, "tx_new");
     }
 
     #[tokio::test]

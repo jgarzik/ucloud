@@ -434,8 +434,9 @@ minutes without a heartbeat:
 
 - **Offline workers** are skipped once every other node is done. `clu upgrade
   status` lists them. Each one upgrades by itself after it reconnects, to the
-  versions you approved for the rest of the cluster. Pausing maintenance
-  (`clu sudo clu maintenance pause`) holds this back.
+  versions you approved for the rest of the cluster. A paused maintenance
+  state, a package hold, a recalled version, or an expired package index holds
+  this back, and `clu upgrade status` says so.
 - **An offline controller** pauses the upgrade, because workers wait until every
   controller runs the new version. Bring it back and run `clu sudo clu upgrade
   retry`, or stop with `clu sudo clu upgrade abort`.

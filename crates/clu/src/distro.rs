@@ -525,11 +525,14 @@ pub async fn try_distro_tx_status(
         Err(err) if is_not_found_err(&err) => return Ok(false),
         Err(err) => return Err(err),
     };
-    if !resp.awaiting_catch_up.is_empty() {
-        println!(
-            "Offline, will upgrade on reconnecting: {}",
-            resp.awaiting_catch_up.join(", ")
-        );
+    for node in &resp.awaiting_catch_up {
+        match &node.blocked {
+            None => println!("{} upgrades when it reconnects.", node.hostname),
+            Some(why) => println!(
+                "{} missed an upgrade and is held back: {why}.",
+                node.hostname
+            ),
+        }
     }
     if let Some(tx) = &resp.active {
         print_transaction(tx, "Active");

@@ -4,7 +4,7 @@ pub mod tls;
 pub mod types;
 
 pub use distro::{
-    AddDistroSourceRequest, DistroArtifactUploadResponse,
+    AddDistroSourceRequest, AwaitingCatchUp, DistroArtifactUploadResponse,
     DistroPackageDetailResponse, DistroPackagesResponse, DistroPlanResponse,
     DistroSourceEntry, DistroSourcesResponse, DistroTransaction,
     DistroTransactionState, DistroTransactionStatusResponse,

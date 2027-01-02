@@ -303,9 +303,19 @@ pub struct DistroTransactionStatusResponse {
     /// Most recently completed or aborted transaction, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<DistroTransaction>,
-    /// Hostnames of offline workers that upgrade once they reconnect.
+    /// Workers that upgrade once they reconnect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub awaiting_catch_up: Vec<String>,
+    pub awaiting_catch_up: Vec<AwaitingCatchUp>,
+}
+
+/// Worker that missed an upgrade and has not caught up yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitingCatchUp {
+    /// Hostname shown to admins.
+    pub hostname: String,
+    /// Why it may not upgrade even after reconnecting, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 /// Host-scoped distro phase directive sent to `clud` on heartbeat responses.
