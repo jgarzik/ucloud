@@ -197,6 +197,24 @@ def start_keeper(cluster: LifecycleCluster) -> None:
     cluster.keeper_exec("echo precious > /data/file && sync")
 
 
+def host_storage_controllers_on_worker_1(cluster: LifecycleCluster) -> None:
+    """Puts the pods that are hardest to evict on the node that leaves.
+
+    Longhorn runs one of each, and while a volume is in use their disruption
+    budgets allow no eviction at all."""
+    others = "node1 worker-2"
+    cluster.kubectl(f"cordon {others}")
+    for app in ("csi-provisioner", "csi-attacher"):
+        cluster.kubectl(f"-n longhorn-system delete pod -l app={app}")
+        cluster.kubectl(
+            f"-n longhorn-system rollout status deploy/{app} --timeout=120s"
+        )
+    cluster.kubectl(f"uncordon {others}")
+    budgets = cluster.kubectl_json("-n longhorn-system get pdb")["items"]
+    names = {b["metadata"]["name"] for b in budgets}
+    assert {"csi-provisioner", "csi-attacher"} <= names, names
+
+
 def verify_local_volume_prevents_draining(cluster: LifecycleCluster) -> None:
     log("worker-1 leaves in two days, but holds a node-local volume")
     cluster.apply(LOCAL_VOLUME.replace("WORKER", "worker-1"))
@@ -223,6 +241,11 @@ def verify_work_moves_ahead_of_the_date(cluster: LifecycleCluster) -> None:
         "all volume copies to move",
         lambda: cluster.copies_on("worker-1") == 0,
         timeout=900,
+    )
+    wait_until(
+        "the cluster to report that the work has moved",
+        lambda: "its work has moved" in cluster.clu("status"),
+        timeout=300,
     )
     assert cluster.is_cordoned("worker-1")
     assert cluster.keeper_exec("cat /data/file") == "precious"
@@ -355,6 +378,7 @@ def main() -> int:
         )
 
         start_keeper(cluster)
+        host_storage_controllers_on_worker_1(cluster)
         verify_local_volume_prevents_draining(cluster)
         verify_work_moves_ahead_of_the_date(cluster)
         verify_cancelling_restores_the_node(cluster)
