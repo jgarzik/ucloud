@@ -78,9 +78,12 @@ async fn forget_removed_nodes(
 ) -> Result<(), String> {
     let args = ["-n", LONGHORN_NAMESPACE, "get", "nodes.longhorn.io"];
     let known = kubectl_list(kc_path, &args).await?;
-    for hostname in find_removed_nodes(&known, fleet) {
-        let patch = json!({ "spec": { "allowScheduling": false } });
-        patch_longhorn(kc_path, "nodes.longhorn.io", hostname, &patch).await?;
+    for (hostname, usage) in find_removed_nodes(&known, fleet) {
+        if usage == Usage::TakesVolumes {
+            let patch = json!({ "spec": { "allowScheduling": false } });
+            patch_longhorn(kc_path, "nodes.longhorn.io", hostname, &patch)
+                .await?;
+        }
         let delete = ["delete", "nodes.longhorn.io", hostname];
         match kubectl(kc_path, &delete, &["--wait=false"]).await {
             Ok(_) => info!(node = %hostname, "removed old node from Longhorn"),
@@ -92,12 +95,19 @@ async fn forget_removed_nodes(
     Ok(())
 }
 
+/// What Longhorn has on record for a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Usage {
+    TakesVolumes,
+    Disabled,
+}
+
 /// Names nodes that are gone from Kubernetes and from `fleet`, but that
 /// Longhorn still has on record.
 fn find_removed_nodes<'a>(
     known: &'a [Value],
     fleet: &[NodeRecord],
-) -> Vec<&'a str> {
+) -> Vec<(&'a str, Usage)> {
     let (revoked, members): (Vec<_>, Vec<_>) =
         fleet.iter().partition(|n| n.state == NodeState::Revoked);
     let names = |nodes: Vec<&NodeRecord>| -> BTreeSet<String> {
@@ -108,8 +118,16 @@ fn find_removed_nodes<'a>(
         .iter()
         .filter(|n| n["metadata"]["deletionTimestamp"].is_null())
         .filter(|n| is_gone(n))
-        .filter_map(|n| n["metadata"]["name"].as_str())
-        .filter(|name| revoked.contains(*name) && !members.contains(*name))
+        .filter_map(|n| {
+            let usage = match n["spec"]["allowScheduling"].as_bool() {
+                Some(false) => Usage::Disabled,
+                _ => Usage::TakesVolumes,
+            };
+            Some((n["metadata"]["name"].as_str()?, usage))
+        })
+        .filter(|(name, _)| {
+            revoked.contains(*name) && !members.contains(*name)
+        })
         .collect()
 }
 
@@ -188,11 +206,14 @@ mod tests {
             longhorn_node("worker-13", true, ""),
             longhorn_node("unknown", true, gone),
         ];
-        assert_eq!(find_removed_nodes(&known, &fleet), ["worker-11"]);
+        let first = find_removed_nodes(&known, &fleet);
+        assert_eq!(first, [("worker-11", Usage::TakesVolumes)]);
 
-        // Longhorn refuses while old copies remain, so this must try again.
+        // Longhorn refuses to delete a node while old copies remain, so this
+        // must try again. It also refuses to disable a node twice.
         let refused_before = [longhorn_node("worker-11", false, gone)];
-        assert_eq!(find_removed_nodes(&refused_before, &fleet), ["worker-11"]);
+        let again = find_removed_nodes(&refused_before, &fleet);
+        assert_eq!(again, [("worker-11", Usage::Disabled)]);
     }
 
     #[test]
