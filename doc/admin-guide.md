@@ -486,8 +486,10 @@ clu sudo clu node set-until sgp1 2027-02-28        # extended
 clu sudo clu node set-until sgp1 never             # kept
 ```
 
-Three days before the date, the worker takes no new work, its pods restart on
-other nodes, and Longhorn copies its volumes elsewhere. At 00:00 UTC on the date the worker is removed, so choose the last day of the rental or earlier. `clu status`
+Three days before the date, the worker takes no new work and Longhorn copies
+its volumes elsewhere. Once every volume has a copy on another node, its pods
+restart there. While a node-local volume remains, they keep running where they
+are. At 00:00 UTC on the date the worker is removed, so choose the last day of the rental or earlier. `clu status`
 announces the departure. If something cannot move, the worker stays until that
 is resolved, and `clu node absence` shows what it is. Pausing maintenance also
 holds a departure, but not its cancellation. A worker with a leaving date cannot

@@ -78,9 +78,9 @@ nice python3 tests/e2e/run_ingress_e2e.py
   worker powered off and Longhorn running. Proves the upgrade finishes without
   that worker, and that the worker upgrades itself after it reconnects.
 - `run_node_lifecycle_e2e.py`: moves pods and volume copies off a worker with a
-  leaving date, cancels and repeats the departure, and removes the worker. Then
-  removes a worker that looks silent for 31 days, but only once it no longer
-  holds the last copy of a volume.
+  leaving date, but not while it holds a node-local volume, cancels and repeats
+  the departure, and removes the worker. Then removes a worker that looks silent
+  for 31 days, but only once it no longer holds the last copy of a volume.
 - `run_hardware_quota_e2e.py`: proves real `lsblk -J` OS vs. unclaimed raw
   disk discovery (filtering read-only cloud-init ISOs), QEMU virtual VGA
   filtering, live `ucloud.io/*` `k3s` node labeling, and live `k3s`

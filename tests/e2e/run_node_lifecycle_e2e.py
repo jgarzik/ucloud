@@ -3,8 +3,9 @@
 
   1. Boots a controller and two workers with Longhorn, and starts a pod that
      writes to a replicated volume on `worker-1`.
-  2. Gives `worker-1` a leaving date two days ahead. Its pod and all volume
-     copies must move while the node stays in the cluster.
+  2. Gives `worker-1` a leaving date two days ahead. Nothing may be stopped
+     while a node-local volume is in use there. Once that is gone, the pod and
+     all volume copies must move while the node stays in the cluster.
   3. Cancels the departure. `worker-1` must take work again.
   4. Sets the date to today. `worker-1` must be removed, and its WireGuard
      peer with it, while the volume keeps its data.
@@ -41,6 +42,7 @@ kind: PersistentVolumeClaim
 metadata: {name: keeper, namespace: default}
 spec:
   accessModes: [ReadWriteOnce]
+  storageClassName: STORAGE_CLASS
   resources: {requests: {storage: 128Mi}}
 ---
 apiVersion: apps/v1
@@ -73,7 +75,7 @@ spec:
           volumeMounts: [{name: data, mountPath: /data}]
 """
 
-# A volume that exists on worker-2 only.
+# A volume that exists on one worker only.
 LOCAL_VOLUME = """
 apiVersion: v1
 kind: PersistentVolume
@@ -90,7 +92,7 @@ spec:
         - matchExpressions:
             - key: kubernetes.io/hostname
               operator: In
-              values: [worker-2]
+              values: [WORKER]
 """
 
 
@@ -165,7 +167,28 @@ def utc_date(days_ahead: int) -> str:
 
 
 def start_keeper(cluster: LifecycleCluster) -> None:
-    cluster.apply(KEEPER)
+    def replicated_class() -> str | None:
+        classes = cluster.kubectl_json("get storageclass")["items"]
+        for found in classes:
+            marks = found["metadata"].get("annotations", {})
+            is_default = marks.get(
+                "storageclass.kubernetes.io/is-default-class"
+            )
+            if (
+                is_default == "true"
+                and found["provisioner"] == "driver.longhorn.io"
+            ):
+                return str(found["metadata"]["name"])
+        return None
+
+    wait_until(
+        "a replicated default storage class",
+        lambda: replicated_class() is not None,
+        timeout=600,
+    )
+    name = replicated_class()
+    assert name is not None
+    cluster.apply(KEEPER.replace("STORAGE_CLASS", name))
     wait_until(
         "the keeper pod on worker-1",
         lambda: cluster.keeper_node() == "worker-1",
@@ -174,8 +197,22 @@ def start_keeper(cluster: LifecycleCluster) -> None:
     cluster.keeper_exec("echo precious > /data/file && sync")
 
 
+def verify_local_volume_prevents_draining(cluster: LifecycleCluster) -> None:
+    log("worker-1 leaves in two days, but holds a node-local volume")
+    cluster.apply(LOCAL_VOLUME.replace("WORKER", "worker-1"))
+    set_until(cluster, utc_date(2))
+    wait_until(
+        "the volume to hold up the move",
+        lambda: "only copy of 1 volume" in cluster.clu("node", "absence"),
+        timeout=300,
+    )
+    assert cluster.is_cordoned("worker-1")
+    assert cluster.keeper_node() == "worker-1", "pods must keep running"
+    cluster.kubectl("delete pv only-here")
+
+
 def verify_work_moves_ahead_of_the_date(cluster: LifecycleCluster) -> None:
-    log("worker-1 leaves in two days")
+    log("the volume is gone; now everything else can move")
     set_until(cluster, utc_date(2))
     wait_until(
         "the keeper pod to move",
@@ -247,12 +284,15 @@ def pretend_silent_for(
         record = cluster.etcd_values(key)[key]
         cluster.etcd_put(key, {**record, "last_seen": stamp})
     key = "/ucloud/node-absence/observation"
-    cluster.etcd_put(key, {**cluster.etcd_values(key)[key], "since": stamp})
+    observation = cluster.etcd_values(key)[key]
+    cluster.etcd_put(
+        key, {**observation, "since": stamp, "majority_since": stamp}
+    )
 
 
 def verify_removal_of_a_silent_worker(cluster: LifecycleCluster) -> None:
     log("powering off worker-2 while it holds the only copy of a volume")
-    cluster.apply(LOCAL_VOLUME)
+    cluster.apply(LOCAL_VOLUME.replace("WORKER", "worker-2"))
     cluster.kubectl("scale deploy/keeper --replicas=0")
     cluster.kubectl("wait --for=delete pod -l app=keeper --timeout=120s")
     cluster.vms["worker-2"].stop()
@@ -315,6 +355,7 @@ def main() -> int:
         )
 
         start_keeper(cluster)
+        verify_local_volume_prevents_draining(cluster)
         verify_work_moves_ahead_of_the_date(cluster)
         verify_cancelling_restores_the_node(cluster)
         verify_removal_on_the_date(cluster)

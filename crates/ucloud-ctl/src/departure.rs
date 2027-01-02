@@ -206,7 +206,7 @@ async fn reason_to_stay(
         if !departure.is_due(now) {
             return Ok(Some("it is offline".into()));
         }
-    } else if let Err(problem) = move_work_off(state, node).await {
+    } else if let Some(problem) = move_work_off(state, node, now).await? {
         return Ok(Some(problem));
     }
     let keep = reason_to_keep(state, node, now).await?;
@@ -265,14 +265,30 @@ async fn was_called_off(
     Ok(!departure.is_some_and(|d| d.is_close(now)))
 }
 
+/// Moves volumes first and pods second. A pod whose data exists only on this
+/// node could not start anywhere else, so it keeps running here meanwhile.
 async fn move_work_off(
     state: &AppState,
     node: &NodeRecord,
-) -> Result<(), String> {
-    let host = &node.hostname;
-    cordon_k8s_node(state.kubeconfig(), host).await?;
-    set_longhorn_eviction(state, host, LonghornEviction::On).await?;
-    drain_k8s_node(state.kubeconfig(), host, false, DRAIN_TIMEOUT_SECS).await
+    now: DateTime<Utc>,
+) -> Result<Option<String>, CtlError> {
+    if let Err(problem) = close(state, &node.hostname).await {
+        return Ok(Some(problem));
+    }
+    if let Some(why) = reason_to_keep(state, node, now).await? {
+        return Ok(Some(why.text));
+    }
+    let kubeconfig = state.kubeconfig();
+    let drained =
+        drain_k8s_node(kubeconfig, &node.hostname, false, DRAIN_TIMEOUT_SECS)
+            .await;
+    Ok(drained.err())
+}
+
+/// Stops new pods and volume copies, and starts moving existing copies away.
+async fn close(state: &AppState, hostname: &str) -> Result<(), String> {
+    cordon_k8s_node(state.kubeconfig(), hostname).await?;
+    set_longhorn_eviction(state, hostname, LonghornEviction::On).await
 }
 
 /// Drops nodes that new volumes must not rely on: lost ones and leaving ones.
