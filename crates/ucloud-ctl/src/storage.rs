@@ -1045,7 +1045,11 @@ pub(crate) async fn longhorn_manager_rollout_converged(
     let Ok(fleet) = state.load_merged_nodes().await else {
         return false;
     };
-    let offline_nodes = silent_node_ids(state, &fleet, Utc::now()).len();
+    let Some(offline_nodes) =
+        count_offline_k8s_nodes(state, &fleet, kc_path).await
+    else {
+        return false;
+    };
     let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -1071,6 +1075,61 @@ pub(crate) async fn longhorn_manager_rollout_converged(
         return false;
     };
     daemonset_rollout_converged(&val, offline_nodes)
+}
+
+/// Counts the nodes whose pods cannot become ready because the node is down.
+/// Returns `None` if Kubernetes does not answer.
+async fn count_offline_k8s_nodes(
+    state: &AppState,
+    fleet: &[NodeRecord],
+    kc_path: &Path,
+) -> Option<usize> {
+    let silent = silent_node_ids(state, fleet, Utc::now());
+    let silent_hosts: BTreeSet<&str> = fleet
+        .iter()
+        .filter(|n| is_enrolled_node(n) && silent.contains(&n.node_id))
+        .map(|n| n.hostname.as_str())
+        .collect();
+    if silent_hosts.is_empty() {
+        return Some(0);
+    }
+    let out = Command::new(kubectl_bin())
+        .env("KUBECONFIG", kc_path)
+        .args(["get", "nodes", "-o", "json", "--request-timeout=5s"])
+        .output()
+        .await
+        .ok()
+        .filter(|out| out.status.success())?;
+    let nodes: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    Some(count_unready_hosts(&nodes, &silent_hosts))
+}
+
+/// Counts `hosts` that a Kubernetes `NodeList` reports as not ready. A host
+/// missing from the list runs no pods, so it does not count.
+fn count_unready_hosts(
+    nodes: &serde_json::Value,
+    hosts: &BTreeSet<&str>,
+) -> usize {
+    let is_ready = |node: &serde_json::Value| {
+        node.pointer("/status/conditions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|c| c["type"] == "Ready" && c["status"] == "True")
+            })
+    };
+    nodes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| {
+            node.pointer("/metadata/name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| hosts.contains(name))
+        })
+        .filter(|node| !is_ready(node))
+        .count()
 }
 
 /// Checks a `DaemonSet` object for a finished rollout.
@@ -2794,6 +2853,26 @@ mod tests {
                 "numberReady": ready,
             },
         })
+    }
+
+    #[test]
+    fn only_silent_hosts_that_kubernetes_lost_count_as_offline() {
+        let node = |name: &str, ready: &str| {
+            serde_json::json!({
+                "metadata": { "name": name },
+                "status": {
+                    "conditions": [{ "type": "Ready", "status": ready }],
+                },
+            })
+        };
+        let nodes = serde_json::json!({ "items": [
+            node("down", "Unknown"),
+            node("only-clud-down", "True"),
+            node("heartbeating-but-unready", "False"),
+        ]});
+        let silent =
+            BTreeSet::from(["down", "only-clud-down", "never-joined"]);
+        assert_eq!(count_unready_hosts(&nodes, &silent), 1);
     }
 
     #[test]
