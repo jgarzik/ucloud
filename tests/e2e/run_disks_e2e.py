@@ -158,10 +158,19 @@ class DiskCluster(LifecycleCluster):
                 patch = (
                     '{"spec":{"disks":{"%s":{"allowScheduling":false}}}}' % key
                 )
-                self.kubectl(
-                    f"-n longhorn-system patch nodes.longhorn.io {WORKER} "
-                    f"--type=merge -p '{patch}'"
-                )
+                self.patch_longhorn_node(WORKER, patch)
+
+    def patch_longhorn_node(self, worker: str, patch: str) -> None:
+        """Longhorn refuses changes while it updates the status of disks."""
+
+        def accepted() -> bool:
+            self.kubectl(
+                f"-n longhorn-system patch nodes.longhorn.io {worker} "
+                f"--type=merge -p '{patch}'"
+            )
+            return True
+
+        wait_until(f"Longhorn to change {worker}", accepted, timeout=300)
 
     def diagnose(self) -> None:
         for command in (
@@ -199,9 +208,8 @@ def verify_volumes_land_on_them(cluster: DiskCluster) -> None:
     log("storing a volume without the main disk of worker-1")
     cluster.stop_using_main_disk()
     # Leaves worker-1 as the only place for the second copy.
-    cluster.kubectl(
-        f"-n longhorn-system patch nodes.longhorn.io {BYSTANDER} "
-        "--type=merge -p '{\"spec\":{\"allowScheduling\":false}}'"
+    cluster.patch_longhorn_node(
+        BYSTANDER, '{"spec":{"allowScheduling":false}}'
     )
     start_keeper(cluster)
     wait_until(
@@ -216,6 +224,11 @@ def verify_bystander(cluster: DiskCluster, before: str) -> None:
     log("checking that worker-2 kept its disks as they were")
     now = cluster.disk_state(BYSTANDER)
     assert now == before, f"before:\n{before}\nnow:\n{now}"
+    wait_until(
+        "Longhorn to use the main disk of worker-2",
+        lambda: bool(cluster.usable_disks(BYSTANDER)),
+        timeout=300,
+    )
     assert cluster.usable_disks(BYSTANDER) == {MAIN_PATH}
     shown = cluster.clu("node", "show", BYSTANDER)
     assert "/srv/data" not in shown.split("Storage pool space:")[1], shown
@@ -244,6 +257,7 @@ def verify_disks_added_later(cluster: DiskCluster) -> None:
 def verify_reboot(cluster: DiskCluster) -> None:
     log("rebooting worker-1")
     before = cluster.claimed()
+    assert len(before) == 3, before
     boot_id = "cat /proc/sys/kernel/random/boot_id"
     old_boot = cluster.ssh(WORKER, boot_id)
     cluster.ssh(WORKER, "sudo systemctl reboot", check=False)
@@ -252,15 +266,24 @@ def verify_reboot(cluster: DiskCluster) -> None:
         lambda: cluster.ssh(WORKER, boot_id) != old_boot,
         timeout=300,
     )
-    mounted = cluster.ssh(WORKER, "findmnt -rno TARGET -t ext4").split()
-    for path in before:
-        assert path.removesuffix("/ucloud-storage") in mounted, mounted
+    # The node does not wait for these disks when it boots.
+    folders = {path.removesuffix("/ucloud-storage") for path in before}
+    wait_until(
+        "the claimed disks to be mounted",
+        lambda: folders
+        <= set(cluster.ssh(WORKER, "findmnt -rno TARGET -t ext4").split()),
+        timeout=300,
+    )
     wait_until(
         "Longhorn to use all disks again",
         lambda: cluster.claimed() == before and cluster.volumes_are_healthy(),
         timeout=600,
     )
-    assert cluster.keeper_exec("cat /data/file") == "precious"
+    wait_until(
+        "the pod to read its file again",
+        lambda: cluster.keeper_exec("cat /data/file") == "precious",
+        timeout=300,
+    )
 
 
 def main() -> int:
