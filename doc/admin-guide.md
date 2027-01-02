@@ -481,14 +481,14 @@ A worker stays past its limit, and `clu status` says why, while:
 Give a worker that is already in the cluster an end date with `set-until`:
 
 ```bash
-clu sudo clu node set-until sgp1 2027-02-28        # set or change the date
-clu sudo clu node set-until sgp1 never             # keep the worker
+clu sudo clu node set-until rented-1 2027-02-28        # set or change the date
+clu sudo clu node set-until rented-1 never             # keep the worker
 ```
 
 For a new worker, pass the date when you add it:
 
 ```bash
-clu sudo clu node add sgp2 --ssh ubuntu@203.0.113.11 --until 2027-01-31
+clu sudo clu node add rented-2 --ssh ubuntu@203.0.113.11 --until 2027-01-31
 ```
 
 Three days before the date, the worker takes no new work and Longhorn copies
