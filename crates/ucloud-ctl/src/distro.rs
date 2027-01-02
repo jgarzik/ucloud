@@ -26,7 +26,7 @@ use ucloud_api::{
     DistroUpgradeRequest, OfflineArchiveBundle, PackageSummaryItem,
     SetDistroChannelRequest, SetPackageConfigRequest,
 };
-use ucloud_core::{authorize, Action, NodeRole, NodeState, Role};
+use ucloud_core::{authorize, Action, NodeRecord, NodeRole, NodeState, Role};
 use ucloud_distro::{
     combine_source_releases, compare_versions, default_official_source,
     merge_sources, solve_plan, verify_release_and_index, verify_release_only,
@@ -900,6 +900,20 @@ async fn collect_observed_host_versions(
         }
     }
     Ok(out)
+}
+
+/// Returns the version of host `package` that `node` last reported running.
+pub(crate) fn reported_host_version<'a>(
+    node: &'a NodeRecord,
+    package: &str,
+) -> Option<&'a str> {
+    let caps = &node.capabilities;
+    match package {
+        "ucloud-node" => caps.ucloud_version.as_deref(),
+        "ucloud-etcd" => caps.etcd_version.as_deref(),
+        "k3s" => caps.k3s_version.as_deref().map(normalize_k3s_version),
+        _ => None,
+    }
 }
 
 fn normalize_k3s_version(raw: &str) -> &str {

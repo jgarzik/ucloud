@@ -1,6 +1,7 @@
 //! Durable HA-CAS Cluster Distribution transaction engine and Kubernetes
 //! package drivers (`K8sManifestDriver`, `HelmChartDriver`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 
@@ -22,15 +23,15 @@ use ucloud_core::{
     authorize, Action, HaMode, NodeId, NodeRecord, NodeRole, NodeState, Role,
 };
 use ucloud_distro::{
-    solve_plan, DrainPolicy, PackageDriver, PhasedPolicy, PlannedPhase,
-    SolveMode, TargetScope,
+    compare_versions, solve_plan, DrainPolicy, PackageDriver, PhasedPolicy,
+    PlannedPhase, SolveMode, TargetScope,
 };
 use uuid::Uuid;
 
 use crate::distro::{
     deep_merge_json, ensure_cached_artifact, gc_distro_cache,
     hydrate_cluster_package_state, load_active_catalog, load_package_record,
-    save_package_record,
+    reported_host_version, save_package_record,
 };
 use crate::k8s::{
     apply_cert_manager_org_ca, cordon_k8s_node, drain_k8s_node,
@@ -1383,6 +1384,24 @@ async fn prewarm_phase_artifacts(
     Ok(())
 }
 
+/// Nodes already running the target version have nothing to do, so a repeated
+/// upgrade never reinstalls packages on, or drains, a healthy node.
+fn initial_node_phase(
+    node: &NodeRecord,
+    phase: &PlannedPhase,
+) -> NodeUpgradePhase {
+    let up_to_date = reported_host_version(node, &phase.package)
+        .zip(phase.to_version.as_deref())
+        .is_some_and(|(running, target)| {
+            compare_versions(running, target) != Ordering::Less
+        });
+    if up_to_date {
+        NodeUpgradePhase::Completed
+    } else {
+        NodeUpgradePhase::Pending
+    }
+}
+
 async fn build_phase_nodes(
     state: &AppState,
     phase: &PlannedPhase,
@@ -1432,10 +1451,10 @@ async fn build_phase_nodes(
         .chain(local_ctrl)
         .chain(workers)
         .map(|n| NodeUpgradeProgress {
+            phase: initial_node_phase(&n, phase),
             node_id: n.node_id,
             hostname: n.hostname,
             role: n.role,
-            phase: NodeUpgradePhase::Pending,
             started_at: None,
             finished_at: None,
             error: None,
@@ -1887,6 +1906,25 @@ mod tests {
             .map(|n| n.hostname.as_str())
             .collect();
         assert_eq!(skipped, ["worker-2"]);
+    }
+
+    #[tokio::test]
+    async fn nodes_already_at_the_target_version_are_left_alone() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now();
+        let done = add_worker(&state, "worker-1", 11, now).await;
+        let behind = add_worker(&state, "worker-2", 12, now).await;
+        set_heartbeat(&state, &done, "0.3.0", now).await;
+
+        // Targets 0.3.0.
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let nodes = build_phase_nodes(&state, &phase).await.unwrap();
+
+        let phase_of = |id: &NodeId| {
+            nodes.iter().find(|n| &n.node_id == id).unwrap().phase
+        };
+        assert_eq!(phase_of(&done), NodeUpgradePhase::Completed);
+        assert_eq!(phase_of(&behind), NodeUpgradePhase::Pending);
     }
 
     #[tokio::test]
