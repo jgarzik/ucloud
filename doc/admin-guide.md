@@ -441,6 +441,10 @@ minutes without a heartbeat:
   controller runs the new version. Bring it back and run `clu sudo clu upgrade
   retry`, or stop with `clu sudo clu upgrade abort`.
 
+A worker can be away for so long that the package index no longer has every
+step from its version. The rest of the cluster upgrades without it. If it comes
+back, revoke it and add it again.
+
 A returning worker gets one automatic attempt. If that fails, `clu upgrade
 status` shows the reason and the cluster carries on without waiting. Run `clu
 sudo clu upgrade` to try again.

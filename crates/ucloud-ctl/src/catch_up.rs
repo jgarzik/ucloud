@@ -15,10 +15,14 @@ use ucloud_api::{
     DistroTransactionState,
 };
 use ucloud_core::{NodeId, NodeRecord, NodeState, NodeStatusRecord};
-use ucloud_distro::{PackageSpec, PlannedPhase, TargetScope};
+use ucloud_distro::{
+    parse_major_minor, PackageSpec, PlannedPhase, StepPolicy, TargetScope,
+};
 use uuid::Uuid;
 
-use crate::distro::{load_active_catalog, load_package_record};
+use crate::distro::{
+    load_active_catalog, load_package_record, reported_host_version,
+};
 use crate::distro_tx::{
     phase_nodes_for_tx, spawn_background_prewarm, ACTIVE_DISTRO_TX_KEY,
 };
@@ -57,10 +61,19 @@ async fn list_catch_ups(
 pub(crate) async fn awaiting_catch_up(
     state: &AppState,
 ) -> Result<Vec<AwaitingCatchUp>, CtlError> {
+    let records = list_catch_ups(state).await?;
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fleet = state.load_merged_nodes().await?;
     let mut waiting = Vec::new();
-    for rec in list_catch_ups(state).await? {
+    for rec in records {
+        let Some(node) = fleet.iter().find(|n| n.node_id == rec.node_id)
+        else {
+            continue;
+        };
         waiting.push(AwaitingCatchUp {
-            blocked: reason_to_hold_back(state, &rec).await?,
+            blocked: reason_to_hold_back(state, &rec, node).await?,
             hostname: rec.hostname,
         });
     }
@@ -77,6 +90,7 @@ pub(crate) async fn awaiting_catch_up(
 async fn reason_to_hold_back(
     state: &AppState,
     rec: &CatchUpRecord,
+    node: &NodeRecord,
 ) -> Result<Option<String>, CtlError> {
     if load_maintenance_state(state).await?.paused {
         return Ok(Some("maintenance is paused".into()));
@@ -104,13 +118,48 @@ async fn reason_to_hold_back(
         if recalled {
             return Ok(Some(format!("`{name}` {version} was recalled")));
         }
-        if !packages.get(name).is_some_and(|p| offers(&p.spec, phase)) {
+        let Some(package) = packages
+            .get(name)
+            .map(|p| &p.spec)
+            .filter(|spec| offers(spec, phase))
+        else {
             return Ok(Some(format!(
                 "`{name}` {version} is no longer in the package index"
+            )));
+        };
+        let running = reported_host_version(node, name);
+        if running.is_some_and(|v| skips_a_step(package, v, &rec.phases)) {
+            return Ok(Some(format!(
+                "its `{name}` is too old to upgrade to {version}; revoke the \
+                 node and add it again"
             )));
         }
     }
     Ok(None)
+}
+
+/// Checks whether `phases` would take `package` from `running` past a minor
+/// version that it has to go through.
+fn skips_a_step(
+    package: &PackageSpec,
+    running: &str,
+    phases: &[PlannedPhase],
+) -> bool {
+    if package.step_policy != StepPolicy::MinorByMinor {
+        return false;
+    }
+    let steps = phases
+        .iter()
+        .filter(|p| p.package == package.name)
+        .filter_map(|p| p.to_version.as_deref());
+    let versions: Vec<(u32, u32)> = std::iter::once(running)
+        .chain(steps)
+        .filter_map(parse_major_minor)
+        .collect();
+    versions.windows(2).any(|pair| {
+        let ((major, minor), next) = (pair[0], pair[1]);
+        next > (major, minor + 1)
+    })
 }
 
 /// Checks that a package still offers the exact files that `phase` installs,
@@ -259,7 +308,7 @@ pub(crate) async fn start_next_catch_up(
             continue;
         };
         if is_back(state, node, now).await?
-            && reason_to_hold_back(state, rec).await?.is_none()
+            && reason_to_hold_back(state, rec, node).await?.is_none()
         {
             return start_catch_up(state, rec, now).await;
         }

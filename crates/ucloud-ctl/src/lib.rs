@@ -8,6 +8,7 @@ mod isolation;
 pub mod k8s;
 mod liveness;
 pub mod maintenance;
+mod planning;
 mod private_dns;
 pub mod promote;
 pub mod server;

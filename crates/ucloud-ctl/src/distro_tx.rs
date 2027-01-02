@@ -23,8 +23,8 @@ use ucloud_core::{
     authorize, Action, HaMode, NodeId, NodeRecord, NodeRole, NodeState, Role,
 };
 use ucloud_distro::{
-    compare_versions, solve_plan, DrainPolicy, PackageDriver, PhasedPolicy,
-    PlannedPhase, SolveMode, TargetScope,
+    compare_versions, DrainPolicy, PackageDriver, PhasedPolicy, PlannedPhase,
+    SolveMode, TargetScope,
 };
 use uuid::Uuid;
 
@@ -34,8 +34,8 @@ use crate::catch_up::{
 };
 use crate::distro::{
     deep_merge_json, ensure_cached_artifact, gc_distro_cache,
-    hydrate_cluster_package_state, load_active_catalog, load_package_record,
-    reported_host_version, save_package_record,
+    load_active_catalog, load_package_record, reported_host_version,
+    save_package_record,
 };
 use crate::k8s::{
     apply_cert_manager_org_ca, cordon_k8s_node, drain_k8s_node,
@@ -43,6 +43,7 @@ use crate::k8s::{
 };
 use crate::liveness::silent_node_ids;
 use crate::maintenance::list_reboot_locks;
+use crate::planning::{plan_for_fleet, PlanRequest};
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -156,14 +157,19 @@ pub async fn create_distro_transaction(
             release.valid_until.to_rfc3339()
         )));
     }
-    let pkg_state = hydrate_cluster_package_state(state).await?;
     let phased = if force_phased {
         PhasedPolicy::ForceOptIn
     } else {
         PhasedPolicy::Enforce
     };
-    let plan = solve_plan(&release, &merged, &pkg_state, &mode, phased)
-        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    let request = PlanRequest {
+        release: &release,
+        packages: &merged,
+        mode: &mode,
+        phased,
+        just_finished: None,
+    };
+    let plan = plan_for_fleet(state, &request).await?;
 
     if plan.deferred_by_phased_rollout {
         return Err(CtlError::Conflict(format!(
@@ -1432,23 +1438,6 @@ async fn resolve_post_self_upgrade_phases(
             release.valid_until.to_rfc3339()
         ));
     }
-    let mut pkg_state =
-        hydrate_cluster_package_state(state).await.map_err(|e| {
-            format!("hydrating package state after self-upgrade: {e}")
-        })?;
-    if let Some(ver) = &finished_phase.to_version {
-        pkg_state
-            .unknown_host_packages
-            .remove(&finished_phase.package);
-        pkg_state.installed.insert(
-            finished_phase.package.clone(),
-            ucloud_distro::InstalledPackageInfo {
-                version: ver.clone(),
-                held: false,
-                source_name: None,
-            },
-        );
-    }
     let mode = tx.solve_mode.clone().unwrap_or(if tx.include_os {
         SolveMode::UpgradeIncludeOs
     } else {
@@ -1459,10 +1448,16 @@ async fn resolve_post_self_upgrade_phases(
     } else {
         PhasedPolicy::Enforce
     };
-    let next_plan = solve_plan(&release, &merged, &pkg_state, &mode, phased)
-        .map_err(|e| {
-        format!("re-solving graph after self-upgrade: {e}")
-    })?;
+    let request = PlanRequest {
+        release: &release,
+        packages: &merged,
+        mode: &mode,
+        phased,
+        just_finished: Some(finished_phase),
+    };
+    let next_plan = plan_for_fleet(state, &request)
+        .await
+        .map_err(|e| format!("re-solving graph after self-upgrade: {e}"))?;
     if next_plan.requires_self_upgrade_first {
         return Err("self-upgrade loop detected: ucloud-node still below \
              min_ucloud_version after Phase 0"
@@ -1613,7 +1608,8 @@ async fn build_phase_nodes(
         if effective_node_state(&n, now, local_id) == NodeState::Revoked {
             continue;
         }
-        if reboot_only && !n.reboot_required {
+        let never_joined = n.wireguard_pubkey.is_empty();
+        if never_joined || (reboot_only && !n.reboot_required) {
             continue;
         }
         match n.role {
@@ -2760,6 +2756,142 @@ mod tests {
         let after: NodeRecord =
             get_json(state.store(), &node_key).await.unwrap().unwrap();
         assert_eq!(after.state, NodeState::Revoked);
+    }
+
+    async fn report_k3s(
+        state: &AppState,
+        node_id: &NodeId,
+        k3s_version: &str,
+        last_seen: DateTime<Utc>,
+    ) {
+        let status = NodeStatusRecord {
+            node_id: node_id.clone(),
+            capabilities: NodeCapabilities {
+                ucloud_version: Some("0.2.2".into()),
+                etcd_version: Some("v3.5.37".into()),
+                k3s_version: Some(k3s_version.into()),
+                ..Default::default()
+            },
+            k3s_ready: true,
+            last_seen,
+            boot_id: Some("boot".into()),
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+        };
+        let key = format!("/ucloud/node-status/{node_id}");
+        put_json(state.store(), &key, &status).await.unwrap();
+    }
+
+    /// Every controller runs k3s 1.38 and the index offers only 1.39, so a
+    /// node on anything older has no path to it.
+    async fn cluster_one_step_behind() -> AppState {
+        let (state, node0, ctrl2, ctrl3) = seeded_ha_state().await;
+        for node in [&node0, &ctrl2, &ctrl3] {
+            report_k3s(&state, &node.node_id, "v1.38.1+k3s1", Utc::now())
+                .await;
+        }
+
+        seed_catalog(&state, &["k3s"], &[]).await;
+        let key = "/ucloud/distro/cached-archives/official";
+        let mut cached: crate::distro::CachedSourceArchive =
+            get_json(state.store(), key).await.unwrap().unwrap();
+        let k3s = &mut cached.index.packages[0];
+        k3s.version = "v1.39.0+k3s1".into();
+        k3s.step_policy = ucloud_distro::StepPolicy::MinorByMinor;
+        k3s.catalog = vec![ucloud_distro::PackageReleaseEntry {
+            version: k3s.version.clone(),
+            pre_depends: Vec::new(),
+            depends: Vec::new(),
+            artifacts: BTreeMap::new(),
+        }];
+        put_json(state.store(), key, &cached).await.unwrap();
+        state
+    }
+
+    async fn upgrade_all(
+        state: &AppState,
+    ) -> Result<DistroTransaction, CtlError> {
+        let mode = SolveMode::UpgradeAll;
+        create_distro_transaction(state, "alice", mode, false, true, None)
+            .await
+    }
+
+    fn k3s_steps(tx: &DistroTransaction) -> Vec<(&str, &str)> {
+        tx.phases
+            .iter()
+            .map(|p| {
+                let from = p.from_version.as_deref().unwrap();
+                (from, p.to_version.as_deref().unwrap())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn absent_worker_with_no_upgrade_path_does_not_block_the_plan() {
+        let state = cluster_one_step_behind().await;
+        let weeks_ago = Utc::now() - chrono::Duration::days(20);
+        let worker = add_worker(&state, "worker-1", 11, weeks_ago).await;
+        report_k3s(&state, &worker, "v1.36.2+k3s1", weeks_ago).await;
+
+        let tx = upgrade_all(&state).await.expect("plan without worker-1");
+        assert_eq!(k3s_steps(&tx), [("v1.38.1+k3s1", "v1.39.0+k3s1")]);
+    }
+
+    #[tokio::test]
+    async fn worker_that_never_joined_does_not_block_the_plan() {
+        let state = cluster_one_step_behind().await;
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+        let status_key = format!("/ucloud/node-status/{worker}");
+        state.store().delete(&status_key).await.unwrap();
+        let key = format!("/ucloud/nodes/{worker}");
+        let mut rec: NodeRecord =
+            get_json(state.store(), &key).await.unwrap().unwrap();
+        rec.state = NodeState::Pending;
+        rec.wireguard_pubkey = String::new();
+        put_json(state.store(), &key, &rec).await.unwrap();
+
+        let tx = upgrade_all(&state).await.expect("plan without worker-1");
+        assert_eq!(k3s_steps(&tx), [("v1.38.1+k3s1", "v1.39.0+k3s1")]);
+    }
+
+    #[tokio::test]
+    async fn returning_worker_never_skips_a_step() {
+        let state = cluster_one_step_behind().await;
+        let now = Utc::now();
+        let worker = add_worker(&state, "worker-1", 11, now).await;
+        report_k3s(&state, &worker, "v1.36.2+k3s1", now).await;
+
+        let mut missed = dummy_phase("k3s", PackageDriver::HostBinary, true);
+        missed.from_version = Some("v1.38.1+k3s1".into());
+        missed.to_version = Some("v1.39.0+k3s1".into());
+        let mut tx = running_tx("tx_first", vec![missed], Vec::new());
+        tx.skipped_nodes.push(SkippedNode {
+            node_id: worker.clone(),
+            hostname: "worker-1".into(),
+            from_phase_index: 0,
+        });
+        record_catch_ups(&state, &tx).await.unwrap();
+
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_none(), "1.37 is missing");
+        let waiting = awaiting_catch_up(&state).await.unwrap();
+        let blocked = waiting[0].blocked.as_deref().expect("a reason");
+        assert!(blocked.contains("too old"), "unexpected: {blocked}");
+
+        report_k3s(&state, &worker, "v1.38.1+k3s1", now).await;
+        tick_until_settled(&state, now).await;
+        assert!(active_tx(&state).await.is_some(), "one step is fine");
+    }
+
+    #[tokio::test]
+    async fn present_worker_never_skips_a_step() {
+        let state = cluster_one_step_behind().await;
+        let now = Utc::now();
+        let worker = add_worker(&state, "worker-1", 11, now).await;
+        report_k3s(&state, &worker, "v1.36.2+k3s1", now).await;
+
+        let err = upgrade_all(&state).await.expect_err("1.37 is missing");
+        assert!(err.to_string().contains("1.37"), "unexpected: {err}");
     }
 
     #[tokio::test]

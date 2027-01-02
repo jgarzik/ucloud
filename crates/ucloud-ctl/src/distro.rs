@@ -29,8 +29,8 @@ use ucloud_api::{
 use ucloud_core::{authorize, Action, NodeRecord, NodeRole, NodeState, Role};
 use ucloud_distro::{
     combine_source_releases, compare_versions, default_official_source,
-    merge_sources, solve_plan, verify_release_and_index, verify_release_only,
-    ArtifactRef, Channel, ClusterPackageState, DistroRelease, DistroSource,
+    merge_sources, verify_release_and_index, verify_release_only, ArtifactRef,
+    Channel, ClusterPackageState, DistroRelease, DistroSource,
     DistroSourceState, InstalledPackageInfo, MergedPackageEntry, PackageIndex,
     PhasedPolicy, ReleaseSignature, SigstoreBundle, SolveMode, TrustPolicy,
     VerifyOptions,
@@ -43,6 +43,7 @@ use crate::distro_tx::{
     retry_distro_transaction,
 };
 use crate::k8s::probe_cert_manager_version;
+use crate::planning::{plan_for_fleet, PlanRequest};
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -764,6 +765,15 @@ pub async fn gc_distro_cache(
 pub async fn hydrate_cluster_package_state(
     state: &AppState,
 ) -> Result<ClusterPackageState, CtlError> {
+    let nodes = state.load_merged_nodes().await?;
+    package_state_of(state, &nodes).await
+}
+
+/// Like [`hydrate_cluster_package_state`], counting only `nodes`.
+pub(crate) async fn package_state_of(
+    state: &AppState,
+    nodes: &[NodeRecord],
+) -> Result<ClusterPackageState, CtlError> {
     let mut installed: BTreeMap<String, InstalledPackageInfo> =
         BTreeMap::new();
 
@@ -787,7 +797,7 @@ pub async fn hydrate_cluster_package_state(
         }
     }
 
-    let observed = collect_observed_host_versions(state).await?;
+    let observed = collect_observed_host_versions(state, nodes);
     let hold_map: BTreeMap<String, (bool, Option<String>)> = persisted
         .into_iter()
         .map(|r| (r.name, (r.held, r.source_name)))
@@ -856,16 +866,19 @@ struct ObservedHostVersions {
     reboot_required_nodes: Vec<String>,
 }
 
-async fn collect_observed_host_versions(
+fn collect_observed_host_versions(
     state: &AppState,
-) -> Result<ObservedHostVersions, CtlError> {
-    let nodes = state.load_merged_nodes().await?;
+    nodes: &[NodeRecord],
+) -> ObservedHostVersions {
     let local_id = state.local_node_id();
     let now = Utc::now();
     let mut out = ObservedHostVersions::default();
 
-    for node in &nodes {
-        if effective_node_state(node, now, local_id) == NodeState::Revoked {
+    for node in nodes {
+        // A node that was added but never joined has nothing installed.
+        if effective_node_state(node, now, local_id) == NodeState::Revoked
+            || node.wireguard_pubkey.is_empty()
+        {
             continue;
         }
         if node.reboot_required {
@@ -899,7 +912,7 @@ async fn collect_observed_host_versions(
             update_min_version(&mut out.min_os, &ubuntu_ver);
         }
     }
-    Ok(out)
+    out
 }
 
 /// Returns the version of host `package` that `node` last reported running.
@@ -1399,7 +1412,6 @@ async fn get_distro_plan(
                 .into(),
         )
     })?;
-    let pkg_state = hydrate_cluster_package_state(&state).await?;
     let mode = if query.include_os {
         SolveMode::UpgradeIncludeOs
     } else {
@@ -1410,8 +1422,14 @@ async fn get_distro_plan(
     } else {
         PhasedPolicy::Enforce
     };
-    let plan = solve_plan(&release, &merged, &pkg_state, &mode, phased)
-        .map_err(|e| CtlError::BadRequest(e.to_string()))?;
+    let request = PlanRequest {
+        release: &release,
+        packages: &merged,
+        mode: &mode,
+        phased,
+        just_finished: None,
+    };
+    let plan = plan_for_fleet(&state, &request).await?;
 
     Ok(Json(DistroPlanResponse {
         release: Some(release),
