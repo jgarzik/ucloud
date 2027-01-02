@@ -41,6 +41,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from run_upgrade_e2e import pull_image
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = Path(
     os.environ.get("UCLOUD_E2E_CACHE", str(REPO_ROOT / ".e2e-cache"))
@@ -139,7 +141,7 @@ def ensure_longhorn_image_cache() -> Path | None:
 
     log("caching Longhorn v1.13.1 container images on host via docker")
     for img in LONGHORN_E2E_IMAGES:
-        run_cmd(["docker", "pull", "--platform", "linux/amd64", img])
+        pull_image(img)
     tmp = CACHE_DIR / f"{LONGHORN_CACHE_TAR}.part"
     run_cmd(["docker", "save", "-o", str(tmp), *LONGHORN_E2E_IMAGES])
     tmp.replace(tar_path)

@@ -127,6 +127,17 @@ def ensure_base_image() -> Path:
     return img
 
 
+def pull_image(image: str) -> None:
+    """The registry sometimes refuses a few of many parallel downloads."""
+    for pause in (10, 30, 60, 0):
+        argv = ["docker", "pull", "--platform", "linux/amd64", image]
+        pulled = run_cmd(argv, check=pause == 0)
+        if pulled.returncode == 0:
+            return
+        log(f"pulling {image} failed; trying again in {pause} s")
+        time.sleep(pause)
+
+
 def ensure_longhorn_image_cache() -> Path | None:
     """Pre-caches Longhorn images on the host via `docker` so 3 QEMU VMs do
     not contend over slow slirp NAT while pulling images during drain tests."""
@@ -141,7 +152,7 @@ def ensure_longhorn_image_cache() -> Path | None:
 
     log("caching Longhorn v1.13.1 container images on host via docker")
     for img in LONGHORN_E2E_IMAGES:
-        run_cmd(["docker", "pull", "--platform", "linux/amd64", img])
+        pull_image(img)
     tmp = CACHE_DIR / f"{LONGHORN_CACHE_TAR}.part"
     run_cmd(["docker", "save", "-o", str(tmp), *LONGHORN_E2E_IMAGES])
     tmp.replace(tar_path)
@@ -161,7 +172,7 @@ def ensure_traefik_image_cache() -> Path | None:
         return None
 
     log(f"caching {TRAEFIK_E2E_IMAGE} on host via docker")
-    run_cmd(["docker", "pull", "--platform", "linux/amd64", TRAEFIK_E2E_IMAGE])
+    pull_image(TRAEFIK_E2E_IMAGE)
     tmp = CACHE_DIR / f"{TRAEFIK_CACHE_TAR}.part"
     run_cmd(["docker", "save", "-o", str(tmp), TRAEFIK_E2E_IMAGE])
     tmp.replace(tar_path)
