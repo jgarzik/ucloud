@@ -495,8 +495,8 @@ def main() -> int:
 
     try:
         log("building workspace binaries with nice cargo build")
-        run_cmd(["nice", "cargo", "build", "--workspace"], cwd=REPO_ROOT)
-        bin_dir = REPO_ROOT / "target" / "debug"
+        run_cmd(["nice", "cargo", "build", "--release", "--workspace"], cwd=REPO_ROOT)
+        bin_dir = REPO_ROOT / "target" / "release"
         base_img = ensure_base_image()
 
         key_path = work / "e2e_ed25519"
