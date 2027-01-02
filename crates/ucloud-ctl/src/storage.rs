@@ -595,8 +595,9 @@ pub fn effective_replicas_for_pool(
     target.min(ready_u8).max(1)
 }
 
-/// Aggregates honest filesystem capacity for one pool across matching nodes,
-/// accounting for heterogeneous node sizes under anti-affinity placement.
+/// Aggregates honest filesystem capacity for one pool across matching nodes
+/// that are up, accounting for heterogeneous node sizes under anti-affinity
+/// placement.
 #[must_use]
 pub fn compute_pool_status(
     pool: &StoragePoolRecord,
@@ -606,16 +607,17 @@ pub fn compute_pool_status(
     let matched: Vec<&NodeRecord> =
         nodes.iter().filter(|n| pool.matches_node(n)).collect();
     let eligible_nodes = matched.len();
-    let ready_nodes = matched
-        .iter()
+    let ready: Vec<&NodeRecord> = matched
+        .into_iter()
         .filter(|n| n.state == NodeState::Ready)
-        .count();
+        .collect();
+    let ready_nodes = ready.len();
     let effective_replicas = effective_replicas_for_pool(pool, ready_nodes);
 
     let mut raw_capacity_bytes = 0u64;
-    let mut per_node_cap = Vec::with_capacity(matched.len());
-    let mut per_node_avail = Vec::with_capacity(matched.len());
-    for node in &matched {
+    let mut per_node_cap = Vec::with_capacity(ready_nodes);
+    let mut per_node_avail = Vec::with_capacity(ready_nodes);
+    for node in &ready {
         let (cap, avail) = if let Some(fs) = &node.capabilities.root_fs {
             (fs.pool_capacity_bytes(), fs.pool_available_bytes())
         } else {
@@ -3330,6 +3332,19 @@ mod tests {
         assert_eq!(st.used_bytes, 10 * GIB);
         assert!(st.available_bytes <= st.usable_capacity_bytes);
         assert!(st.used_bytes <= st.usable_capacity_bytes);
+
+        // The space of an offline node cannot be used.
+        let mut offline = make_node("east-2", true);
+        offline.state = NodeState::Offline;
+        let reduced = compute_pool_status(
+            &pool,
+            &[make_node("east-1", true), offline],
+            &[],
+        );
+        assert_eq!((reduced.ready_nodes, reduced.eligible_nodes), (1, 2));
+        assert_eq!(reduced.raw_capacity_bytes, 85 * GIB);
+        assert_eq!(reduced.usable_capacity_bytes, 85 * GIB);
+        assert_eq!(reduced.available_bytes, 75 * GIB);
 
         // N-1 fallback (root_fs == None) must populate available_bytes too.
         let fb =
