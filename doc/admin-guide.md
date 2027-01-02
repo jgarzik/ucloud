@@ -16,6 +16,21 @@ schema, firewall port matrix, CLI summary, and host troubleshooting commands.
   overwrite, reformat, or delete any file, package, user account, service,
   or disk not mandated by the base OS or installed Ulti-cloud services;
   nothing under `/home`, `/root`, `/opt`, or `/tmp` is preserved.
+- **Storage set up before the node joins:** Partition disks and set up RAID
+  while you install the OS. Ulti-cloud uses the filesystems it finds and never
+  changes the layout. Volumes live in `/var/lib/ucloud/storage`. Ideally, mount
+  a filesystem of its own there, so that data and OS cannot fill each other up:
+
+  | Mount point | Suggested layout |
+  |---|---|
+  | `/` | 100 GiB or more, mirrored on two disks |
+  | `/var/lib/ucloud/storage` | The remaining space |
+
+  Without that mount, volumes share the root filesystem, which is fine for
+  servers with two disks. Check the RAID level that your provider's installer
+  picks: some mirror everything on all disks, so that six disks hold no more
+  than one. `clu node show <node>` lists the disks and the space that volumes
+  can use.
 - `clu` on your admin workstation (no Ansible installation required; Stage 2
   playbooks are embedded in `clu` and run locally on each server).
 - Prebuilt `ucloud-node` `.deb` (`--deb`) or `clud` and `ucloud-ctl`
