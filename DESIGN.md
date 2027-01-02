@@ -232,7 +232,10 @@ authoritative governance records from high-frequency telemetry:
 - `/ucloud/nodes/{id}` vs. `/ucloud/node-status/{id}`: authoritative node
   records split from mutable 5-second heartbeat telemetry so heartbeats never
   race with control-plane revocations or reboot flags.
-- `/ucloud/wg-devices/{id}`, `/ucloud/wg-ips/{ip}`, `/ucloud/psks/{a}:{b}`:
+- `/ucloud/node-absence/*`, `/ucloud/node-until/{id}`,
+  `/ucloud/node-teardown/{id}`: limits for silent nodes, planned departures,
+  and removals that are not finished.
+- `/ucloud/wg-devices/{id}`, `/ucloud/wg-ips/{ip}`, `/ucloud/psks/{a}/{b}`:
   workstation peers, IP reservations, and ML-KEM-1024 preshared keys.
 - `/ucloud/elevation-auth/{user}`, `/ucloud/elevation-leases/{id}`: step-up
   verifiers, lockout counters, and active elevation leases.

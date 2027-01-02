@@ -92,7 +92,7 @@ works for `storage volumes`; `clu storage df` aliases `clu df`.
 | Setup & contexts | `clu init`, `clu bootstrap`, `clu enroll`, `clu context list\|show\|use\|delete` |
 | Cluster & status | `clu status` (`clu cluster status`), `clu whoami`, `clu cluster enable-ha\|upgrade\|seal\|unseal` |
 | Elevation (`ZSP`) | `clu sudo [cmd]`, `clu sudo -v\|-k\|-s`, `clu sudo enroll\|status\|drop` |
-| Inventory | `clu node list\|show\|add\|set-site\|promote\|reboot\|revoke`, `clu user list\|show\|quota\|add\|invite\|revoke` |
+| Inventory | `clu node list\|show\|add\|set-site\|set-until\|absence\|promote\|reboot\|revoke`, `clu user list\|show\|quota\|add\|invite\|revoke` |
 | Storage | `clu df [--nodes\|--volumes\|--site]`, `clu storage pool list\|show\|create\|update\|set-default\|delete`, `clu storage volumes` |
 | Networking & k8s | `clu wg up\|down\|status\|config\|list\|revoke`, `clu kubeconfig` |
 | Certificates | `clu cert issue\|renew\|list\|revoke` |
