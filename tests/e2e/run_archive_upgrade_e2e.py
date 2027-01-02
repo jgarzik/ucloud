@@ -117,6 +117,8 @@ def wait_until(
 class Cluster:
     """Three VMs and the admin workstation that manages them."""
 
+    preseed = PRESEED
+
     def __init__(self, work: Path, bin_dir: Path) -> None:
         self.work = work
         self.bin_dir = bin_dir
@@ -156,7 +158,7 @@ class Cluster:
             ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(self.key), "-q"]
         )
         preseed = self.work / "preseed.toml"
-        preseed.write_text(PRESEED, encoding="utf-8")
+        preseed.write_text(self.preseed, encoding="utf-8")
         init_out = self.work / "init-out"
         run_clu(
             self.bin_dir,

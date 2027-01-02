@@ -51,7 +51,8 @@ RECOVERY_PASS = "e2e-reboot-passphrase"
 
 
 def log(msg: str) -> None:
-    print(f"[e2e-reboot] {msg}", flush=True)
+    now = time.strftime("%H:%M:%S")
+    print(f"{now} [e2e-reboot] {msg}", flush=True)
 
 
 def find_free_port() -> int:

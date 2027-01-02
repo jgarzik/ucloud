@@ -93,3 +93,8 @@ ucloud-manifest = { path = "crates/ucloud-manifest" }
 ucloud-bundle = { path = "crates/ucloud-bundle" }
 ucloud-distro = { path = "crates/ucloud-distro" }
 ucloud-api = { path = "crates/ucloud-api" }
+
+# Key derivation and signatures are very slow without optimization, and most
+# tests need them. Workspace crates stay quick to build and easy to debug.
+[profile.dev.package."*"]
+opt-level = 2

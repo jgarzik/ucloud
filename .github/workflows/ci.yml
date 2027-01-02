@@ -1,10 +1,16 @@
 name: CI
 
+# Work on `updates` always has a pull request, so its pushes are tested once.
 on:
   push:
-    branches: [main, updates]
+    branches: [main]
   pull_request:
     branches: [main]
+
+# A newer push makes the running checks of a pull request pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -53,7 +59,6 @@ jobs:
 
   build-deb:
     runs-on: ubuntu-24.04
-    needs: lint-and-test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

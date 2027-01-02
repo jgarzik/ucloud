@@ -9,9 +9,11 @@
      all volume copies must move while the node stays in the cluster.
   3. Cancels the departure. `worker-1` must take work again.
   4. Sets the date to today. `worker-1` must be removed, and its WireGuard
-     peer with it, while the volume keeps its data.
-  5. Powers off `worker-2` and makes it look silent for 31 days. It must stay
-     while it holds the only copy of a volume, and be removed after that.
+     peer with it, while the volume keeps its data. Longhorn must forget it.
+  5. Powers off `worker-2` while it runs the pod. The pod must start on the
+     controller with its data.
+  6. Makes `worker-2` look silent for 31 days. It must stay while it holds the
+     only copy of a volume, and be removed after that.
 """
 
 from __future__ import annotations
@@ -36,7 +38,8 @@ ETCDCTL = (
     "--key=/var/lib/ucloud/ctl/etcd-client.key"
 )
 
-# Prefers worker-1 but may run anywhere.
+# Prefers worker-1 but may run anywhere. It gives up on a dead node after 30
+# seconds instead of the usual 5 minutes, to save time.
 KEEPER = """
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -57,6 +60,11 @@ spec:
     metadata: {labels: {app: keeper}}
     spec:
       terminationGracePeriodSeconds: 1
+      tolerations:
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
       affinity:
         nodeAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -132,11 +140,23 @@ class LifecycleCluster(Cluster):
         )["spec"]
         return found["allowScheduling"] and not found["evictionRequested"]
 
+    def longhorn_nodes(self) -> set[str]:
+        items = self.kubectl_json(
+            "-n longhorn-system get nodes.longhorn.io"
+        )["items"]
+        return {n["metadata"]["name"] for n in items}
+
     def copies_on(self, node: str) -> int:
         replicas = self.kubectl_json(
             "-n longhorn-system get replicas.longhorn.io"
         )["items"]
         return sum(r["spec"].get("nodeID") == node for r in replicas)
+
+    def volumes_are_healthy(self) -> bool:
+        volumes = self.kubectl_json(
+            "-n longhorn-system get volumes.longhorn.io"
+        )["items"]
+        return all(v["status"]["robustness"] == "healthy" for v in volumes)
 
     def keeper_node(self) -> str | None:
         """Where the keeper pod runs, if it is ready."""
@@ -314,8 +334,44 @@ def verify_removal_on_the_date(cluster: LifecycleCluster) -> None:
         timeout=600,
     )
     assert cluster.keeper_exec("cat /data/file") == "precious"
+    wait_until_longhorn_forgets(cluster, "worker-1")
     assert not cluster.etcd_values("/ucloud/node-teardown/")
     assert not cluster.etcd_values("/ucloud/node-until/")
+
+
+def wait_until_longhorn_forgets(
+    cluster: LifecycleCluster, node: str
+) -> None:
+    wait_until(
+        f"Longhorn to forget {node}",
+        lambda: node not in cluster.longhorn_nodes(),
+        timeout=300,
+    )
+
+
+def verify_work_survives_a_dead_worker(cluster: LifecycleCluster) -> None:
+    log("powering off worker-2 while it runs the keeper pod")
+    wait_until(
+        "a volume copy on both nodes",
+        lambda: min(map(cluster.copies_on, ("node1", "worker-2"))) == 1
+        and cluster.volumes_are_healthy(),
+        timeout=900,
+    )
+    cluster.kubectl("cordon node1")
+    cluster.kubectl("delete pod -l app=keeper")
+    wait_until(
+        "the keeper pod on worker-2",
+        lambda: cluster.keeper_node() == "worker-2",
+        timeout=300,
+    )
+    cluster.kubectl("uncordon node1")
+    cluster.vms["worker-2"].stop()
+    wait_until(
+        "the keeper pod to move to node1",
+        lambda: cluster.keeper_node() == "node1",
+        timeout=1200,
+    )
+    assert cluster.keeper_exec("cat /data/file") == "precious"
 
 
 def pretend_silent_for(
@@ -340,11 +396,8 @@ def pretend_silent_for(
 
 
 def verify_removal_of_a_silent_worker(cluster: LifecycleCluster) -> None:
-    log("powering off worker-2 while it holds the only copy of a volume")
+    log("worker-2 is silent for 31 days and has the only copy of a volume")
     cluster.apply(LOCAL_VOLUME.replace("WORKER", "worker-2"))
-    cluster.kubectl("scale deploy/keeper --replicas=0")
-    cluster.kubectl("wait --for=delete pod -l app=keeper --timeout=120s")
-    cluster.vms["worker-2"].stop()
     pretend_silent_for(cluster, "worker-2", days=31)
 
     wait_until(
@@ -365,13 +418,12 @@ def verify_removal_of_a_silent_worker(cluster: LifecycleCluster) -> None:
     )
 
     log("the data is still there on the last node")
-    cluster.kubectl("scale deploy/keeper --replicas=1")
-    wait_until(
-        "the keeper pod on node1",
-        lambda: cluster.keeper_node() == "node1",
-        timeout=900,
-    )
+    assert cluster.keeper_node() == "node1"
     assert cluster.keeper_exec("cat /data/file") == "precious"
+
+    # Longhorn keeps a node on record while a volume has a stale copy there.
+    cluster.kubectl("delete deploy/keeper pvc/keeper --timeout=180s")
+    wait_until_longhorn_forgets(cluster, "worker-2")
 
 
 def main() -> int:
@@ -411,6 +463,7 @@ def main() -> int:
         verify_work_moves_ahead_of_the_date(cluster)
         verify_cancelling_restores_the_node(cluster)
         verify_removal_on_the_date(cluster)
+        verify_work_survives_a_dead_worker(cluster)
         verify_removal_of_a_silent_worker(cluster)
         log("ALL NODE LIFECYCLE ASSERTIONS PASSED!")
         return 0

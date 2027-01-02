@@ -275,6 +275,16 @@ pub struct NodeHeartbeatRequest {
     pub reboot_required: bool,
     #[serde(default)]
     pub reboot_required_pkgs: Vec<String>,
+    /// Answers to [`NodeHeartbeatResponse::measure_delay_to`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delays: Vec<NodeDelay>,
+}
+
+/// How long it takes to reach another node and get an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDelay {
+    pub wireguard_ip: Ipv4Addr,
+    pub round_trip_us: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +305,10 @@ pub struct NodeHeartbeatResponse {
     pub upgrade: Option<HeartbeatUpgradeDirective>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distro_phase: Option<crate::distro::HeartbeatDistroDirective>,
+    /// WireGuard addresses of nodes to measure the delay to, while the cluster
+    /// works out where this node is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measure_delay_to: Vec<Ipv4Addr>,
 }
 
 /// Lifecycle phase of a zero-SSH in-place worker -> controller HA promotion.

@@ -1048,9 +1048,8 @@ pub async fn cmd_cluster_enable_ha(
     let mut client = CluClient::connect(ctx, endpoint).await?;
 
     let current: GlobalManifest = client.get_json("/v1/manifest").await?;
-    let all_nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
     let targets =
-        select_ha_promotion_targets(&all_nodes, requested_nodes, no_promote)?;
+        wait_for_ha_targets(&mut client, requested_nodes, no_promote).await?;
 
     let already_ha = current.authoritative.governance.ha_mode == HaMode::Ha;
     if already_ha && targets.is_empty() {
@@ -1210,6 +1209,55 @@ async fn flip_manifest_to_ha(
     Ok(())
 }
 
+/// Enough workers exist for HA, but not all of them are ready.
+#[derive(Debug)]
+struct WorkersNotReady(Vec<String>);
+
+impl std::fmt::Display for WorkersNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HA needs 3 controllers, but these workers are not ready: {}; \
+             check `clu node list`, or pass `--no-promote` to switch to HA \
+             mode with the controllers you have",
+            self.0.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for WorkersNotReady {}
+
+/// Selects the workers to promote, and gives them time to become ready.
+///
+/// Workers that have just joined restart `k3s` and may miss a few heartbeats.
+async fn wait_for_ha_targets(
+    client: &mut CluClient,
+    requested: &[String],
+    no_promote: bool,
+) -> Result<Vec<NodeRecord>> {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+    const POLL: std::time::Duration = std::time::Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        let nodes: Vec<NodeRecord> = client.get_json("/v1/nodes").await?;
+        let found = select_ha_promotion_targets(&nodes, requested, no_promote);
+        match found {
+            Err(why)
+                if why.is::<WorkersNotReady>()
+                    && start.elapsed() < PATIENCE =>
+            {
+                if !told {
+                    println!("Waiting up to 2 minutes: {why}");
+                    told = true;
+                }
+            }
+            settled => return settled,
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 /// Selects worker nodes to promote as part of `clu cluster enable-ha`.
 fn select_ha_promotion_targets(
     all_nodes: &[NodeRecord],
@@ -1281,7 +1329,20 @@ fn select_ha_promotion_targets(
 
     match ready_workers.len().cmp(&needed) {
         std::cmp::Ordering::Equal => Ok(ready_workers),
-        std::cmp::Ordering::Less => Ok(Vec::new()),
+        std::cmp::Ordering::Less => {
+            let late: Vec<String> = all_nodes
+                .iter()
+                .filter(|n| n.role == NodeRole::Worker)
+                .filter(|n| {
+                    ![NodeState::Ready, NodeState::Revoked].contains(&n.state)
+                })
+                .map(|n| n.hostname.clone())
+                .collect();
+            if ready_workers.len() + late.len() >= needed {
+                return Err(WorkersNotReady(late).into());
+            }
+            Ok(Vec::new())
+        }
         std::cmp::Ordering::Greater => {
             let avail = ready_workers
                 .iter()
@@ -2186,6 +2247,7 @@ mod tests {
             role,
             state,
             site: ucloud_core::default_node_site(),
+            site_settled: false,
             wireguard_ip: Ipv4Addr::new(10, 90, 0, 1),
             wireguard_pubkey: "PUB".to_string(),
             endpoint: None,
@@ -2217,6 +2279,15 @@ mod tests {
         let names: Vec<_> =
             picked.iter().map(|n| n.hostname.as_str()).collect();
         assert_eq!(names, vec!["worker-1", "worker-2"]);
+
+        // A worker that is late must not leave HA with a single controller.
+        let mut late = three.clone();
+        late[1].state = NodeState::Offline;
+        let err = select_ha_promotion_targets(&late, &[], false).unwrap_err();
+        assert!(err.to_string().contains("worker-2"), "{err}");
+        late[1].state = NodeState::Revoked;
+        let none = select_ha_promotion_targets(&late, &[], false).unwrap();
+        assert_eq!(none.len(), 0);
 
         // --no-promote overrides auto-selection.
         assert_eq!(

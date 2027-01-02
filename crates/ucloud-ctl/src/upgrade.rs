@@ -1936,6 +1936,7 @@ mod tests {
             reboot_requested_at: None,
             reboot_force: false,
             site: "default".to_string(),
+            site_settled: false,
         }
     }
 

@@ -26,6 +26,7 @@ use crate::k8s::{
     platform_bom, probe_k8s_server_version,
 };
 use crate::liveness::silent_node_ids;
+use crate::longhorn::{self, NODE_DOWN_POLICY};
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -149,10 +150,8 @@ pub async fn load_storage_pools_readonly(
     state: &AppState,
     nodes: &[NodeRecord],
 ) -> Result<Vec<StoragePoolRecord>, CtlError> {
-    let active_nodes: Vec<&NodeRecord> = nodes
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .collect();
+    let active_nodes: Vec<&NodeRecord> =
+        nodes.iter().filter(|n| n.is_placed()).collect();
     let mut pools: Vec<StoragePoolRecord> =
         list_json(state.store(), STORAGE_POOL_PREFIX).await?;
     let stored_default: Option<String> =
@@ -227,10 +226,8 @@ async fn ensure_auto_storage_pools_locked(
     allow_prune: bool,
 ) -> Result<Vec<StoragePoolRecord>, CtlError> {
     let nodes = state.load_merged_nodes().await?;
-    let active_nodes: Vec<&NodeRecord> = nodes
-        .iter()
-        .filter(|n| n.state != NodeState::Revoked)
-        .collect();
+    let active_nodes: Vec<&NodeRecord> =
+        nodes.iter().filter(|n| n.is_placed()).collect();
     let mut pools: Vec<StoragePoolRecord> =
         list_json(state.store(), STORAGE_POOL_PREFIX).await?;
 
@@ -595,8 +592,9 @@ pub fn effective_replicas_for_pool(
     target.min(ready_u8).max(1)
 }
 
-/// Aggregates honest filesystem capacity for one pool across matching nodes,
-/// accounting for heterogeneous node sizes under anti-affinity placement.
+/// Aggregates honest filesystem capacity for one pool across matching nodes
+/// that are up, accounting for heterogeneous node sizes under anti-affinity
+/// placement.
 #[must_use]
 pub fn compute_pool_status(
     pool: &StoragePoolRecord,
@@ -606,16 +604,17 @@ pub fn compute_pool_status(
     let matched: Vec<&NodeRecord> =
         nodes.iter().filter(|n| pool.matches_node(n)).collect();
     let eligible_nodes = matched.len();
-    let ready_nodes = matched
-        .iter()
+    let ready: Vec<&NodeRecord> = matched
+        .into_iter()
         .filter(|n| n.state == NodeState::Ready)
-        .count();
+        .collect();
+    let ready_nodes = ready.len();
     let effective_replicas = effective_replicas_for_pool(pool, ready_nodes);
 
     let mut raw_capacity_bytes = 0u64;
-    let mut per_node_cap = Vec::with_capacity(matched.len());
-    let mut per_node_avail = Vec::with_capacity(matched.len());
-    for node in &matched {
+    let mut per_node_cap = Vec::with_capacity(ready_nodes);
+    let mut per_node_avail = Vec::with_capacity(ready_nodes);
+    for node in &ready {
         let (cap, avail) = if let Some(fs) = &node.capabilities.root_fs {
             (fs.pool_capacity_bytes(), fs.pool_available_bytes())
         } else {
@@ -721,7 +720,8 @@ pub(crate) fn longhorn_default_values_json() -> serde_json::Value {
             "storageOverProvisioningPercentage": 100,
             "storageMinimalAvailablePercentage": 5,
             "deletingConfirmationFlag": false,
-            "nodeDrainPolicy": "allow-if-replica-is-stopped"
+            "nodeDrainPolicy": "allow-if-replica-is-stopped",
+            "nodeDownPodDeletionPolicy": NODE_DOWN_POLICY
         },
         "csi": {
             "kubeletRootDir": "/var/lib/kubelet",
@@ -774,6 +774,7 @@ pub fn render_longhorn_helmchart_yaml_for_version(version: &str) -> String {
          \x20     storageMinimalAvailablePercentage: 5\n\
          \x20     deletingConfirmationFlag: false\n\
          \x20     nodeDrainPolicy: allow-if-replica-is-stopped\n\
+         \x20     nodeDownPodDeletionPolicy: {NODE_DOWN_POLICY}\n\
          \x20   csi:\n\
          \x20     kubeletRootDir: /var/lib/kubelet\n\
          \x20     attacherReplicaCount: 1\n\
@@ -999,6 +1000,18 @@ pub fn is_longhorn_enabled_for_fleet(
     );
     let enrolled = nodes.iter().filter(|n| is_enrolled_node(n)).count();
     enrolled >= min_nodes
+}
+
+/// Whether there is a Longhorn to look after. Once installed, it needs that
+/// even when nodes leave and too few remain to have it installed.
+async fn is_longhorn_installed(
+    state: &AppState,
+    kc_path: &Path,
+) -> Result<bool, String> {
+    if state.config().storage.distributed_block_engine != "longhorn" {
+        return Ok(false);
+    }
+    Ok(probe_longhorn_manager_version(kc_path).await?.is_some())
 }
 
 /// Probes the installed `longhorn-manager` DaemonSet image version.
@@ -1325,7 +1338,9 @@ pub async fn reconcile_cluster_storage(
     let nodes = load_effective_nodes(state)
         .await
         .map_err(|e| e.to_string())?;
-    if !is_longhorn_enabled_for_fleet(state, &nodes) {
+    if !is_longhorn_enabled_for_fleet(state, &nodes)
+        && !is_longhorn_installed(state, kc_path).await?
+    {
         return Ok(());
     }
 
@@ -1353,6 +1368,8 @@ pub async fn reconcile_cluster_storage(
             );
         }
     }
+
+    longhorn::follow_fleet(state, kc_path, &nodes).await;
 
     // 4. Reconcile each StoragePool 1:1 into its Kubernetes StorageClass FIRST
     //    (counting enrolled nodes including rebooting `Pending` nodes so
@@ -2692,7 +2709,7 @@ pub(crate) async fn only_copies_on(
 
 /// Returns the `items` of a list, or nothing if the resource type does not
 /// exist because its operator was never installed.
-async fn kubectl_list(
+pub(crate) async fn kubectl_list(
     kc_path: &Path,
     args: &[&str],
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -2887,7 +2904,7 @@ async fn find_node_site_pinned_volumes(
     Ok(stranded.into_iter().collect())
 }
 
-async fn ensure_node_site_move_safe(
+pub(crate) async fn ensure_node_site_move_safe(
     state: &AppState,
     key: &str,
     new_site: &str,
@@ -2957,6 +2974,7 @@ pub async fn set_node_site(
             )));
         }
         node.site.clone_from(&req.site);
+        node.site_settled = true;
         if compare_and_put_json(state.store(), &key, rev, &node).await? {
             updated_node = Some(node);
             break;
@@ -3207,6 +3225,7 @@ mod tests {
         assert!(chart.contains("failurePolicy: abort"));
         assert!(chart.contains("deletingConfirmationFlag: false"));
         assert!(chart.contains("nodeDrainPolicy: allow-if-replica-is-stopped"));
+        assert!(chart.contains(NODE_DOWN_POLICY));
         assert!(chart.contains("kubeletRootDir: /var/lib/kubelet"));
 
         // Stepped Longhorn version selection:
@@ -3270,6 +3289,7 @@ mod tests {
                 role: ucloud_core::NodeRole::Worker,
                 state: NodeState::Ready,
                 site: "east".to_string(),
+                site_settled: false,
                 wireguard_ip: std::net::Ipv4Addr::new(10, 80, 0, 2),
                 wireguard_pubkey: "pub".to_string(),
                 endpoint: None,
@@ -3331,6 +3351,19 @@ mod tests {
         assert!(st.available_bytes <= st.usable_capacity_bytes);
         assert!(st.used_bytes <= st.usable_capacity_bytes);
 
+        // The space of an offline node cannot be used.
+        let mut offline = make_node("east-2", true);
+        offline.state = NodeState::Offline;
+        let reduced = compute_pool_status(
+            &pool,
+            &[make_node("east-1", true), offline],
+            &[],
+        );
+        assert_eq!((reduced.ready_nodes, reduced.eligible_nodes), (1, 2));
+        assert_eq!(reduced.raw_capacity_bytes, 85 * GIB);
+        assert_eq!(reduced.usable_capacity_bytes, 85 * GIB);
+        assert_eq!(reduced.available_bytes, 75 * GIB);
+
         // N-1 fallback (root_fs == None) must populate available_bytes too.
         let fb =
             compute_pool_status(&pool, &[make_node("east-1", false)], &[]);
@@ -3348,6 +3381,7 @@ mod tests {
             role: ucloud_core::NodeRole::Worker,
             state: NodeState::Ready,
             site: "east".to_string(),
+            site_settled: false,
             wireguard_ip: std::net::Ipv4Addr::new(10, 80, 0, 2),
             wireguard_pubkey: "pub".to_string(),
             endpoint: None,

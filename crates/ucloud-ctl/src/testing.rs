@@ -35,6 +35,7 @@ pub(crate) async fn add_worker(
         role: NodeRole::Worker,
         state: NodeState::Ready,
         site: ucloud_core::default_node_site(),
+        site_settled: false,
         wireguard_ip: Ipv4Addr::new(10, 90, 0, ip),
         wireguard_pubkey: format!("pk-{ip}"),
         endpoint: None,

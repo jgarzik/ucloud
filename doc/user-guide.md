@@ -116,6 +116,16 @@ persistence; store durable workload data in Kubernetes
   read-only `ucloud-cluster-viewer` across the cluster (no standing
   `cluster-admin`; elevate via `clu sudo kubectl ...` when needed).
 
+Volumes of a site pool, such as `ucloud-us`, can be used from every node, but
+each write crosses the network to that site. If your cluster has several sites,
+keep a pod next to its data:
+
+```yaml
+spec:
+  nodeSelector:
+    ucloud.io/site: us
+```
+
 Services in your namespace are private. Use the default `ClusterIP` type, and
 open a service named `web` at `http://web.<username>.svc.<org>.ucloud`. The name
 works in pods and on every workstation connected with `clu wg up`, and it is the

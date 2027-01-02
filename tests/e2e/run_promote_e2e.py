@@ -60,7 +60,8 @@ E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
 
 
 def log(msg: str) -> None:
-    print(f"[e2e-promote] {msg}", flush=True)
+    now = time.strftime("%H:%M:%S")
+    print(f"{now} [e2e-promote] {msg}", flush=True)
 
 
 def find_free_port() -> int:
