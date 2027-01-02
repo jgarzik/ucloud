@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use ucloud_bundle::BootstrapBundle;
@@ -52,6 +52,7 @@ pub struct AcmeEabCredentials {
 }
 
 struct AppStateInner {
+    started_at: DateTime<Utc>,
     store: Arc<dyn StateStore>,
     identity_ca: CaMaterial,
     infra_ca: CaMaterial,
@@ -103,6 +104,7 @@ impl AppState {
 
         Ok(Self {
             inner: Arc::new(AppStateInner {
+                started_at: Utc::now(),
                 store,
                 identity_ca: bundle.identity_ca.clone(),
                 infra_ca: bundle.infra_ca.clone(),
@@ -181,6 +183,7 @@ impl AppState {
 
         Ok(Self {
             inner: Arc::new(AppStateInner {
+                started_at: Utc::now(),
                 store,
                 identity_ca: keys.identity_ca.clone(),
                 infra_ca: keys.infra_ca.clone(),
@@ -235,6 +238,11 @@ impl AppState {
 
     pub fn node0_wg_ip(&self) -> Ipv4Addr {
         self.inner.node0_wg_ip
+    }
+
+    /// When this controller process started listening for heartbeats.
+    pub fn started_at(&self) -> DateTime<Utc> {
+        self.inner.started_at
     }
 
     pub fn local_node_id(&self) -> Option<&NodeId> {

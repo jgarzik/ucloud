@@ -11,7 +11,7 @@ pub use distro::{
     DistroUpdateRequest, DistroUpdateResponse, DistroUpgradeRequest,
     HeartbeatDistroDirective, OfflineArchiveBundle, PackageSummaryItem,
     ReportDistroPhaseResultRequest, SetDistroChannelRequest,
-    SetPackageConfigRequest,
+    SetPackageConfigRequest, SkippedNode,
 };
 pub use error::ApiError;
 pub use tls::{

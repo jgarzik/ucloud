@@ -16,6 +16,7 @@ use ucloud_api::{
     DistroTransaction, DistroTransactionState,
     DistroTransactionStatusResponse, HeartbeatDistroDirective,
     NodeUpgradePhase, NodeUpgradeProgress, ReportDistroPhaseResultRequest,
+    SkippedNode,
 };
 use ucloud_core::{
     authorize, Action, HaMode, NodeId, NodeRecord, NodeRole, NodeState, Role,
@@ -35,6 +36,7 @@ use crate::k8s::{
     apply_cert_manager_org_ca, cordon_k8s_node, drain_k8s_node,
     uncordon_k8s_node, wait_cert_manager_rollout,
 };
+use crate::liveness::silent_node_ids;
 use crate::maintenance::list_reboot_locks;
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
@@ -143,6 +145,7 @@ pub async fn create_distro_transaction(
             current_phase_index: 0,
             phases: Vec::new(),
             current_nodes: Vec::new(),
+            skipped_nodes: Vec::new(),
             pause_reason: None,
             drain_override,
             include_os,
@@ -166,6 +169,7 @@ pub async fn create_distro_transaction(
         current_phase_index: 0,
         phases: plan.phases,
         current_nodes,
+        skipped_nodes: Vec::new(),
         pause_reason: None,
         drain_override,
         include_os,
@@ -590,6 +594,10 @@ async fn persist_node_applied_versions(
 /// Periodic HA-CAS tick advancing K8s singleton phases, checking host timeouts,
 /// and advancing or completing finished phases.
 pub async fn tick_distro_transaction(state: &AppState) {
+    tick_distro_transaction_at(state, Utc::now()).await;
+}
+
+async fn tick_distro_transaction_at(state: &AppState, now: DateTime<Utc>) {
     let Ok(Some((mut tx, rev))) = get_json_with_rev::<DistroTransaction>(
         state.store(),
         ACTIVE_DISTRO_TX_KEY,
@@ -616,7 +624,6 @@ pub async fn tick_distro_transaction(state: &AppState) {
     }
 
     // Host phase: check for node timeouts first.
-    let now = Utc::now();
     for node in &mut tx.current_nodes {
         if matches!(
             node.phase,
@@ -657,6 +664,9 @@ pub async fn tick_distro_transaction(state: &AppState) {
         .iter()
         .all(|n| n.phase == NodeUpgradePhase::Completed);
     if !all_done {
+        if let Err(err) = settle_silent_nodes(state, tx, rev, now).await {
+            warn!(error = %err, "failed checking for offline nodes");
+        }
         return;
     }
 
@@ -674,6 +684,67 @@ pub async fn tick_distro_transaction(state: &AppState) {
             "failed advancing transaction after host phase completed"
         );
     }
+}
+
+/// Stops an upgrade from waiting forever on nodes that are offline.
+///
+/// Workers are skipped once they are all that is left. Controllers are not:
+/// every controller must run the same version before workers move, so a missing
+/// one pauses the upgrade and tells the admin why.
+async fn settle_silent_nodes(
+    state: &AppState,
+    mut tx: DistroTransaction,
+    rev: i64,
+    now: DateTime<Utc>,
+) -> Result<(), CtlError> {
+    let fleet = state.load_merged_nodes().await?;
+    let silent = silent_node_ids(state, &fleet, now);
+    let (waiting, settled): (Vec<_>, Vec<_>) = tx
+        .current_nodes
+        .iter()
+        .cloned()
+        .partition(|n| n.phase != NodeUpgradePhase::Completed);
+    if silent.is_empty()
+        || waiting.iter().any(|n| n.phase != NodeUpgradePhase::Pending)
+    {
+        return Ok(());
+    }
+
+    if waiting.iter().any(|n| n.role == NodeRole::Controller) {
+        let Some(missing) = fleet.iter().find(|n| {
+            n.role == NodeRole::Controller && silent.contains(&n.node_id)
+        }) else {
+            return Ok(());
+        };
+        tx.state = DistroTransactionState::Paused;
+        tx.pause_reason = Some(format!(
+            "controller `{}` is offline; bring it back and run `clu sudo clu \
+             upgrade retry`, or stop with `clu sudo clu upgrade abort`",
+            missing.hostname
+        ));
+    } else if waiting.iter().all(|n| silent.contains(&n.node_id)) {
+        let from_phase_index = tx.current_phase_index;
+        tx.current_nodes = settled;
+        for node in waiting {
+            warn!(
+                tx_id = %tx.tx_id,
+                node = %node.hostname,
+                "upgrade is skipping an offline worker"
+            );
+            tx.skipped_nodes.push(SkippedNode {
+                node_id: node.node_id,
+                hostname: node.hostname,
+                from_phase_index,
+            });
+        }
+    } else {
+        return Ok(());
+    }
+
+    tx.updated_at = now;
+    compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
+        .await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1159,6 +1230,9 @@ async fn advance_after_phase_done_cas(
 
         tx.current_phase_index = next_idx;
         tx.current_nodes = build_phase_nodes(state, &next_phase).await?;
+        tx.current_nodes.retain(|n| {
+            !tx.skipped_nodes.iter().any(|s| s.node_id == n.node_id)
+        });
         tx.updated_at = Utc::now();
         if compare_and_put_json(state.store(), ACTIVE_DISTRO_TX_KEY, rev, &tx)
             .await?
@@ -1672,6 +1746,223 @@ mod tests {
         }
     }
 
+    fn running_tx(
+        tx_id: &str,
+        phases: Vec<PlannedPhase>,
+        current_nodes: Vec<NodeUpgradeProgress>,
+    ) -> DistroTransaction {
+        let now = Utc::now();
+        DistroTransaction {
+            tx_id: tx_id.into(),
+            release_id: "2026.12.31-1".into(),
+            state: DistroTransactionState::Running,
+            created_by: "alice".into(),
+            created_at: now,
+            updated_at: now,
+            current_phase_index: 0,
+            phases,
+            current_nodes,
+            skipped_nodes: Vec::new(),
+            pause_reason: None,
+            drain_override: None,
+            include_os: false,
+            force_phased: true,
+            requires_self_upgrade_first: false,
+            solve_mode: Some(SolveMode::UpgradeAll),
+        }
+    }
+
+    /// Adds an enrolled worker last heard from at `last_seen`.
+    async fn add_worker(
+        state: &AppState,
+        hostname: &str,
+        ip: u8,
+        last_seen: DateTime<Utc>,
+    ) -> NodeId {
+        let node_id = NodeId::new();
+        let rec = NodeRecord {
+            node_id: node_id.clone(),
+            cluster_id: state.cluster0_id().clone(),
+            hostname: hostname.into(),
+            role: NodeRole::Worker,
+            state: NodeState::Ready,
+            site: ucloud_core::default_node_site(),
+            wireguard_ip: Ipv4Addr::new(10, 90, 0, ip),
+            wireguard_pubkey: format!("pk-{hostname}"),
+            endpoint: None,
+            capabilities: NodeCapabilities::default(),
+            enrolled_at: last_seen,
+            last_seen,
+            boot_id: Some(format!("boot-{hostname}")),
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+            cordoned: false,
+            reboot_requested_at: None,
+            reboot_force: false,
+        };
+        put_json(state.store(), &format!("/ucloud/nodes/{node_id}"), &rec)
+            .await
+            .unwrap();
+        set_heartbeat(state, &node_id, "0.2.2", last_seen).await;
+        node_id
+    }
+
+    async fn set_heartbeat(
+        state: &AppState,
+        node_id: &NodeId,
+        ucloud_version: &str,
+        last_seen: DateTime<Utc>,
+    ) {
+        let status = NodeStatusRecord {
+            node_id: node_id.clone(),
+            capabilities: NodeCapabilities {
+                ucloud_version: Some(ucloud_version.into()),
+                k3s_version: Some("v1.37.4+k3s1".into()),
+                ..Default::default()
+            },
+            k3s_ready: true,
+            last_seen,
+            boot_id: Some("boot".into()),
+            reboot_required: false,
+            reboot_required_pkgs: Vec::new(),
+        };
+        put_json(
+            state.store(),
+            &format!("/ucloud/node-status/{node_id}"),
+            &status,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn start_tx(state: &AppState, tx: &DistroTransaction) {
+        put_json(state.store(), ACTIVE_DISTRO_TX_KEY, tx)
+            .await
+            .unwrap();
+    }
+
+    async fn active_tx(state: &AppState) -> Option<DistroTransaction> {
+        get_json(state.store(), ACTIVE_DISTRO_TX_KEY).await.unwrap()
+    }
+
+    async fn last_tx(state: &AppState) -> Option<DistroTransaction> {
+        get_json(state.store(), LAST_DISTRO_TX_KEY).await.unwrap()
+    }
+
+    /// Ticks past every internal state change a finished phase goes through.
+    async fn tick_until_settled(state: &AppState, now: DateTime<Utc>) {
+        for _ in 0..4 {
+            tick_distro_transaction_at(state, now).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_worker_does_not_hold_up_the_upgrade() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let offline_since = now - chrono::Duration::hours(4);
+        add_worker(&state, "worker-1", 11, now).await;
+        add_worker(&state, "worker-2", 12, offline_since).await;
+
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let mut nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        for node in &mut nodes {
+            if node.hostname != "worker-2" {
+                node.phase = NodeUpgradePhase::Completed;
+            }
+        }
+        start_tx(&state, &running_tx("tx_offline", vec![phase], nodes)).await;
+
+        tick_until_settled(&state, now).await;
+
+        assert!(
+            active_tx(&state).await.is_none(),
+            "an upgrade must not wait forever for a worker that is offline"
+        );
+        let last = last_tx(&state).await.expect("archived transaction");
+        assert_eq!(last.state, DistroTransactionState::Completed);
+        let skipped: Vec<&str> = last
+            .skipped_nodes
+            .iter()
+            .map(|n| n.hostname.as_str())
+            .collect();
+        assert_eq!(skipped, ["worker-2"]);
+    }
+
+    #[tokio::test]
+    async fn skipped_worker_sits_out_later_phases() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let worker = add_worker(&state, "worker-1", 11, Utc::now()).await;
+
+        let first = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let second = dummy_phase("k3s", PackageDriver::HostBinary, true);
+        let mut nodes = build_phase_nodes(&state, &first).await.unwrap();
+        nodes.retain(|n| n.node_id == worker);
+        start_tx(&state, &running_tx("tx_order", vec![first, second], nodes))
+            .await;
+        tick_until_settled(&state, now).await;
+
+        let tx = active_tx(&state).await.expect("second phase is running");
+        assert_eq!(tx.current_phase_index, 1);
+        assert!(
+            tx.current_nodes.iter().all(|n| n.node_id != worker),
+            "a worker that missed phase 1 must not start phase 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn silence_shorter_than_the_grace_period_is_not_a_skip() {
+        let (state, ..) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        let blip = now - chrono::Duration::seconds(60);
+        let worker = add_worker(&state, "worker-1", 11, blip).await;
+
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let mut nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        nodes.retain(|n| n.node_id == worker);
+        start_tx(&state, &running_tx("tx_blip", vec![phase], nodes)).await;
+        tick_until_settled(&state, now).await;
+
+        let tx = active_tx(&state).await.expect("still waiting");
+        assert_eq!(tx.skipped_nodes, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn restarted_controller_gives_nodes_time_to_check_in() {
+        let (state, ..) = seeded_ha_state().await;
+        // Every heartbeat is old because the controller itself was down.
+        let now = state.started_at() + chrono::Duration::seconds(5);
+        let before = now - chrono::Duration::hours(1);
+        let worker = add_worker(&state, "worker-1", 11, before).await;
+
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let mut nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        nodes.retain(|n| n.node_id == worker);
+        start_tx(&state, &running_tx("tx_boot", vec![phase], nodes)).await;
+        tick_until_settled(&state, now).await;
+
+        let tx = active_tx(&state).await.expect("still waiting");
+        assert_eq!(tx.skipped_nodes, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn offline_controller_pauses_the_upgrade_with_a_reason() {
+        let (state, _node0, ctrl2, ctrl3) = seeded_ha_state().await;
+        let now = Utc::now() + chrono::Duration::minutes(10);
+        set_heartbeat(&state, &ctrl3.node_id, "0.2.2", now).await;
+
+        let phase = dummy_phase("ucloud-node", PackageDriver::HostDeb, true);
+        let nodes = build_phase_nodes(&state, &phase).await.unwrap();
+        start_tx(&state, &running_tx("tx_ctrl", vec![phase], nodes)).await;
+        tick_until_settled(&state, now).await;
+
+        let tx = active_tx(&state).await.expect("paused, not finished");
+        assert_eq!(tx.state, DistroTransactionState::Paused);
+        let reason = tx.pause_reason.expect("reason for the admin");
+        assert!(reason.contains(&ctrl2.hostname), "got: {reason}");
+    }
+
     #[tokio::test]
     async fn ha_quorum_gate_uses_merged_node_status_liveness() {
         let (state, node0, ctrl2, ctrl3) = seeded_ha_state().await;
@@ -1689,6 +1980,7 @@ mod tests {
             current_phase_index: 0,
             phases: vec![phase.clone()],
             current_nodes: phase_nodes,
+            skipped_nodes: Vec::new(),
             pause_reason: None,
             drain_override: None,
             include_os: false,
@@ -1777,6 +2069,7 @@ mod tests {
             current_phase_index: 0,
             phases: vec![phase.clone()],
             current_nodes: nodes,
+            skipped_nodes: Vec::new(),
             pause_reason: None,
             drain_override: None,
             include_os: false,
@@ -1833,6 +2126,7 @@ mod tests {
             current_phase_index: 0,
             phases: Vec::new(),
             current_nodes: Vec::new(),
+            skipped_nodes: Vec::new(),
             pause_reason: None,
             drain_override: None,
             include_os: false,

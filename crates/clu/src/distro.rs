@@ -1141,6 +1141,9 @@ fn print_transaction(tx: &DistroTransaction, heading: &str) {
             n.phase
         );
     }
+    for n in &tx.skipped_nodes {
+        println!("    - {:<18} (worker    ) skipped: offline", n.hostname);
+    }
     if let Some(reason) = &tx.pause_reason {
         println!("  Pause reason: {reason}");
     }

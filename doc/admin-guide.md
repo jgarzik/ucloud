@@ -429,6 +429,15 @@ clean `dpkg -i` rollback and trip the circuit breaker on failure; stateful
 Kubernetes drivers pause with diagnostics rather than blindly downgrading
 CRDs or storage.
 
+Offline nodes do not hold up an upgrade. A node counts as offline after two
+minutes without a heartbeat:
+
+- **Offline workers** are skipped once every other node is done. `clu upgrade
+  status` lists them. When they are back, run `clu sudo clu upgrade` again.
+- **An offline controller** pauses the upgrade, because workers wait until every
+  controller runs the new version. Bring it back and run `clu sudo clu upgrade
+  retry`, or stop with `clu sudo clu upgrade abort`.
+
 ## Service exposure
 
 Services are private by default. Pods and connected workstations reach them,

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use ucloud_core::NodeId;
 use ucloud_distro::{
     Advisory, ArtifactRef, Channel, DistroRelease, DistroSource,
     DistroSourceState, InstalledPackageInfo, OsPackageSpec, PackageDriver,
@@ -230,6 +231,18 @@ impl std::fmt::Display for DistroTransactionState {
     }
 }
 
+/// Node an upgrade went on without because it was offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedNode {
+    /// Skipped node.
+    pub node_id: NodeId,
+    /// Hostname shown to admins.
+    pub hostname: String,
+    /// First phase the node missed (index into `phases`). It sits out every
+    /// later phase too, so packages never upgrade out of order.
+    pub from_phase_index: usize,
+}
+
 /// Durable solver-driven cluster package transaction stored in `ucloud-etcd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistroTransaction {
@@ -252,6 +265,9 @@ pub struct DistroTransaction {
     /// Per-node execution progress for the active host-scoped phase.
     #[serde(default)]
     pub current_nodes: Vec<NodeUpgradeProgress>,
+    /// Workers left behind because they were offline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_nodes: Vec<SkippedNode>,
     /// Diagnostic explanation when `state == Paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,

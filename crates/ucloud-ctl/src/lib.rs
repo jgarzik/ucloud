@@ -5,6 +5,7 @@ pub mod elevation;
 pub mod error;
 mod isolation;
 pub mod k8s;
+mod liveness;
 pub mod maintenance;
 mod private_dns;
 pub mod promote;
