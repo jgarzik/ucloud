@@ -546,6 +546,7 @@ dependencies = [
  "ucloud-distro",
  "ucloud-manifest",
  "ucloud-pki",
+ "uuid",
  "zeroize",
 ]
 

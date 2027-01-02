@@ -25,12 +25,14 @@ use crate::bootstrap::{
     setup_ucloud_etcd_unit, wait_for_ctl_health, write_k3s_custom_cas,
     EtcdUnitParams,
 };
+use crate::claim::{claim_unused_disks, occasion_for};
 use crate::daemon::NodeStateFile;
 use crate::os::{
     firewall_peer_sets, run_cmd, write_bytes_mode, write_file_mode,
     FirewallSpec, OsDriver, UbuntuLtsDriver,
 };
 
+const NODE_STATE_DIR: &str = "/var/lib/ucloud/node";
 const PENDING_KEYS_PATH: &str = "/var/lib/ucloud/ctl/pending-keys.json";
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -158,6 +160,7 @@ pub async fn run_apply_controller(payload_path: &Path) -> Result<()> {
         controller_wg_ips,
         cluster_node_wg_ips,
     })?;
+    claim_unused_disks(occasion_for(Path::new(NODE_STATE_DIR)));
 
     if let Some(ha) = &payload.ha_join {
         wait_for_ha_raft_peer(&ha.etcd_initial_cluster, payload.wireguard_ip)
@@ -698,7 +701,7 @@ fn persist_controller_node_state(
     pending: &PendingControllerKeys,
     peer_psks: BTreeMap<ucloud_core::NodeId, String>,
 ) -> Result<()> {
-    let node_dir = Path::new("/var/lib/ucloud/node");
+    let node_dir = Path::new(NODE_STATE_DIR);
     std::fs::create_dir_all(node_dir)?;
     write_file_mode(
         &node_dir.join("manifest.json"),

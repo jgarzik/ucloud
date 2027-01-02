@@ -54,9 +54,9 @@ co-tenancy:
   `nftables` (including IMDS drops and SSH sealing), WireGuard `wg0`,
   `sysctl`, `unattended-upgrades` with quorum-safe coordinated reboots, and
   zero-SSH rolling `ucloud-node` (`.deb`), `ucloud-etcd`, and `k3s`
-  upgrades. Active unowned-file and package pruning, automated raw-disk
-  formatting, and bare-metal firmware updates (`fwupd`) are tracked in
-  [doc/roadmap.md](doc/roadmap.md).
+  upgrades. It also erases and formats unused disks for the storage pools.
+  Active unowned-file and package pruning and bare-metal firmware updates
+  (`fwupd`) are tracked in [doc/roadmap.md](doc/roadmap.md).
 
 ### Single-server Linux experience at cluster scale
 
@@ -250,13 +250,25 @@ Ulti-cloud models distributed storage after single-server Linux LVM/ZFS
 (`PV -> VG -> LV` / `vdev -> zpool -> dataset`) so cluster storage stays
 legible at 1, 10, or 2,000 nodes:
 
-- **Node storage (Disks / root filesystem):** Each node contributes free
-  space from its existing root filesystem (`/var/lib/ucloud/storage`,
-  typically RAID1) with no repartitioning required. `clud` reports honest
+- **Node storage (Disks):** Admins deliver nodes with any disk layout, and
+  `clud` decides what each device can contribute. Partitions and RAID arrays are
+  taken as delivered. Every mounted `ext4` or `xfs` filesystem is shared:
+  the main one in `/var/lib/ucloud/storage`, others in a `ucloud-storage` folder
+  next to the files that are there. Unused devices are formatted and mounted
+  below `/var/lib/ucloud/disks`. While a node joins, that includes devices with
+  old data. Later an admin may be working with a disk, so only whole disks that
+  are blank are taken. The kernel decides what counts as unused: a device is
+  formatted only after it was opened exclusively. Boot partitions, swap,
+  volume group and inactive RAID members, and removable or network disks are
+  never touched. Each filesystem becomes one Longhorn disk. `ucloud-ctl` adds
+  these disks but never removes one, because it may hold the last copy of a
+  volume.
+- **Capacity:** `clud` reports honest
   `stat -f` totals (`total`, `used`, `available`), OS disk media type
   (`nvme`/`ssd`/`hdd`), and a clamped OS/container reserve (`15%`, floored
   at `15 GiB` or `20%` on `<40 GiB` VMs, capped at `100 GiB`) sitting safely
-  above kubelet's 5% `nodefs` eviction line. `clud` installs `open-iscsi`
+  above kubelet's 5% `nodefs` eviction line. Disks that only hold volumes
+  reserve at most 5%. `clud` installs `open-iscsi`
   and `nfs-common`, enables `iscsid`, and permits Longhorn replication ports
   (`9500-9502`, `10000-32767/tcp`) strictly across cluster nodes on `wg0`.
   It also blacklists Longhorn's iSCSI disks (`IET VIRTUAL-DISK`) in

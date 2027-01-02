@@ -1893,6 +1893,7 @@ fn print_node_detail(
         );
     }
     print_node_disks(&caps.disks);
+    print_node_contribution(caps);
     print_node_gpus(&caps.gpus);
 }
 
@@ -1935,6 +1936,35 @@ fn print_node_disks(disks: &[ucloud_core::DiskDevice]) {
         &["DEVICE", "SIZE", "TYPE", "ROLE", "MOUNTS", "MODEL"],
         &disk_rows,
     );
+}
+
+/// Shows which filesystems take volumes, and why other devices do not.
+fn print_node_contribution(caps: &ucloud_core::NodeCapabilities) {
+    let size = crate::format::format_bytes_binary;
+    let mut rows: Vec<Vec<String>> = caps
+        .filesystems_for(ucloud_core::StorageMediaFilter::Any)
+        .map(|fs| {
+            vec![
+                fs.mountpoint.clone(),
+                size(fs.total_bytes),
+                size(fs.pool_available_bytes()),
+                "in use".to_string(),
+            ]
+        })
+        .collect();
+    rows.extend(caps.unused_devices.iter().map(|device| {
+        vec![
+            device.path.clone(),
+            size(device.size_bytes),
+            "-".to_string(),
+            format!("not used: {}", device.reason),
+        ]
+    }));
+    if rows.is_empty() {
+        return;
+    }
+    println!("\nStorage pool space:");
+    crate::format::print_table(&["WHERE", "SIZE", "FREE", "STATUS"], &rows);
 }
 
 fn print_node_gpus(gpus: &[ucloud_core::GpuDevice]) {

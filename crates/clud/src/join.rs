@@ -10,7 +10,9 @@ use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_pki::{generate_p384_csr, PqPskKeypair, WireGuardKeypair};
 
 use crate::bootstrap::{install_clud_service, install_k3s_agent};
+use crate::claim::claim_unused_disks;
 use crate::daemon::NodeStateFile;
+use crate::disks::Occasion;
 use crate::os::{
     firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
     UbuntuLtsDriver,
@@ -103,6 +105,7 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
              --role controller --ssh <target>` (CSR ceremony)"
         );
     }
+    claim_unused_disks(Occasion::Joining);
     install_k3s_agent(
         &driver,
         bundle.assigned_wg_ip,

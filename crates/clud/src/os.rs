@@ -15,6 +15,8 @@ use ucloud_core::{
     NodeId, NodeRole, RootFilesystemStats, WireGuardPeer,
 };
 
+use crate::sharing::{discover_contribution, Contribution};
+
 /// Default data directory on the node root filesystem used by Longhorn V1.
 pub const UCLOUD_STORAGE_DATA_PATH: &str = "/var/lib/ucloud/storage";
 
@@ -308,6 +310,7 @@ impl OsDriver for UbuntuLtsDriver {
         let root_media =
             resolve_storage_media_for_path(&disks, &storage_probe_path);
         let root_fs = discover_storage_fs(&storage_probe_path, root_media);
+        let contribution = last_known_contribution(&disks);
         let gpus = discover_gpus();
         let gpu_count = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
 
@@ -324,8 +327,8 @@ impl OsDriver for UbuntuLtsDriver {
             ucloud_version,
             etcd_version,
             root_fs,
-            data_filesystems: Vec::new(),
-            unused_devices: Vec::new(),
+            data_filesystems: contribution.filesystems,
+            unused_devices: contribution.unused,
         }
     }
 
@@ -926,9 +929,24 @@ struct LsblkEntry {
     children: Vec<LsblkEntry>,
 }
 
+/// What the disks contribute. If they cannot be listed right now, the last
+/// answer is repeated, so that pools do not shrink for a moment.
+fn last_known_contribution(disks: &[DiskDevice]) -> Contribution {
+    static LAST: std::sync::Mutex<Option<Contribution>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST.lock().expect("no thread panics holding this lock");
+    match discover_contribution(disks) {
+        Ok(found) => *last = Some(found),
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "cannot analyze the disks");
+        }
+    }
+    last.clone().unwrap_or_default()
+}
+
 /// Returns `path` if it exists, otherwise walks up ancestors until an existing
 /// directory (ultimately `/`) is found.
-fn nearest_existing_path(path: &Path) -> std::path::PathBuf {
+pub fn nearest_existing_path(path: &Path) -> std::path::PathBuf {
     let mut cur = path;
     while !cur.exists() {
         let Some(parent) = cur.parent() else {
@@ -972,7 +990,7 @@ pub fn resolve_storage_media_for_path(
 
 /// Probes filesystem statistics on `probe_path` (Longhorn's storage path or its
 /// nearest existing ancestor) via `stat -f -c '%S %b %f %a' <path>`.
-fn discover_storage_fs(
+pub fn discover_storage_fs(
     probe_path: &Path,
     media_type: Option<DiskMediaType>,
 ) -> Option<RootFilesystemStats> {
@@ -1454,7 +1472,7 @@ fn run_cmd_with_env_timeout(
 /// Runs a host probe command with a hard wall-clock timeout, killing and
 /// reaping the child process if it stalls (e.g. a hung `nvidia-smi` when a
 /// GPU falls off the PCIe bus) so `clud` heartbeats never wedge (#6).
-fn run_cmd_with_timeout(
+pub fn run_cmd_with_timeout(
     bin: &str,
     args: &[&str],
     timeout: std::time::Duration,

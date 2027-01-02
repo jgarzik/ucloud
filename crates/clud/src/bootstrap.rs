@@ -12,7 +12,9 @@ use ucloud_core::NodeRole;
 use ucloud_manifest::GlobalManifest;
 use ucloud_pki::K3sCaBundle;
 
+use crate::claim::claim_unused_disks;
 use crate::daemon::NodeStateFile;
+use crate::disks::Occasion;
 use crate::os::{
     firewall_peer_sets, install_k3s_wg_dropin, run_cmd, write_file_mode,
     FirewallSpec, OsDriver, UbuntuLtsDriver,
@@ -50,6 +52,7 @@ pub async fn run_bootstrap(bundle_path: &Path) -> Result<()> {
     );
 
     configure_node0_host(&driver, &bundle)?;
+    claim_unused_disks(Occasion::Joining);
 
     let initial_cluster = format!(
         "{}=https://{}:2480",

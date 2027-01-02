@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use ucloud_api::{
     build_mtls_client, build_mtls_client_with_timeout, CertRenewRequest,
@@ -20,7 +21,9 @@ use ucloud_pki::{cert_needs_renewal, generate_p384_csr, IssuedCertBundle};
 use crate::ceremony::{
     generate_promotion_csrs, run_apply_promoted_controller,
 };
+use crate::claim::claim_unused_disks;
 use crate::delay::measure_delays;
+use crate::disks::Occasion;
 use crate::distro_driver::{
     apply_distro_directive, flush_pending_distro_reboot,
     has_pending_distro_reboot, post_distro_phase_result,
@@ -80,8 +83,8 @@ enum FirewallTrigger {
 struct HostStartupTasks {
     k3s_reservations_done: bool,
     storage_prereqs_done: bool,
-    last_prereqs_attempt: Option<std::time::Instant>,
-    storage_prereqs_task: Option<tokio::task::JoinHandle<Result<()>>>,
+    last_prereqs_attempt: Option<Instant>,
+    storage_prereqs_task: Option<JoinHandle<Result<()>>>,
 }
 
 /// Polls or spawns Longhorn OS prerequisites (`open-iscsi`, `nfs-common`,
@@ -91,7 +94,7 @@ struct HostStartupTasks {
 async fn poll_background_storage_prereqs(
     tasks: &mut HostStartupTasks,
     retry_cooldown: Duration,
-    spawn_fn: impl FnOnce() -> tokio::task::JoinHandle<Result<()>>,
+    spawn_fn: impl FnOnce() -> JoinHandle<Result<()>>,
 ) {
     if let Some(handle) = tasks.storage_prereqs_task.as_ref() {
         if !handle.is_finished() {
@@ -116,8 +119,35 @@ async fn poll_background_storage_prereqs(
         .last_prereqs_attempt
         .is_none_or(|t| t.elapsed() >= retry_cooldown);
     if !tasks.storage_prereqs_done && retry_due {
-        tasks.last_prereqs_attempt = Some(std::time::Instant::now());
+        tasks.last_prereqs_attempt = Some(Instant::now());
         tasks.storage_prereqs_task = Some(spawn_fn());
+    }
+}
+
+/// Claims blank disks that were added to this node while it is at work.
+#[derive(Default)]
+struct DiskKeeper {
+    last_look: Option<Instant>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl DiskKeeper {
+    const INTERVAL: Duration = Duration::from_secs(60);
+
+    /// Looks for new disks in the background, because formatting one may take
+    /// longer than the controllers wait for a heartbeat.
+    fn poll(&mut self) {
+        let is_busy = self.task.as_ref().is_some_and(|t| !t.is_finished());
+        let is_due = self
+            .last_look
+            .is_none_or(|last| last.elapsed() >= Self::INTERVAL);
+        if is_busy || !is_due {
+            return;
+        }
+        self.last_look = Some(Instant::now());
+        self.task = Some(tokio::task::spawn_blocking(|| {
+            claim_unused_disks(Occasion::Running);
+        }));
     }
 }
 
@@ -183,6 +213,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
     let mut needs_startup_reconcile = true;
     let mut startup_tasks = HostStartupTasks::default();
     let mut delays = Vec::new();
+    let mut disk_keeper = DiskKeeper::default();
     loop {
         match reconcile_local_firewall(
             &driver,
@@ -208,6 +239,7 @@ pub async fn run_daemon(state_dir: &Path, interval_secs: u64) -> Result<()> {
             Ok(reconciled) => {
                 if reconciled {
                     needs_startup_reconcile = false;
+                    disk_keeper.poll();
                     poll_background_storage_prereqs(
                         &mut startup_tasks,
                         Duration::from_secs(60),

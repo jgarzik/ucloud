@@ -215,11 +215,20 @@ seal policy after `clud` is active.
 ## Storage pools (`clu df` and `clu storage`)
 
 Ulti-cloud exposes distributed block storage through a three-layer Linux
-model (**Disks → Storage Pools → Volumes**) backed by Longhorn V1 on each
-node's root filesystem (`/var/lib/ucloud/storage`), with a clamped OS reserve
-(`15%`, floored at `15 GiB` / `20%` on `<40 GiB` VMs, capped at `100 GiB`)
-protecting OS daemons and `k3s`:
+model (**Disks → Storage Pools → Volumes**) backed by Longhorn V1, with a
+clamped reserve on each filesystem (`15%`, floored at `15 GiB` / `20%` on
+`<40 GiB` VMs, capped at `100 GiB`) protecting OS daemons and `k3s`:
 
+- **Any disk layout:** Each node works out what its disks can contribute and
+  adds them to the pools of its site. Partitions and RAID arrays stay as they
+  are. Filesystems in use (`ext4` or `xfs`) are shared with the files on them.
+
+  > **Warning:** When a node joins, unused disks, partitions, and arrays are
+  > **erased without asking**, even if they hold old data.
+
+  On a node that is already in the cluster, only blank disks are formatted. Add
+  one and it joins the pools within minutes. `clu node show <node>` lists what
+  is in use, and why other devices are not.
 - **Zero-config defaults:** `ucloud-ctl` auto-maintains one 2-copy pool per
   active site (marking the primary site default, e.g. `ucloud` or
   `ucloud-us`) plus a cluster-wide 1-copy `strict-local` `scratch` pool
@@ -230,7 +239,7 @@ protecting OS daemons and `k3s`:
 - **Inspect storage and manage custom tiers:**
   ```bash
   clu df                           # 1 line per pool (raw, usable, avail)
-  clu df --nodes                   # per-node root filesystem & reserve
+  clu df --nodes                   # per-node filesystems & reserve
   clu df --volumes                 # PVCs and Longhorn replica health
 
   clu sudo
