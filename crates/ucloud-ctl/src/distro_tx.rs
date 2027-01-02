@@ -1004,6 +1004,7 @@ async fn execute_k8s_singleton_driver(
             kubectl_apply_stdin(kc_path, chart_yaml.as_bytes()).await?;
             if phase.package == "longhorn" {
                 wait_longhorn_target_version(
+                    state,
                     kc_path,
                     phase.to_version.as_deref().unwrap_or(""),
                 )
@@ -1158,6 +1159,7 @@ fn render_longhorn_values(
 }
 
 async fn wait_longhorn_target_version(
+    state: &AppState,
     kc_path: &std::path::Path,
     target_version: &str,
 ) -> Result<(), String> {
@@ -1171,7 +1173,7 @@ async fn wait_longhorn_target_version(
             });
             if version_ok
                 && !longhorn_helm_job_active(kc_path).await
-                && longhorn_manager_rollout_converged(kc_path).await
+                && longhorn_manager_rollout_converged(state, kc_path).await
                 && probe_longhorn_ready(Some(kc_path)).await
             {
                 return Ok(());
@@ -1598,7 +1600,8 @@ async fn can_dispatch_node(
         if let Some(kc_path) = state.kubeconfig().filter(|p| p.exists()) {
             if is_longhorn_enabled_for_fleet(state, &merged_nodes)
                 && (longhorn_helm_job_active(kc_path).await
-                    || !longhorn_manager_rollout_converged(kc_path).await
+                    || !longhorn_manager_rollout_converged(state, kc_path)
+                        .await
                     || !probe_longhorn_ready(Some(kc_path)).await)
             {
                 return Ok(false);

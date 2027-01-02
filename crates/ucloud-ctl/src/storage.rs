@@ -24,6 +24,7 @@ use crate::k8s::{
     apply_yaml, kubectl_bin, parse_image_semver, parse_semver_triple,
     platform_bom, probe_k8s_server_version,
 };
+use crate::liveness::silent_node_ids;
 use crate::server::{
     authenticate_caller, effective_node_state, PeerClientCert,
 };
@@ -1035,10 +1036,16 @@ pub async fn probe_longhorn_manager_version(
 }
 
 /// Checks that `longhorn-manager` DaemonSet rollout has fully converged across
-/// all scheduled nodes (preventing mid-rollout minor jumps like `1.12 -> 1.13`).
+/// all nodes that are online (preventing mid-rollout minor jumps like
+/// `1.12 -> 1.13`).
 pub(crate) async fn longhorn_manager_rollout_converged(
+    state: &AppState,
     kc_path: &Path,
 ) -> bool {
+    let Ok(fleet) = state.load_merged_nodes().await else {
+        return false;
+    };
+    let offline_nodes = silent_node_ids(state, &fleet, Utc::now()).len();
     let Ok(out) = Command::new(kubectl_bin())
         .env("KUBECONFIG", kc_path)
         .args([
@@ -1063,6 +1070,17 @@ pub(crate) async fn longhorn_manager_rollout_converged(
     else {
         return false;
     };
+    daemonset_rollout_converged(&val, offline_nodes)
+}
+
+/// Checks a `DaemonSet` object for a finished rollout.
+///
+/// Kubernetes keeps counting the pods that belong on offline nodes, so up to
+/// `offline_nodes` pods may be missing.
+fn daemonset_rollout_converged(
+    val: &serde_json::Value,
+    offline_nodes: usize,
+) -> bool {
     let gen = val
         .pointer("/metadata/generation")
         .and_then(serde_json::Value::as_i64)
@@ -1083,11 +1101,13 @@ pub(crate) async fn longhorn_manager_rollout_converged(
         .pointer("/status/numberReady")
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(0);
+    let offline = i64::try_from(offline_nodes).unwrap_or(i64::MAX);
+    let needed = desired.saturating_sub(offline).max(1);
     gen > 0
         && obs == gen
         && desired > 0
-        && updated == desired
-        && ready == desired
+        && updated >= needed
+        && ready >= needed
 }
 
 /// Returns `true` when k3s's `helm-install-longhorn` Job is still actively
@@ -1166,7 +1186,7 @@ async fn reconcile_longhorn_chart_version(
         let cur_str = format!("{}.{}.{}", cur.0, cur.1, cur.2);
         if cur_str != desired
             && (!probe_longhorn_ready(Some(kc_path)).await
-                || !longhorn_manager_rollout_converged(kc_path).await
+                || !longhorn_manager_rollout_converged(state, kc_path).await
                 || longhorn_helm_job_active(kc_path).await)
         {
             return Ok(());
@@ -1219,7 +1239,7 @@ pub async fn check_longhorn_converged(
     if longhorn_helm_job_active(kc_path).await {
         return Err("Longhorn helm-install job still running".to_string());
     }
-    if !longhorn_manager_rollout_converged(kc_path).await {
+    if !longhorn_manager_rollout_converged(state, kc_path).await {
         return Err(
             "longhorn-manager DaemonSet rollout still converging".to_string()
         );
@@ -2763,6 +2783,31 @@ pub async fn set_node_site(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn daemonset(desired: i64, updated: i64, ready: i64) -> serde_json::Value {
+        serde_json::json!({
+            "metadata": { "generation": 3 },
+            "status": {
+                "observedGeneration": 3,
+                "desiredNumberScheduled": desired,
+                "updatedNumberScheduled": updated,
+                "numberReady": ready,
+            },
+        })
+    }
+
+    #[test]
+    fn rollout_converges_without_the_pods_of_offline_nodes() {
+        // Kubernetes still counts the pods that belong on offline nodes.
+        assert!(daemonset_rollout_converged(&daemonset(9, 7, 7), 2));
+        assert!(!daemonset_rollout_converged(&daemonset(9, 7, 7), 0));
+        assert!(!daemonset_rollout_converged(&daemonset(9, 7, 6), 2));
+        assert!(!daemonset_rollout_converged(&daemonset(9, 6, 7), 2));
+        assert!(
+            !daemonset_rollout_converged(&daemonset(2, 0, 0), 2),
+            "no pod is running anywhere"
+        );
+    }
 
     #[test]
     fn renders_site_confined_and_scratch_longhorn_storage_classes() {
