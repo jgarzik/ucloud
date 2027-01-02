@@ -174,23 +174,31 @@ fn mark_configured(device: &mut BlockDevice, sources: &[String]) {
 
 /// Whether `source`, such as `UUID=...` or `/dev/sdb1`, means this device.
 fn is_named_by(device: &BlockDevice, source: &str) -> bool {
+    // Names in `/dev` can contain `=` too.
+    if source.starts_with('/') {
+        return is_same_file(&device.path, Path::new(source));
+    }
     let Some((tag, value)) = source.split_once('=') else {
-        let real = |path: &Path| std::fs::canonicalize(path).ok();
-        let source = Path::new(source);
-        return source == device.path
-            || (source.starts_with("/dev")
-                && real(source)
-                    .is_some_and(|p| real(&device.path) == Some(p)));
+        return false;
     };
     let name = match tag {
         "UUID" => &device.uuid,
         "LABEL" => &device.label,
         "PARTUUID" => &device.partuuid,
         "PARTLABEL" => &device.partlabel,
+        "ID" => {
+            let link = Path::new("/dev/disk/by-id").join(value);
+            return is_same_file(&device.path, &link);
+        }
         _ => return false,
     };
     name.as_deref()
         .is_some_and(|n| n.eq_ignore_ascii_case(value))
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    a == b || real(a).is_some_and(|a| real(b) == Some(a))
 }
 
 /// How an NVMe disk is connected, such as `nvme-pcie` or `nvme-tcp`. `lsblk`
@@ -374,6 +382,10 @@ mod tests {
         assert!(is_named_by(&partition, "/dev/null"));
         assert!(!is_named_by(&partition, "/dev/zero"));
         assert!(!is_named_by(&partition, "tmpfs"));
+        let link = scratch_file("by-id=1");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        assert!(is_named_by(&partition, &link.to_string_lossy()));
+        std::fs::remove_file(&link).unwrap();
 
         let mut disk = BlockDevice {
             children: vec![partition],
