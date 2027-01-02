@@ -20,7 +20,7 @@ use ucloud_core::{
     DEFAULT_NODE_SITE,
 };
 
-use crate::absence::without_lost;
+use crate::departure::staying_nodes;
 use crate::k8s::{
     apply_yaml, kubectl_bin, parse_image_semver, parse_semver_triple,
     platform_bom, probe_k8s_server_version,
@@ -1359,7 +1359,7 @@ pub async fn reconcile_cluster_storage(
     //    coordinated reboots never recreate StorageClasses), and promote
     //    existing 1-copy volumes ONLY when at least 2 matching nodes are
     //    actually `Ready`.
-    let counted = without_lost(state, nodes)
+    let counted = staying_nodes(state, nodes)
         .await
         .map_err(|e| e.to_string())?;
     let mut default_class_applied = false;
@@ -1432,7 +1432,7 @@ async fn sync_pool_classes_inline(
             ),
         );
     }
-    let Ok(counted) = without_lost(state, nodes).await else {
+    let Ok(counted) = staying_nodes(state, nodes).await else {
         return (false, Some("failed loading nodes for k8s sync".into()));
     };
     for pool in pools_to_sync {
@@ -2257,7 +2257,7 @@ pub async fn get_storage_df(
     let pools = load_storage_pools_readonly(&state, &nodes).await?;
     let all_volumes =
         inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
-    let counted = without_lost(&state, nodes.clone()).await?;
+    let counted = staying_nodes(&state, nodes.clone()).await?;
     let pool_statuses: Vec<StoragePoolStatus> = pools
         .iter()
         .map(|p| compute_pool_status(p, &counted, &all_volumes))
@@ -2351,7 +2351,7 @@ pub async fn list_storage_pools(
     let nodes = load_effective_nodes(&state).await?;
     let pools = load_storage_pools_readonly(&state, &nodes).await?;
     let volumes = inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
-    let counted = without_lost(&state, nodes).await?;
+    let counted = staying_nodes(&state, nodes).await?;
     Ok(Json(
         pools
             .iter()
@@ -2375,7 +2375,7 @@ pub async fn get_storage_pool(
         .find(|p| p.name == name)
         .ok_or_else(|| CtlError::NotFound(format!("storage pool `{name}`")))?;
     let volumes = inspect_k8s_volumes(state.kubeconfig(), &pools, None).await;
-    let counted = without_lost(&state, nodes).await?;
+    let counted = staying_nodes(&state, nodes).await?;
     Ok(Json(compute_pool_status(pool, &counted, &volumes)))
 }
 

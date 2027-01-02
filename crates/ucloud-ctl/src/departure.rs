@@ -13,7 +13,7 @@ use ucloud_core::{
     authorize, Action, NodeId, NodeRecord, NodeRole, NodeState,
 };
 
-use crate::absence::{absence_response, AbsenceView};
+use crate::absence::{absence_response, without_lost, AbsenceView};
 use crate::k8s::{cordon_k8s_node, drain_k8s_node, uncordon_k8s_node};
 use crate::maintenance::load_maintenance_state;
 use crate::removal::reason_to_keep;
@@ -158,36 +158,43 @@ async fn advance(
     else {
         return Ok(());
     };
-    let gone = AbsenceView::load(state, now).await?.is_silent(node);
-    departure.problem = if node.role != NodeRole::Worker {
-        Some("it has become a controller; revoke it by hand".into())
-    } else if gone {
-        Some("it is offline".into())
-    } else {
-        let moved = move_work_off(state, node).await;
-        departure.moved_off = moved.is_ok();
-        moved.err()
-    };
-
-    let may_leave = node.role == NodeRole::Worker
-        && departure.is_due(now)
-        && (departure.moved_off || gone);
-    if may_leave {
-        let keep = reason_to_keep(state, node, now).await?;
-        departure.problem = keep.map(|why| why.text);
-    }
+    departure.problem = reason_to_stay(state, node, &departure, now).await?;
+    departure.moved_off = departure.problem.is_none();
     // An admin may have changed the date in the meantime. That wins.
     if !save_outcome(state, &departure).await? {
         return Ok(());
     }
-    if may_leave
-        && departure.problem.is_none()
+    if departure.is_due(now)
+        && departure.moved_off
         && retire_worker(state, &node.node_id).await?.newly_revoked
     {
         state.store().delete(&until_key(&node.node_id)).await?;
         info!(node = %node.hostname, "node left the cluster as planned");
     }
     Ok(())
+}
+
+/// Moves work off `node` and explains what, if anything, is left on it.
+async fn reason_to_stay(
+    state: &AppState,
+    node: &NodeRecord,
+    departure: &Departure,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, CtlError> {
+    if node.role != NodeRole::Worker {
+        let text = "it has become a controller; revoke it by hand";
+        return Ok(Some(text.into()));
+    }
+    if AbsenceView::load(state, now).await?.is_silent(node) {
+        // Nothing can be drained, and it may still return before its date.
+        if !departure.is_due(now) {
+            return Ok(Some("it is offline".into()));
+        }
+    } else if let Err(problem) = move_work_off(state, node).await {
+        return Ok(Some(problem));
+    }
+    let keep = reason_to_keep(state, node, now).await?;
+    Ok(keep.map(|why| why.text))
 }
 
 /// Records the start of an attempt, so that only one controller makes it and
@@ -239,6 +246,22 @@ async fn move_work_off(
     cordon_k8s_node(state.kubeconfig(), host).await?;
     set_longhorn_eviction(state, host, LonghornEviction::On).await?;
     drain_k8s_node(state.kubeconfig(), host, false, DRAIN_TIMEOUT_SECS).await
+}
+
+/// Drops nodes that new volumes must not rely on: lost ones and leaving ones.
+pub(crate) async fn staying_nodes(
+    state: &AppState,
+    nodes: Vec<NodeRecord>,
+) -> Result<Vec<NodeRecord>, CtlError> {
+    let departures: Vec<Departure> =
+        list_json(state.store(), UNTIL_PREFIX).await?;
+    let mut staying = without_lost(state, nodes).await?;
+    staying.retain(|n| {
+        !departures
+            .iter()
+            .any(|d| d.moving && d.node_id == n.node_id)
+    });
+    Ok(staying)
 }
 
 /// Lists planned departures, soonest first.
@@ -460,6 +483,28 @@ mod tests {
         advance_departures(&state, now).await.unwrap();
         assert_eq!(departure_of(&state, &node).await, None);
         assert!(!is_revoked(&state, &node).await);
+    }
+
+    #[tokio::test]
+    async fn leaving_node_gets_no_new_volume_copies() {
+        let (state, node, now) = cluster().await;
+        let is_counted = || async {
+            let fleet = state.load_merged_nodes().await.unwrap();
+            let staying = staying_nodes(&state, fleet).await.unwrap();
+            staying.iter().any(|n| n.node_id == node.node_id)
+        };
+        schedule_departure(&state, &node.node_id, Some(date(2)), now)
+            .await
+            .unwrap();
+        assert!(is_counted().await, "nothing has moved yet");
+        advance_departures(&state, now).await.unwrap();
+        assert!(!is_counted().await);
+
+        schedule_departure(&state, &node.node_id, None, now)
+            .await
+            .unwrap();
+        advance_departures(&state, now).await.unwrap();
+        assert!(is_counted().await, "it stays after all");
     }
 
     #[tokio::test]
