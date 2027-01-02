@@ -1709,7 +1709,11 @@ fn build_longhorn_node_patch(
             }
         }
         let key = disk_key(&wanted.path);
-        let is_missing = present.is_empty() && !disks.contains_key(&key);
+        let is_missing = present.is_empty()
+            && !disks.contains_key(&key)
+            && !disks
+                .values()
+                .any(|disk| is_on_filesystem(node, disk, &wanted));
         if is_missing && wanted.origin == DiskOrigin::Extra {
             disks_patch.insert(key, new_disk(&wanted));
         }
@@ -1722,6 +1726,26 @@ fn build_longhorn_node_patch(
     }
 
     (!spec_patch.is_empty()).then(|| serde_json::json!({ "spec": spec_patch }))
+}
+
+/// Whether an admin's own `disk` is on the filesystem that `wanted` is for.
+/// Longhorn uses only one disk of each filesystem.
+fn is_on_filesystem(
+    node: &NodeRecord,
+    disk: &serde_json::Value,
+    wanted: &WantedDisk,
+) -> bool {
+    let caps = &node.capabilities;
+    let mountpoint_of = |path: &str| {
+        caps.root_fs
+            .iter()
+            .chain(&caps.data_filesystems)
+            .map(|fs| Path::new(&fs.mountpoint))
+            .filter(|at| Path::new(path).starts_with(at))
+            .max_by_key(|at| at.as_os_str().len())
+    };
+    let at = mountpoint_of(disk_path(disk));
+    at.is_some() && at == mountpoint_of(&wanted.path)
 }
 
 /// The changes that a disk known to Longhorn needs, if any.
@@ -3619,6 +3643,13 @@ mod tests {
         known["allowScheduling"] = false.into();
         lh["spec"]["disks"][key] = known;
         assert!(build_longhorn_node_patch(&lh, &node, None).is_none());
+
+        // An admin's own disk already uses this filesystem.
+        let mut own = lh.clone();
+        own["spec"]["disks"] = serde_json::json!({
+            "by-admin": { "path": "/data", "tags": [] },
+        });
+        assert!(build_longhorn_node_patch(&own, &node, None).is_none());
 
         // A disk that went missing stays, since it may hold the last copy.
         node.capabilities.data_filesystems.clear();

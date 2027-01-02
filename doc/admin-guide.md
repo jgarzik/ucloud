@@ -233,11 +233,12 @@ clamped reserve on each filesystem (`15%`, floored at `15 GiB` / `20%` on
   > it on a server that is wired to a disk enclosure it shares with others.
 
   Mounted `ext4` and `xfs` filesystems are shared with the files on them.
-  Partitions and RAID arrays keep their layout. Later, the node also formats
-  blank disks within about a minute of being added, but no others.
+  Partitions and RAID arrays keep their layout. Devices listed in `/etc/fstab`
+  are never erased, so remove the entry of an old disk first. Later, the node
+  also formats blank disks within about a minute of being added, but no others.
   `clu node show <node>` lists what is in use, and why other devices are not.
-  The choice is made when a node is added. To change it, remove the node and
-  add it again.
+  The choice is made when a node is added. To change it, remove the node and add
+  it again.
 - **Zero-config defaults:** `ucloud-ctl` auto-maintains one 2-copy pool per
   active site (marking the primary site default, e.g. `ucloud` or
   `ucloud-us`) plus a cluster-wide 1-copy `strict-local` `scratch` pool

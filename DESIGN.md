@@ -260,12 +260,15 @@ legible at 1, 10, or 2,000 nodes:
   are there, unless users other than root could replace that folder. Unused
   devices are formatted and mounted below `/var/lib/ucloud/disks`. While a node
   joins, that includes devices with old data. Later an admin may be working with
-  a disk, so only whole disks that are blank are taken. The kernel decides what
+  a disk, so only whole disks that are blank are taken, and none if another
+  volume driver could have attached them for a pod. The kernel decides what
   counts as unused: a device is formatted only after it was opened exclusively.
-  Boot partitions, swap, volume group and inactive RAID members, and disks that
-  are removable or not known to be local are never touched. Each filesystem
-  becomes one Longhorn disk. `ucloud-ctl` adds these disks but never removes
-  one, because it may hold the last copy of a volume.
+  Never touched are boot partitions, swap, volume group and inactive RAID
+  members, devices that `fstab` or `crypttab` lists, disks that several
+  connections lead to, and disks that are removable or not known to be local.
+  Each filesystem becomes one Longhorn disk, unless an admin already made one
+  there. `ucloud-ctl` adds these disks but never removes one, because it may
+  hold the last copy of a volume.
 - **Capacity:** `clud` reports honest
   `stat -f` totals (`total`, `used`, `available`), OS disk media type
   (`nvme`/`ssd`/`hdd`), and a clamped OS/container reserve (`15%`, floored

@@ -5,7 +5,7 @@
 //! module only decides; the kernel has the last word, because a device is only
 //! formatted after it could be opened exclusively.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -57,12 +57,31 @@ pub struct BlockDevice {
     pub tran: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Identifies the disk itself, however many connections lead to it.
+    #[serde(default)]
+    pub wwn: Option<String>,
+    #[serde(default)]
+    pub serial: Option<String>,
     #[serde(default)]
     pub fstype: Option<String>,
     #[serde(default)]
     pub pttype: Option<String>,
     #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub partuuid: Option<String>,
+    #[serde(default)]
+    pub partlabel: Option<String>,
+    #[serde(default)]
     pub mountpoints: Vec<Option<String>>,
+    /// Which folder of the filesystem is visible at each mount point.
+    #[serde(default)]
+    pub fsroots: Vec<Option<String>>,
+    /// Whether `/etc/fstab` or `/etc/crypttab` names this device.
+    #[serde(skip)]
+    pub is_configured: bool,
     #[serde(default)]
     pub children: Vec<BlockDevice>,
 }
@@ -95,6 +114,8 @@ pub enum SkipReason {
     Swap,
     ReadOnly,
     MaybeShared,
+    SeenTwice,
+    Configured,
     UnsupportedFilesystem,
     PartOfRaid,
     PartOfLvm,
@@ -109,6 +130,8 @@ impl fmt::Display for SkipReason {
             Self::Swap => "used as swap",
             Self::ReadOnly => "read-only",
             Self::MaybeShared => "may be removable or shared",
+            Self::SeenTwice => "two connections may lead to this disk",
+            Self::Configured => "listed in fstab or crypttab but not in use",
             Self::UnsupportedFilesystem => "filesystem is not supported",
             Self::PartOfRaid => "belongs to a RAID that is not running",
             Self::PartOfLvm => "belongs to a volume group",
@@ -130,66 +153,107 @@ pub struct Finding {
 /// arrays and logical volumes that nothing else is built on.
 #[must_use]
 pub fn analyze(disks: &[BlockDevice], occasion: Occasion) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    // An array appears below each of its disks.
-    let mut seen = BTreeSet::new();
+    let repeated = repeated_identities(disks);
+    let mut findings = BTreeMap::new();
     for disk in disks.iter().filter(|d| !is_ignored(d)) {
-        collect(disk, disk, occasion, &mut seen, &mut findings);
+        let risk = if disk.rm || !is_local(disk) {
+            Some(SkipReason::MaybeShared)
+        } else if identity(disk).is_some_and(|id| repeated.contains(id)) {
+            Some(SkipReason::SeenTwice)
+        } else {
+            None
+        };
+        let context = DiskContext {
+            disk,
+            risk,
+            occasion,
+        };
+        collect(disk, &context, &mut findings);
     }
-    findings
+    findings.into_values().collect()
+}
+
+/// What matters about a disk for everything that is built on it.
+#[derive(Clone, Copy)]
+struct DiskContext<'a> {
+    disk: &'a BlockDevice,
+    /// Why nothing on this disk may be erased.
+    risk: Option<SkipReason>,
+    occasion: Occasion,
+}
+
+fn identity(disk: &BlockDevice) -> Option<&str> {
+    let ids = [&disk.wwn, &disk.serial].into_iter().flatten();
+    ids.map(|id| id.trim()).find(|id| !id.is_empty())
+}
+
+/// Identities that several disks have. The kernel lists a disk once for each
+/// connection that leads to it, unless multipathing combines them.
+fn repeated_identities(disks: &[BlockDevice]) -> BTreeSet<&str> {
+    let mut seen = BTreeSet::new();
+    disks
+        .iter()
+        .filter_map(identity)
+        .filter(|id| !seen.insert(*id))
+        .collect()
 }
 
 fn collect(
     device: &BlockDevice,
-    disk: &BlockDevice,
-    occasion: Occasion,
-    seen: &mut BTreeSet<String>,
-    findings: &mut Vec<Finding>,
+    context: &DiskContext<'_>,
+    findings: &mut BTreeMap<String, Finding>,
 ) {
-    for child in &device.children {
-        collect(child, disk, occasion, seen, findings);
+    let mut context = *context;
+    if device.kind == "mpath" {
+        context.risk = Some(SkipReason::MaybeShared);
     }
-    let holds_data = device.children.is_empty() || !mounts(device).is_empty();
-    if holds_data && seen.insert(device.name.clone()) {
-        findings.push(Finding {
-            device: device.name.clone(),
-            path: device.path.clone(),
-            size_bytes: device.size,
-            verdict: judge(device, disk, occasion),
-        });
+    for child in &device.children {
+        collect(child, &context, findings);
+    }
+    if !device.children.is_empty() && mounts(device).is_empty() {
+        return;
+    }
+    let finding = Finding {
+        device: device.name.clone(),
+        path: device.path.clone(),
+        size_bytes: device.size,
+        verdict: judge(device, &context),
+    };
+    // An array appears below each of its disks. All of them must allow erasing.
+    let known = findings.get(&device.name);
+    if known.is_none_or(|known| known.verdict == Verdict::Claim) {
+        findings.insert(device.name.clone(), finding);
     }
 }
 
-fn judge(
-    device: &BlockDevice,
-    disk: &BlockDevice,
-    occasion: Occasion,
-) -> Verdict {
+fn judge(device: &BlockDevice, context: &DiskContext<'_>) -> Verdict {
     if let Some(verdict) = judge_mounted(device) {
         return verdict;
     }
-    let has_type = |kind: &str| device.fstype.as_deref() == Some(kind);
+    let disk = context.disk;
+    let fstype = device.fstype.as_deref().unwrap_or_default();
     let is_whole_disk = device.name == disk.name;
     let is_blank = is_empty(device.fstype.as_deref())
         && is_empty(device.pttype.as_deref());
+    let must_be_blank = context.occasion == Occasion::Running;
 
     let reason = if device.size < MIN_USEFUL_BYTES {
         SkipReason::TooSmall
     } else if disk.ro || device.ro {
         SkipReason::ReadOnly
-    } else if disk.rm
-        || !is_local(disk)
-        || device.kind == "mpath"
-        || has_type("mpath_member")
-    {
+    } else if let Some(risk) = context.risk {
+        risk
+    } else if fstype == "mpath_member" {
         SkipReason::MaybeShared
-    } else if has_type("swap") {
+    } else if fstype == "swap" {
         SkipReason::Swap
-    } else if has_type("linux_raid_member") {
+    } else if fstype.ends_with("_raid_member") {
         SkipReason::PartOfRaid
-    } else if has_type("LVM2_member") {
+    } else if fstype == "LVM2_member" {
         SkipReason::PartOfLvm
-    } else if occasion == Occasion::Running && !(is_whole_disk && is_blank) {
+    } else if device.is_configured {
+        SkipReason::Configured
+    } else if must_be_blank && !(is_whole_disk && is_blank) {
         SkipReason::HasContent
     } else {
         return Verdict::Claim;
@@ -218,7 +282,8 @@ fn judge_mounted(device: &BlockDevice) -> Option<Verdict> {
     }
     // Kubernetes may mount parts of a shared filesystem elsewhere too.
     let usable = mounts.iter().filter(|m| !is_for_system_only(m));
-    let Some(mountpoint) = usable.min_by_key(|m| m.len()) else {
+    let preference = |m: &&&str| (!shows_everything(device, m), m.len());
+    let Some(mountpoint) = usable.min_by_key(preference) else {
         return skip(SkipReason::System);
     };
     if device.ro {
@@ -242,6 +307,17 @@ fn mounts(device: &BlockDevice) -> Vec<&str> {
         .flatten()
         .map(String::as_str)
         .collect()
+}
+
+/// Whether `mountpoint` is not just a bind mount of some folder or file.
+fn shows_everything(device: &BlockDevice, mountpoint: &str) -> bool {
+    device
+        .mountpoints
+        .iter()
+        .zip(&device.fsroots)
+        .any(|(at, root)| {
+            at.as_deref() == Some(mountpoint) && root.as_deref() == Some("/")
+        })
 }
 
 /// Whether volumes must not be stored here: the system needs the space to
@@ -324,6 +400,14 @@ mod tests {
         found.retain(|f| f.device == name);
         assert_eq!(found.len(), 1, "{name} must be judged once");
         found.remove(0).verdict
+    }
+
+    fn verdicts(
+        disks: &[BlockDevice],
+        occasion: Occasion,
+    ) -> Vec<(String, Verdict)> {
+        let found = analyze(disks, occasion).into_iter();
+        found.map(|f| (f.device, f.verdict)).collect()
     }
 
     /// What happens to a second disk next to a normal OS disk.
@@ -509,5 +593,94 @@ mod tests {
             "fstype": null, "pttype": null, "mountpoints": [null]}"#;
         let disk: BlockDevice = serde_json::from_str(raw).unwrap();
         assert_eq!(second_disk(disk, Occasion::Running), Verdict::Claim);
+    }
+
+    #[test]
+    fn everything_on_a_shared_disk_is_shared() {
+        let mut lun = device("sda", "disk", TIB);
+        lun.tran = Some("sas".into());
+        let mut map = device("mpatha", "mpath", TIB);
+        map.children = vec![device("mpatha-part1", "part", TIB)];
+        lun.children = vec![map];
+        assert_eq!(
+            verdicts(&[lun], Occasion::Joining),
+            [(
+                "mpatha-part1".to_string(),
+                Verdict::Skip(SkipReason::MaybeShared)
+            )]
+        );
+
+        // A volume that spans a local and a network disk.
+        let volume = device("vg-data", "lvm", TIB);
+        let mut local = device("sda", "disk", TIB);
+        local.tran = Some("sata".into());
+        local.children = vec![volume.clone()];
+        let mut remote = device("sdb", "disk", TIB);
+        remote.tran = Some("iscsi".into());
+        remote.children = vec![volume];
+        assert_eq!(
+            verdicts(&[local, remote], Occasion::Joining),
+            [(
+                "vg-data".to_string(),
+                Verdict::Skip(SkipReason::MaybeShared)
+            )]
+        );
+    }
+
+    #[test]
+    fn disk_that_is_seen_twice_is_never_claimed() {
+        let path_to_disk = |name: &str, wwn: &str| {
+            let mut disk = device(name, "disk", TIB);
+            disk.wwn = Some(wwn.into());
+            // Namespaces of one NVMe disk have the same serial number.
+            disk.serial = Some("S1".into());
+            disk
+        };
+        let disks = [
+            path_to_disk("sdb", "0x5000"),
+            path_to_disk("sdc", "0x5000"),
+            path_to_disk("sdd", "0x6000"),
+        ];
+        let twice = Verdict::Skip(SkipReason::SeenTwice);
+        assert_eq!(
+            verdicts(&disks, Occasion::Joining),
+            [
+                ("sdb".to_string(), twice.clone()),
+                ("sdc".to_string(), twice),
+                ("sdd".to_string(), Verdict::Claim)
+            ]
+        );
+    }
+
+    #[test]
+    fn device_that_the_node_is_configured_to_use_is_left_alone() {
+        let mut disk = with_fs(device("sdb", "disk", TIB), "ext4");
+        disk.is_configured = true;
+        assert_eq!(
+            verdicts(&[disk], Occasion::Joining),
+            [("sdb".to_string(), Verdict::Skip(SkipReason::Configured))]
+        );
+    }
+
+    #[test]
+    fn firmware_raid_members_are_never_claimed() {
+        for kind in ["isw_raid_member", "ddf_raid_member"] {
+            let disk = with_fs(device("sdb", "disk", TIB), kind);
+            assert_eq!(
+                verdicts(&[disk], Occasion::Joining),
+                [("sdb".to_string(), Verdict::Skip(SkipReason::PartOfRaid))]
+            );
+        }
+    }
+
+    #[test]
+    fn bind_mounts_do_not_change_where_volumes_go() {
+        let mut disk = mounted(device("sdb", "disk", TIB), "xfs", "/data/big");
+        disk.mountpoints.insert(0, Some("/srv".into()));
+        disk.fsroots = vec![Some("/www".into()), Some("/".into())];
+        assert_eq!(
+            verdicts(&[disk], Occasion::Running),
+            [("sdb".to_string(), share("/data/big"))]
+        );
     }
 }

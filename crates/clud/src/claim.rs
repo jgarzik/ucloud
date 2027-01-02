@@ -19,6 +19,11 @@ use crate::os::{run_cmd, run_cmd_with_timeout, write_file_mode};
 /// Where claimed disks are mounted.
 pub const DISKS_DIR: &str = "/var/lib/ucloud/disks";
 const FSTAB: &str = "/etc/fstab";
+const CRYPTTAB: &str = "/etc/crypttab";
+
+/// Kubernetes volume drivers of this node announce themselves here.
+const VOLUME_DRIVERS: &str = "/var/lib/kubelet/plugins_registry";
+const LONGHORN_DRIVER: &str = "driver.longhorn.io";
 
 /// A broken disk can block `lsblk` for minutes.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,37 +66,64 @@ pub fn claim_failure(device: &str) -> Option<String> {
 /// Claims all unused disks. Problems are logged, and each disk is tried once
 /// for as long as it stays attached. The node is useful without it.
 pub fn claim_unused_disks(occasion: Occasion) {
-    let disks = match list_block_devices() {
-        Ok(disks) => disks,
-        Err(err) => {
-            warn!(error = %format!("{err:#}"), "cannot look for unused disks");
-            return;
-        }
+    let mut tried = BTreeSet::new();
+    // Formatting takes a while, and a name can come to mean another disk. So
+    // all disks are looked at again before each one.
+    loop {
+        let findings = match find_claimable(occasion) {
+            Ok(findings) => findings,
+            Err(err) => {
+                let error = format!("{err:#}");
+                warn!(error, "cannot look for unused disks");
+                return;
+            }
+        };
+        let untried = findings.into_iter().find(|finding| {
+            claim_failure(&finding.device).is_none()
+                && !tried.contains(&finding.device)
+        });
+        let Some(finding) = untried else { return };
+        try_to_claim(&finding, occasion);
+        tried.insert(finding.device);
+    }
+}
+
+fn find_claimable(occasion: Occasion) -> Result<Vec<Finding>> {
+    let attempts = match occasion {
+        // There is no second chance to use disks that have old data.
+        Occasion::Joining => 5,
+        Occasion::Running => 1,
     };
-    let findings = analyze(&disks, occasion);
+    let mut disks = list_block_devices();
+    for _ in 1..attempts {
+        if disks.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        disks = list_block_devices();
+    }
+    let mut findings = analyze(&disks?, occasion);
     failures()
         .retain(|device, _| findings.iter().any(|f| f.device == *device));
+    findings.retain(|finding| finding.verdict == Verdict::Claim);
+    Ok(findings)
+}
 
-    for finding in findings {
-        let device = &finding.device;
-        if finding.verdict != Verdict::Claim || claim_failure(device).is_some()
-        {
-            continue;
-        }
-        match claim(&finding, occasion) {
-            Ok(at) => info!(device, at = %at.display(), "claimed unused disk"),
-            Err(err) => {
-                let reason = format!("{err:#}");
-                warn!(device, reason, "left disk alone");
-                failures().insert(device.clone(), reason);
-            }
+fn try_to_claim(finding: &Finding, occasion: Occasion) {
+    let device = &finding.device;
+    match claim(finding, occasion) {
+        Ok(at) => info!(device, at = %at.display(), "claimed unused disk"),
+        Err(err) => {
+            let reason = format!("{err:#}");
+            warn!(device, reason, "left disk alone");
+            failures().insert(device.clone(), reason);
         }
     }
 }
 
 pub fn list_block_devices() -> Result<Vec<BlockDevice>> {
-    let columns = "NAME,PATH,SIZE,RO,RM,TYPE,TRAN,MODEL,FSTYPE,PTTYPE,\
-                   MOUNTPOINTS";
+    let columns = "NAME,PATH,SIZE,RO,RM,TYPE,TRAN,MODEL,WWN,SERIAL,FSTYPE,\
+                   PTTYPE,UUID,LABEL,PARTUUID,PARTLABEL,MOUNTPOINTS,FSROOTS";
     let raw = run_cmd_with_timeout(
         "lsblk",
         &["--json", "--bytes", "--output", columns],
@@ -100,12 +132,65 @@ pub fn list_block_devices() -> Result<Vec<BlockDevice>> {
     .context("listing disks failed or took too long")?;
     let mut tree: Lsblk =
         serde_json::from_str(&raw).context("reading the list of disks")?;
+    let configured = configured_sources()?;
     for disk in &mut tree.blockdevices {
         if disk.name.starts_with("nvme") {
             disk.tran = nvme_transport(Path::new("/sys/block"), &disk.name);
         }
+        mark_configured(disk, &configured);
     }
     Ok(tree.blockdevices)
+}
+
+/// The devices that this node mounts or unlocks when it boots, in the notation
+/// of `fstab`. Without one of them, it may not boot.
+fn configured_sources() -> Result<Vec<String>> {
+    let read = |path: &str| match std::fs::read_to_string(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
+        other => other.with_context(|| format!("reading {path}")),
+    };
+    let mut sources = column(&read(FSTAB)?, 0);
+    sources.extend(column(&read(CRYPTTAB)?, 1));
+    Ok(sources)
+}
+
+/// One column of a table such as `fstab`, without comments.
+fn column(table: &str, index: usize) -> Vec<String> {
+    table
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.split_whitespace().nth(index))
+        .map(|field| field.replace('"', "").replace("\\040", " "))
+        .collect()
+}
+
+fn mark_configured(device: &mut BlockDevice, sources: &[String]) {
+    device.is_configured =
+        sources.iter().any(|source| is_named_by(device, source));
+    for child in &mut device.children {
+        mark_configured(child, sources);
+    }
+}
+
+/// Whether `source`, such as `UUID=...` or `/dev/sdb1`, means this device.
+fn is_named_by(device: &BlockDevice, source: &str) -> bool {
+    let Some((tag, value)) = source.split_once('=') else {
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        let source = Path::new(source);
+        return source == device.path
+            || (source.starts_with("/dev")
+                && real(source)
+                    .is_some_and(|p| real(&device.path) == Some(p)));
+    };
+    let name = match tag {
+        "UUID" => &device.uuid,
+        "LABEL" => &device.label,
+        "PARTUUID" => &device.partuuid,
+        "PARTLABEL" => &device.partlabel,
+        _ => return false,
+    };
+    name.as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case(value))
 }
 
 /// How an NVMe disk is connected, such as `nvme-pcie` or `nvme-tcp`. `lsblk`
@@ -139,8 +224,13 @@ fn is_nvme_controller(name: &str) -> bool {
 fn claim(finding: &Finding, occasion: Occasion) -> Result<PathBuf> {
     let path = finding.path.as_path();
     let mut device = open_unused(path)?;
-    if occasion == Occasion::Running && !is_blank(&mut device)? {
-        bail!("it has content without a known format");
+    if occasion == Occasion::Running {
+        if !is_blank(&mut device)? {
+            bail!("it has content without a known format");
+        }
+        if has_other_volume_drivers(Path::new(VOLUME_DRIVERS)) {
+            bail!("another volume driver may have attached it for a pod");
+        }
     }
     // The tools below open the device exclusively themselves.
     drop(device);
@@ -152,6 +242,17 @@ fn claim(finding: &Finding, occasion: Occasion) -> Result<PathBuf> {
     mount_at_every_boot(Path::new(FSTAB), id, &mountpoint)?;
     run_cmd("mount", &[&mountpoint.to_string_lossy()])?;
     Ok(mountpoint)
+}
+
+/// Whether a driver other than Longhorn can attach disks to this node. Until a
+/// pod uses such a disk, it looks like one that an admin added.
+fn has_other_volume_drivers(registry: &Path) -> bool {
+    std::fs::read_dir(registry).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            !name.to_string_lossy().starts_with(LONGHORN_DRIVER)
+        })
+    })
 }
 
 fn open_unused(path: &Path) -> Result<File> {
@@ -249,6 +350,50 @@ mod tests {
         let found = found.each_ref().map(Option::as_deref);
         let pcie = Some("nvme-pcie");
         assert_eq!(found, [pcie, Some("nvme-tcp"), pcie, None, None]);
+    }
+
+    #[test]
+    fn devices_in_fstab_and_crypttab_are_recognized() {
+        let fstab = "# /dev/sda1 was here\n\
+                     UUID=ABCD-1 /data ext4 defaults 0 2\n\
+                     LABEL=\"my\\040disk\" /big xfs noauto 0 0\n\
+                     /dev/null /odd ext4 defaults 0 0\n\n";
+        let sources = column(fstab, 0);
+        assert_eq!(sources, ["UUID=ABCD-1", "LABEL=my disk", "/dev/null"]);
+        assert_eq!(column("vault UUID=x none luks", 1), ["UUID=x"]);
+
+        let mut partition = BlockDevice {
+            uuid: Some("abcd-1".into()),
+            ..Default::default()
+        };
+        assert!(is_named_by(&partition, "UUID=ABCD-1"));
+        assert!(!is_named_by(&partition, "PARTUUID=ABCD-1"));
+        partition.label = Some("my disk".into());
+        assert!(is_named_by(&partition, "LABEL=my disk"));
+        partition.path = "/dev/../dev/null".into();
+        assert!(is_named_by(&partition, "/dev/null"));
+        assert!(!is_named_by(&partition, "/dev/zero"));
+        assert!(!is_named_by(&partition, "tmpfs"));
+
+        let mut disk = BlockDevice {
+            children: vec![partition],
+            ..Default::default()
+        };
+        mark_configured(&mut disk, &sources);
+        assert!(!disk.is_configured && disk.children[0].is_configured);
+    }
+
+    #[test]
+    fn volume_drivers_other_than_longhorn_are_noticed() {
+        let registry = scratch_file("drivers");
+        assert!(!has_other_volume_drivers(&registry));
+        std::fs::create_dir(&registry).unwrap();
+        let add = |name| std::fs::write(registry.join(name), "").unwrap();
+        add("driver.longhorn.io-reg.sock");
+        assert!(!has_other_volume_drivers(&registry));
+        add("ebs.csi.aws.com-reg.sock");
+        assert!(has_other_volume_drivers(&registry));
+        std::fs::remove_dir_all(&registry).unwrap();
     }
 
     #[test]
