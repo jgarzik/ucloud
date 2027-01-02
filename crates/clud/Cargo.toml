@@ -46,4 +46,5 @@ ucloud-core.workspace = true
 ucloud-distro.workspace = true
 ucloud-manifest.workspace = true
 ucloud-pki.workspace = true
+uuid.workspace = true
 zeroize.workspace = true

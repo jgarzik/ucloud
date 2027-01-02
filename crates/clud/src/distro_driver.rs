@@ -696,6 +696,12 @@ mod tests {
         fn ensure_storage_host_prereqs(&self) -> Result<()> {
             Ok(())
         }
+        fn prepare_contribution(
+            &self,
+            _: &[ucloud_core::DiskDevice],
+        ) -> crate::sharing::Contribution {
+            crate::sharing::Contribution::default()
+        }
         fn collect_capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::default()
         }

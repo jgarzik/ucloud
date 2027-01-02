@@ -49,6 +49,15 @@ Steps, in build order:
    - Public hostnames can use Let's Encrypt once an admin turns it on. It is an
      outside service and it publishes the hostnames.
 
+## Node disks (`clu node add --storage`)
+
+- Let an admin turn it on for a node that is already in the cluster.
+- Finish a disk that was interrupted while it was being formatted. It now
+  counts as a disk with content.
+- Leave disks that Longhorn reports as not ready out of pool capacity. One
+  case is a replaced disk that is mounted at the same place as the old one.
+- Measure filesystems without delaying heartbeats when a disk hangs.
+
 ## Phase 2B: Shared POSIX, object storage, and off-cluster backups
 
 *(Phase 2A shipped Longhorn V1 distributed block storage, declarative
@@ -58,10 +67,8 @@ and automatic 1 -> 2 replica promotion.)*
 - S3-compatible object storage via Garage (Rust, CRDT-based multi-site
   replication) or SeaweedFS, plus optional multi-node shared POSIX `/home`
   filesystems and off-site Longhorn snapshot backups.
-- Optional automated wiping, formatting, and claiming of unclaimed raw
-  non-OS block devices as extra Longhorn disks under the total node
-  ownership contract, plus automatic AMD/NVIDIA Kubernetes GPU device plugin
-  deployment and optional GPU node taints.
+- Automatic AMD/NVIDIA Kubernetes GPU device plugin deployment and optional
+  GPU node taints.
 - Automated `ucloud-etcd` Raft snapshots replicated off-cluster and referenced
   in Global Manifest recovery metadata.
 

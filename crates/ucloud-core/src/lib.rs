@@ -24,7 +24,8 @@ pub use model::{
     MaintenanceState, NodeCapabilities, NodeRecord, NodeRole, NodeState,
     NodeStatusRecord, PrincipalRecord, RebootLockRecord, RebootPhase,
     RootFilesystemStats, StorageMediaFilter, StoragePoolRecord, TokenPurpose,
-    WgDeviceRecord, WireGuardPeer, DEFAULT_NODE_SITE, DETECTING_SITE,
+    UnusedDevice, WgDeviceRecord, WireGuardPeer, DEFAULT_NODE_SITE,
+    DETECTING_SITE,
 };
 pub use rbac::{
     authorize, Action, CallerIdentity, PolicyConstraints, PrincipalKind, Role,

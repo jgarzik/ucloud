@@ -875,6 +875,10 @@ struct NodeAddArgs {
     /// End of a rental: the worker leaves at 00:00 UTC on this date.
     #[arg(long, value_name = "YYYY-MM-DD")]
     until: Option<chrono::NaiveDate>,
+    /// DESTRUCTIVE: erase all unused disks of this node, without asking, and
+    /// store volumes on them and on its mounted data filesystems.
+    #[arg(long)]
+    storage: bool,
     /// Optional WireGuard endpoint (`host` or `host:port`; auto-inferred from `--ssh`, or `none` for NAT-only).
     #[arg(long)]
     node_endpoint: Option<String>,
@@ -908,7 +912,7 @@ struct NodeAddArgs {
 #[derive(Subcommand)]
 enum NodeCmd {
     /// Register a new node and join via SSH (or emit pull-join artifacts).
-    Add(NodeAddArgs),
+    Add(Box<NodeAddArgs>),
     /// List registered nodes, endpoints, hardware summary, and mesh IPs.
     #[command(visible_alias = "ls")]
     List {
@@ -1816,7 +1820,8 @@ async fn dispatch_node(
 ) -> Result<()> {
     let org_name = org.as_deref();
     match action {
-        NodeCmd::Add(a) => {
+        NodeCmd::Add(args) => {
+            let a = *args;
             commands::cmd_node_add(NodeAddOpts {
                 org,
                 endpoint,
@@ -1824,6 +1829,7 @@ async fn dispatch_node(
                 role: a.role.into(),
                 site: a.site,
                 until: a.until,
+                claim_storage: a.storage,
                 node_endpoint: a.node_endpoint,
                 keep_breakglass_ssh: a.keep_breakglass_ssh,
                 out_dir: a.out_dir,

@@ -10,7 +10,9 @@ use ucloud_core::{MaintenancePolicy, NodeId, NodeRole};
 use ucloud_pki::{generate_p384_csr, PqPskKeypair, WireGuardKeypair};
 
 use crate::bootstrap::{install_clud_service, install_k3s_agent};
+use crate::claim::claim_unused_disks;
 use crate::daemon::NodeStateFile;
+use crate::disks::Occasion;
 use crate::os::{
     firewall_peer_sets, write_file_mode, FirewallSpec, OsDriver,
     UbuntuLtsDriver,
@@ -102,6 +104,9 @@ pub async fn run_join(bundle_path: &Path) -> Result<()> {
             "controller nodes must join via `clu sudo -- clu node add \
              --role controller --ssh <target>` (CSR ceremony)"
         );
+    }
+    if bundle.claim_storage {
+        claim_unused_disks(Occasion::Joining);
     }
     install_k3s_agent(
         &driver,
@@ -204,6 +209,7 @@ fn persist_joined_node(
         expose_public_ingress: false,
         allow_breakglass_ssh: bundle.keep_breakglass_ssh,
         applied_allow_breakglass_ssh,
+        claim_storage: bundle.claim_storage,
     };
     write_file_mode(
         &node_dir.join("state.json"),

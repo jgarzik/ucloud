@@ -863,6 +863,7 @@ fn build_genesis_apply_payload(
         ha_join: None,
         admin_csr_pem: Some(admin_csr_pem),
         admin_principal_id: Some(PrincipalId::new()),
+        claim_storage: false,
     }
 }
 
@@ -1479,9 +1480,8 @@ async fn sign_and_commit_promotion(
         &infra_ca_cert,
     )?;
 
-    // `/promote/commit` synchronously cordons and drains the node (120s max)
-    // before adding the Raft learner; give the HTTP request ample headroom and
-    // avoid blind retries after transmission.
+    // `/promote/commit` synchronously cordons and drains the node before
+    // adding the Raft learner. Avoid blind retries after transmission.
     let commit_path = format!("/v1/nodes/{}/promote/commit", node.node_id);
     let _: NodePromotionStatusResponse = client
         .post_json_non_idempotent_with_timeout(
@@ -1498,8 +1498,11 @@ async fn sign_and_commit_promotion(
     Ok(())
 }
 
+/// The controller works for up to 6 minutes before it answers: it moves two
+/// single-pod Longhorn deployments (105 s each), and then drains the node
+/// (120 s). If `clu` gives up first, the promotion stops half-way.
 fn promote_commit_timeout() -> std::time::Duration {
-    std::time::Duration::from_secs(180)
+    std::time::Duration::from_secs(600)
 }
 
 async fn poll_promotion_phase(
@@ -1544,6 +1547,8 @@ pub struct ControllerAddOpts {
     pub endpoint: Option<String>,
     pub hostname: String,
     pub site: Option<String>,
+    /// Erase unused disks, and use all storage of the node.
+    pub claim_storage: bool,
     pub node_endpoint: Option<String>,
     pub ssh: SshTarget,
     pub stage_bins: Option<PathBuf>,
@@ -1606,7 +1611,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         &org_root.org_id,
         &opts.hostname,
     )?;
-    let (node_id, payload) = register_ha_controller_and_build_payload(
+    let (node_id, mut payload) = register_ha_controller_and_build_payload(
         &mut client,
         &current,
         &root_kp,
@@ -1619,6 +1624,7 @@ pub async fn cmd_node_add_controller(opts: ControllerAddOpts) -> Result<()> {
         csrs,
     )
     .await?;
+    payload.claim_storage = opts.claim_storage;
     println!(
         "Stage 2b: starting HA controller `{}` (wg_ip={assigned_wg_ip})...",
         opts.hostname
@@ -1754,6 +1760,7 @@ fn build_ha_controller_payload(
         }),
         admin_csr_pem: None,
         admin_principal_id: None,
+        claim_storage: false,
     }
 }
 
@@ -2101,7 +2108,7 @@ mod tests {
         // Server-side `cordon_and_drain_for_promotion` allows up to 120s for
         // `kubectl drain` plus cordon + Raft member add overhead.
         assert!(
-            promote_commit_timeout() >= std::time::Duration::from_secs(150)
+            promote_commit_timeout() >= std::time::Duration::from_secs(360)
         );
     }
 

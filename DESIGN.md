@@ -54,9 +54,10 @@ co-tenancy:
   `nftables` (including IMDS drops and SSH sealing), WireGuard `wg0`,
   `sysctl`, `unattended-upgrades` with quorum-safe coordinated reboots, and
   zero-SSH rolling `ucloud-node` (`.deb`), `ucloud-etcd`, and `k3s`
-  upgrades. Active unowned-file and package pruning, automated raw-disk
-  formatting, and bare-metal firmware updates (`fwupd`) are tracked in
-  [doc/roadmap.md](doc/roadmap.md).
+  upgrades. On nodes added with `--storage`, it also erases and formats unused
+  disks for the storage pools.
+  Active unowned-file and package pruning and bare-metal firmware updates
+  (`fwupd`) are tracked in [doc/roadmap.md](doc/roadmap.md).
 
 ### Single-server Linux experience at cluster scale
 
@@ -250,13 +251,30 @@ Ulti-cloud models distributed storage after single-server Linux LVM/ZFS
 (`PV -> VG -> LV` / `vdev -> zpool -> dataset`) so cluster storage stays
 legible at 1, 10, or 2,000 nodes:
 
-- **Node storage (Disks / root filesystem):** Each node contributes free
-  space from its existing root filesystem (`/var/lib/ucloud/storage`,
-  typically RAID1) with no repartitioning required. `clud` reports honest
+- **Node storage (Disks):** A node contributes its main filesystem, below
+  `/var/lib/ucloud/storage`. Erasing disks needs consent, so only nodes added
+  with `clu node add --storage` use the rest. There, `clud` decides what each
+  device can contribute, whatever the layout. Partitions and RAID arrays are
+  taken as delivered. Every mounted `ext4` or `xfs` filesystem is shared:
+  further ones take volumes in a `ucloud-storage` folder next to the files that
+  are there, unless users other than root could replace that folder. Unused
+  devices are formatted and mounted below `/var/lib/ucloud/disks`. While a node
+  joins, that includes devices with old data. Later an admin may be working with
+  a disk, so only whole disks that are blank are taken, and none if another
+  volume driver could have attached them for a pod. The kernel decides what
+  counts as unused: a device is formatted only after it was opened exclusively.
+  Never touched are boot partitions, swap, volume group and inactive RAID
+  members, devices that `fstab` or `crypttab` lists, disks that several
+  connections lead to, and disks that are removable or not known to be local.
+  Each filesystem becomes one Longhorn disk, unless an admin already made one
+  there. `ucloud-ctl` adds these disks but never removes one, because it may
+  hold the last copy of a volume.
+- **Capacity:** `clud` reports honest
   `stat -f` totals (`total`, `used`, `available`), OS disk media type
   (`nvme`/`ssd`/`hdd`), and a clamped OS/container reserve (`15%`, floored
   at `15 GiB` or `20%` on `<40 GiB` VMs, capped at `100 GiB`) sitting safely
-  above kubelet's 5% `nodefs` eviction line. `clud` installs `open-iscsi`
+  above kubelet's 5% `nodefs` eviction line. Disks that only hold volumes
+  reserve at most 5%. `clud` installs `open-iscsi`
   and `nfs-common`, enables `iscsid`, and permits Longhorn replication ports
   (`9500-9502`, `10000-32767/tcp`) strictly across cluster nodes on `wg0`.
   It also blacklists Longhorn's iSCSI disks (`IET VIRTUAL-DISK`) in
@@ -639,6 +657,10 @@ gone cannot say so and may leave trusted keys on its disks.
   allows authenticated kubelet (`10250`) from cluster nodes and pods (for
   `metrics-server`); and drops pod traffic to IPv4/IPv6 cloud IMDS
   (`169.254.169.254/32`, `fd00:ec2::254/128`).
+- Nodes trust each other's `wg0` addresses with etcd, kubelet, Longhorn and
+  Flannel VXLAN. A node forwards its pods' packets with its own address, so
+  the receiver cannot tell them apart. The `forward` chain of the sending node
+  therefore limits pods to the ports that they may reach on their own node.
 - Nodes forward only traffic that arrives on `wg0` or a pod interface. `k3s`
   redirects `NodePort` and `LoadBalancer` traffic around the input chain, so
   this default-deny forward policy is what keeps services off public NICs and

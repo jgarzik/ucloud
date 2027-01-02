@@ -15,9 +15,9 @@ use ucloud_api::{
 };
 use ucloud_core::{
     authorize, compute_storage_reserve_bytes, parse_k8s_memory_bytes,
-    validate_pool_name, validate_site_name, Action, DiskMediaType, NodeId,
-    NodeRecord, NodeState, Role, StorageMediaFilter, StoragePoolRecord,
-    DEFAULT_NODE_SITE,
+    validate_pool_name, validate_site_name, Action, DiskMediaType,
+    NodeCapabilities, NodeId, NodeRecord, NodeState, Role, StorageMediaFilter,
+    StoragePoolRecord, DEFAULT_NODE_SITE,
 };
 
 use crate::departure::staying_nodes;
@@ -615,8 +615,17 @@ pub fn compute_pool_status(
     let mut per_node_cap = Vec::with_capacity(ready_nodes);
     let mut per_node_avail = Vec::with_capacity(ready_nodes);
     for node in &ready {
-        let (cap, avail) = if let Some(fs) = &node.capabilities.root_fs {
-            (fs.pool_capacity_bytes(), fs.pool_available_bytes())
+        let caps = &node.capabilities;
+        let (cap, avail) = if caps.root_fs.is_some() {
+            caps.filesystems_for(pool.media).fold(
+                (0u64, 0u64),
+                |(cap, avail), fs| {
+                    (
+                        cap.saturating_add(fs.pool_capacity_bytes()),
+                        avail.saturating_add(fs.pool_available_bytes()),
+                    )
+                },
+            )
         } else {
             let fallback: u64 = node
                 .capabilities
@@ -1605,9 +1614,61 @@ fn merge_managed_tag(
     tags.into_iter().map(serde_json::Value::String).collect()
 }
 
+/// A disk that Longhorn should have on a node.
+struct WantedDisk {
+    path: String,
+    /// `None` leaves the value in Longhorn as it is.
+    reserve: Option<u64>,
+    media: Option<DiskMediaType>,
+    origin: DiskOrigin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskOrigin {
+    /// Longhorn creates this disk by itself at `LONGHORN_DATA_PATH`.
+    Main,
+    /// Found by `clud` on a further filesystem.
+    Extra,
+}
+
+fn wanted_disks(
+    node: &NodeRecord,
+    main_reserve: Option<u64>,
+) -> Vec<WantedDisk> {
+    let caps = &node.capabilities;
+    let main = WantedDisk {
+        path: LONGHORN_DATA_PATH.to_string(),
+        reserve: main_reserve,
+        media: caps.root_media_type(),
+        origin: DiskOrigin::Main,
+    };
+    let extra = caps.data_filesystems.iter().map(|fs| WantedDisk {
+        path: fs.volumes_path(),
+        reserve: Some(fs.reserved_bytes),
+        media: fs.media_type,
+        origin: DiskOrigin::Extra,
+    });
+    std::iter::once(main).chain(extra).collect()
+}
+
+const fn media_tag(media: DiskMediaType) -> &'static str {
+    match media {
+        DiskMediaType::Nvme => "media-nvme",
+        DiskMediaType::Ssd => "media-ssd",
+        DiskMediaType::Hdd => "media-hdd",
+    }
+}
+
+fn disk_path(disk: &serde_json::Value) -> &str {
+    let path = disk.get("path").and_then(serde_json::Value::as_str);
+    path.unwrap_or_default().trim_end_matches('/')
+}
+
 /// Computes a minimal JSON merge patch for `nodes.longhorn.io/<hostname>`,
 /// preserving user-defined tags, `allowScheduling` (for cordoned/evicted
-/// nodes), and any custom disks outside `LONGHORN_DATA_PATH`.
+/// nodes), and any custom disks that an admin added.
+///
+/// Disks are never removed here. They may hold the last copy of a volume.
 fn build_longhorn_node_patch(
     lh_node: &serde_json::Value,
     node: &NodeRecord,
@@ -1628,85 +1689,109 @@ fn build_longhorn_node_patch(
         );
     }
 
-    let want_media_tag = match node.capabilities.root_media_type() {
-        Some(DiskMediaType::Nvme) => Some("media-nvme"),
-        Some(DiskMediaType::Ssd) => Some("media-ssd"),
-        Some(DiskMediaType::Hdd) => Some("media-hdd"),
-        None => None,
+    let no_disks = serde_json::Map::new();
+    let disks = spec
+        .get("disks")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&no_disks);
+    let mut disks_patch = serde_json::Map::new();
+    for wanted in wanted_disks(node, desired_reserve) {
+        let present: Vec<_> = disks
+            .iter()
+            .filter(|(_, disk)| disk_path(disk) == wanted.path)
+            .collect();
+        for (key, disk) in &present {
+            let maximum = lh_node
+                .pointer(&format!("/status/diskStatus/{key}/storageMaximum"))
+                .and_then(serde_json::Value::as_u64);
+            if let Some(patch) = update_disk(disk, maximum, &wanted) {
+                disks_patch.insert((*key).clone(), patch);
+            }
+        }
+        let key = disk_key(&wanted.path);
+        let is_missing = present.is_empty()
+            && !disks.contains_key(&key)
+            && !disks
+                .values()
+                .any(|disk| is_on_filesystem(node, disk, &wanted));
+        if is_missing && wanted.origin == DiskOrigin::Extra {
+            disks_patch.insert(key, new_disk(&wanted));
+        }
+    }
+    if !disks_patch.is_empty() {
+        spec_patch.insert(
+            "disks".to_string(),
+            serde_json::Value::Object(disks_patch),
+        );
+    }
+
+    (!spec_patch.is_empty()).then(|| serde_json::json!({ "spec": spec_patch }))
+}
+
+/// Whether an admin's own `disk` is on the filesystem that `wanted` is for.
+/// Longhorn uses only one disk of each filesystem.
+fn is_on_filesystem(
+    node: &NodeRecord,
+    disk: &serde_json::Value,
+    wanted: &WantedDisk,
+) -> bool {
+    let caps = &node.capabilities;
+    let mountpoint_of = |path: &str| {
+        caps.root_fs
+            .iter()
+            .chain(&caps.data_filesystems)
+            .map(|fs| Path::new(&fs.mountpoint))
+            .filter(|at| Path::new(path).starts_with(at))
+            .max_by_key(|at| at.as_os_str().len())
     };
+    let at = mountpoint_of(disk_path(disk));
+    at.is_some() && at == mountpoint_of(&wanted.path)
+}
 
-    if let Some(disks) =
-        spec.get("disks").and_then(serde_json::Value::as_object)
-    {
-        let mut disks_patch = serde_json::Map::new();
-        for (disk_key, disk_val) in disks {
-            let Some(disk_obj) = disk_val.as_object() else {
-                continue;
-            };
-            if disk_obj.get("path").and_then(serde_json::Value::as_str)
-                != Some(LONGHORN_DATA_PATH)
-            {
-                continue;
-            }
-            let mut one_disk_patch = serde_json::Map::new();
-            if let Some(mut reserve) = desired_reserve.filter(|&r| r > 0) {
-                let max_bytes = lh_node
-                    .pointer(&format!(
-                        "/status/diskStatus/{disk_key}/storageMaximum"
-                    ))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                if max_bytes > 1 {
-                    reserve = reserve.min(max_bytes.saturating_sub(1));
-                }
-                if disk_obj
-                    .get("storageReserved")
-                    .and_then(serde_json::Value::as_u64)
-                    != Some(reserve)
-                {
-                    one_disk_patch.insert(
-                        "storageReserved".to_string(),
-                        serde_json::json!(reserve),
-                    );
-                }
-            }
-            // Preserve existing `media-*` disk tags when media is temporarily
-            // unknown (e.g. a timed-out `lsblk` probe) instead of stripping.
-            if want_media_tag.is_some() {
-                let merged_disk_tags = merge_managed_tag(
-                    disk_obj.get("tags"),
-                    "media-",
-                    want_media_tag,
-                );
-                if disk_obj.get("tags").and_then(serde_json::Value::as_array)
-                    != Some(&merged_disk_tags)
-                {
-                    one_disk_patch.insert(
-                        "tags".to_string(),
-                        serde_json::Value::Array(merged_disk_tags),
-                    );
-                }
-            }
-            if !one_disk_patch.is_empty() {
-                disks_patch.insert(
-                    disk_key.clone(),
-                    serde_json::Value::Object(one_disk_patch),
-                );
-            }
+/// The changes that a disk known to Longhorn needs, if any.
+fn update_disk(
+    disk: &serde_json::Value,
+    maximum: Option<u64>,
+    wanted: &WantedDisk,
+) -> Option<serde_json::Value> {
+    let mut patch = serde_json::Map::new();
+    if let Some(mut reserve) = wanted.reserve.filter(|&r| r > 0) {
+        if let Some(maximum) = maximum.filter(|&m| m > 1) {
+            reserve = reserve.min(maximum - 1);
         }
-        if !disks_patch.is_empty() {
-            spec_patch.insert(
-                "disks".to_string(),
-                serde_json::Value::Object(disks_patch),
-            );
+        let current = disk.get("storageReserved");
+        if current.and_then(serde_json::Value::as_u64) != Some(reserve) {
+            patch.insert("storageReserved".into(), reserve.into());
         }
     }
-
-    if spec_patch.is_empty() {
-        None
-    } else {
-        Some(serde_json::json!({ "spec": spec_patch }))
+    // Preserve existing `media-*` disk tags when media is temporarily
+    // unknown (e.g. a timed-out `lsblk` probe) instead of stripping.
+    if let Some(media) = wanted.media {
+        let current = disk.get("tags");
+        let tags =
+            merge_managed_tag(current, "media-", Some(media_tag(media)));
+        if current.and_then(serde_json::Value::as_array) != Some(&tags) {
+            patch.insert("tags".into(), tags.into());
+        }
     }
+    (!patch.is_empty()).then(|| patch.into())
+}
+
+fn new_disk(wanted: &WantedDisk) -> serde_json::Value {
+    let tags: Vec<_> = wanted.media.map(media_tag).into_iter().collect();
+    serde_json::json!({
+        "path": wanted.path,
+        "diskType": "filesystem",
+        "allowScheduling": true,
+        "evictionRequested": false,
+        "storageReserved": wanted.reserve.unwrap_or(0),
+        "tags": tags,
+    })
+}
+
+/// A stable name for the disk in Longhorn that shows admins where it is.
+fn disk_key(path: &str) -> String {
+    format!("ucloud{}", path.replace('-', "--").replace('/', "-"))
 }
 
 async fn reconcile_longhorn_node(
@@ -2300,25 +2385,7 @@ pub async fn get_storage_df(
                 .filter(|p| p.matches_node(n))
                 .map(|p| p.name.clone())
                 .collect();
-            let (total, used, avail, reserved, pool_avail) =
-                if let Some(fs) = &n.capabilities.root_fs {
-                    (
-                        fs.total_bytes,
-                        fs.used_bytes,
-                        fs.available_bytes,
-                        fs.reserved_bytes,
-                        fs.pool_available_bytes(),
-                    )
-                } else {
-                    let sum: u64 = n
-                        .capabilities
-                        .disks
-                        .iter()
-                        .map(|d| d.size_bytes)
-                        .fold(0u64, u64::saturating_add);
-                    let res = compute_storage_reserve_bytes(sum);
-                    (sum, 0, sum, res, sum.saturating_sub(res))
-                };
+            let space = node_space(&n.capabilities);
             NodeStorageSummary {
                 node_id: n.node_id.clone(),
                 hostname: n.hostname.clone(),
@@ -2326,11 +2393,11 @@ pub async fn get_storage_df(
                 state: n.state,
                 site: n.site.clone(),
                 media: n.capabilities.root_media_type(),
-                fs_total_bytes: total,
-                fs_used_bytes: used,
-                fs_available_bytes: avail,
-                reserved_bytes: reserved,
-                pool_available_bytes: pool_avail,
+                fs_total_bytes: space.total,
+                fs_used_bytes: space.used,
+                fs_available_bytes: space.available,
+                reserved_bytes: space.reserved,
+                pool_available_bytes: space.pool_available,
                 pools: matching_pools,
             }
         })
@@ -2356,6 +2423,41 @@ pub async fn get_storage_df(
         nodes: node_summaries,
         volumes,
     }))
+}
+
+#[derive(Default)]
+struct NodeSpace {
+    total: u64,
+    used: u64,
+    available: u64,
+    reserved: u64,
+    pool_available: u64,
+}
+
+/// Adds up the filesystems of a node, or its raw disks if it reports none.
+fn node_space(caps: &NodeCapabilities) -> NodeSpace {
+    if caps.root_fs.is_none() {
+        let sizes = caps.disks.iter().map(|d| d.size_bytes);
+        let total = sizes.fold(0u64, u64::saturating_add);
+        let reserved = compute_storage_reserve_bytes(total);
+        return NodeSpace {
+            total,
+            used: 0,
+            available: total,
+            reserved,
+            pool_available: total.saturating_sub(reserved),
+        };
+    }
+    let mut sum = NodeSpace::default();
+    for fs in caps.filesystems_for(StorageMediaFilter::Any) {
+        sum.total = sum.total.saturating_add(fs.total_bytes);
+        sum.used = sum.used.saturating_add(fs.used_bytes);
+        sum.available = sum.available.saturating_add(fs.available_bytes);
+        sum.reserved = sum.reserved.saturating_add(fs.reserved_bytes);
+        sum.pool_available =
+            sum.pool_available.saturating_add(fs.pool_available_bytes());
+    }
+    sum
 }
 
 pub async fn list_storage_pools(
@@ -3278,6 +3380,47 @@ mod tests {
         assert_eq!(max_replicated_capacity(&[1000], 2), 0);
     }
 
+    #[tokio::test]
+    async fn pools_count_every_filesystem_of_their_media() {
+        const TIB: u64 = 1 << 40;
+        let filesystem = |tib: u64, media| ucloud_core::RootFilesystemStats {
+            mountpoint: "/".into(),
+            total_bytes: tib * TIB,
+            used_bytes: 0,
+            available_bytes: tib * TIB,
+            reserved_bytes: 0,
+            media_type: Some(media),
+        };
+        let state = crate::testing::single_node_state().await;
+        let mut node =
+            crate::testing::add_worker(&state, 11, Utc::now()).await;
+        node.capabilities.root_fs = Some(filesystem(1, DiskMediaType::Nvme));
+        node.capabilities.data_filesystems = vec![
+            filesystem(8, DiskMediaType::Hdd),
+            filesystem(4, DiskMediaType::Hdd),
+        ];
+
+        for (media, tib, nodes) in [
+            (StorageMediaFilter::Any, 13, 1),
+            (StorageMediaFilter::Nvme, 1, 1),
+            (StorageMediaFilter::Hdd, 12, 1),
+            (StorageMediaFilter::Ssd, 0, 0),
+        ] {
+            let pool = StoragePoolRecord {
+                name: "test".into(),
+                site: node.site.clone(),
+                media,
+                replicas: 1,
+                is_default: false,
+                auto_managed: false,
+                created_at: Utc::now(),
+            };
+            let st = compute_pool_status(&pool, &[node.clone()], &[]);
+            assert_eq!(st.raw_capacity_bytes, tib * TIB, "{media:?}");
+            assert_eq!(st.eligible_nodes, nodes, "{media:?}");
+        }
+    }
+
     #[test]
     fn compute_pool_status_keeps_usable_used_and_avail_consistent() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -3462,6 +3605,55 @@ mod tests {
             .pointer("/spec/disks/default-disk/storageReserved")
             .is_none());
         assert!(patch_n1.pointer("/spec/disks/default-disk/tags").is_none());
+    }
+
+    #[tokio::test]
+    async fn further_filesystems_become_longhorn_disks() {
+        let state = crate::testing::single_node_state().await;
+        let mut node =
+            crate::testing::add_worker(&state, 11, Utc::now()).await;
+        node.capabilities.data_filesystems =
+            vec![ucloud_core::RootFilesystemStats {
+                mountpoint: "/data".into(),
+                total_bytes: 1000,
+                used_bytes: 0,
+                available_bytes: 1000,
+                reserved_bytes: 50,
+                media_type: Some(DiskMediaType::Hdd),
+            }];
+        let mut lh = serde_json::json!({ "spec": {
+            "tags": [format!("site-{}", node.site)],
+            "disks": {
+                "by-admin": { "path": "/mnt/own", "tags": [] },
+            },
+        }});
+
+        let patch = build_longhorn_node_patch(&lh, &node, None).unwrap();
+        let added = patch.pointer("/spec/disks").unwrap().as_object().unwrap();
+        assert_eq!(added.len(), 1, "only the new disk changes: {added:?}");
+        let (key, disk) = added.iter().next().unwrap();
+        assert_eq!(disk["path"], "/data/ucloud-storage");
+        assert_eq!(disk["allowScheduling"], true);
+        assert_eq!(disk["storageReserved"], 50);
+        assert_eq!(disk["tags"], serde_json::json!(["media-hdd"]));
+
+        // Once Longhorn has the disk, nothing changes any more, not even if
+        // an admin stops its use.
+        let mut known = disk.clone();
+        known["allowScheduling"] = false.into();
+        lh["spec"]["disks"][key] = known;
+        assert!(build_longhorn_node_patch(&lh, &node, None).is_none());
+
+        // An admin's own disk already uses this filesystem.
+        let mut own = lh.clone();
+        own["spec"]["disks"] = serde_json::json!({
+            "by-admin": { "path": "/data", "tags": [] },
+        });
+        assert!(build_longhorn_node_patch(&own, &node, None).is_none());
+
+        // A disk that went missing stays, since it may hold the last copy.
+        node.capabilities.data_filesystems.clear();
+        assert!(build_longhorn_node_patch(&lh, &node, None).is_none());
     }
 
     #[test]

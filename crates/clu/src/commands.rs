@@ -1390,6 +1390,8 @@ pub struct NodeAddOpts {
     pub role: NodeRole,
     pub site: Option<String>,
     pub until: Option<chrono::NaiveDate>,
+    /// Erase unused disks, and use all storage of the node.
+    pub claim_storage: bool,
     pub node_endpoint: Option<String>,
     pub keep_breakglass_ssh: bool,
     pub out_dir: Option<PathBuf>,
@@ -1443,6 +1445,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             endpoint: opts.endpoint,
             hostname,
             site: opts.site,
+            claim_storage: opts.claim_storage,
             node_endpoint: opts.node_endpoint,
             ssh,
             stage_bins: opts.stage_bins_dir,
@@ -1468,7 +1471,7 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
         opts.ssh_target.as_deref(),
         wg_port,
     );
-    let resp: CreateNodeResponse = client
+    let mut resp: CreateNodeResponse = client
         .post_json(
             "/v1/nodes",
             &CreateNodeRequest {
@@ -1480,6 +1483,8 @@ pub async fn cmd_node_add(opts: NodeAddOpts) -> Result<()> {
             },
         )
         .await?;
+
+    resp.join_bundle.claim_storage = opts.claim_storage;
 
     let src = BinarySource {
         base_url: opts.binary_base_url,
@@ -1893,6 +1898,7 @@ fn print_node_detail(
         );
     }
     print_node_disks(&caps.disks);
+    print_node_contribution(caps);
     print_node_gpus(&caps.gpus);
 }
 
@@ -1935,6 +1941,35 @@ fn print_node_disks(disks: &[ucloud_core::DiskDevice]) {
         &["DEVICE", "SIZE", "TYPE", "ROLE", "MOUNTS", "MODEL"],
         &disk_rows,
     );
+}
+
+/// Shows which filesystems take volumes, and why other devices do not.
+fn print_node_contribution(caps: &ucloud_core::NodeCapabilities) {
+    let size = crate::format::format_bytes_binary;
+    let mut rows: Vec<Vec<String>> = caps
+        .filesystems_for(ucloud_core::StorageMediaFilter::Any)
+        .map(|fs| {
+            vec![
+                fs.mountpoint.clone(),
+                size(fs.total_bytes),
+                size(fs.pool_available_bytes()),
+                "in use".to_string(),
+            ]
+        })
+        .collect();
+    rows.extend(caps.unused_devices.iter().map(|device| {
+        vec![
+            device.path.clone(),
+            size(device.size_bytes),
+            "-".to_string(),
+            format!("not used: {}", device.reason),
+        ]
+    }));
+    if rows.is_empty() {
+        return;
+    }
+    println!("\nStorage pool space:");
+    crate::format::print_table(&["WHERE", "SIZE", "FREE", "STATUS"], &rows);
 }
 
 fn print_node_gpus(gpus: &[ucloud_core::GpuDevice]) {

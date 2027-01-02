@@ -487,9 +487,9 @@ def main() -> int:
     try:
         log("building workspace binaries with nice cargo build")
         kvm.run_cmd(
-            ["nice", "cargo", "build", "--workspace"], cwd=kvm.REPO_ROOT
+            ["nice", "cargo", "build", "--release", "--workspace"], cwd=kvm.REPO_ROOT
         )
-        bin_dir = kvm.REPO_ROOT / "target" / "debug"
+        bin_dir = kvm.REPO_ROOT / "target" / "release"
         key_path = work / "e2e_ed25519"
         kvm.run_cmd(
             ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"]

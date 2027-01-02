@@ -1126,6 +1126,7 @@ fn persist_node_state(bundle: &BootstrapBundle) -> Result<()> {
         applied_allow_breakglass_ssh: Some(
             bundle.config.node0.keep_breakglass_ssh,
         ),
+        claim_storage: false,
     };
     write_file_mode(
         &node_dir.join("state.json"),

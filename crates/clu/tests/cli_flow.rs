@@ -567,26 +567,41 @@ async fn clu_cli_end_to_end_init_user_enroll_cert_and_node() {
     );
 
     let node_out = work.path().join("worker-1");
-    assert_ok(
-        &run_clu_sudo(
-            &admin_cfg,
-            &endpoint,
-            &[
-                "node",
-                "add",
-                "worker-1",
-                "--out-dir",
-                node_out.to_str().unwrap(),
-            ],
-        ),
-        "clu sudo -- clu node add",
+    let bundle =
+        add_pull_worker(&admin_cfg, &endpoint, "worker-1", &node_out, &[]);
+    assert_eq!(bundle["claim_storage"], false, "erasing disks needs a flag");
+    let bundle = add_pull_worker(
+        &admin_cfg,
+        &endpoint,
+        "worker-2",
+        &work.path().join("worker-2"),
+        &["--storage"],
     );
+    assert_eq!(bundle["claim_storage"], true);
     assert!(node_out.join("cloud-init.yaml").exists());
     assert!(node_out.join("join.sh").exists());
     verify_maintenance_cli(&admin_cfg, &endpoint);
 
     verify_shellcheck(&[node_out.join("join.sh")]);
     server.abort();
+}
+
+/// Adds a worker without SSH and returns what it is told when it joins.
+fn add_pull_worker(
+    admin_cfg: &Path,
+    endpoint: &str,
+    name: &str,
+    out_dir: &Path,
+    flags: &[&str],
+) -> serde_json::Value {
+    let out = out_dir.to_str().unwrap();
+    let args = [&["node", "add", name, "--out-dir", out], flags].concat();
+    assert_ok(
+        &run_clu_sudo(admin_cfg, endpoint, &args),
+        "clu sudo -- clu node add",
+    );
+    let raw = std::fs::read_to_string(out_dir.join("join-bundle.json"));
+    serde_json::from_str(&raw.unwrap()).unwrap()
 }
 
 fn verify_wg_whoami_and_reinvite(

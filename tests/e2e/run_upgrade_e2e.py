@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,8 @@ NODE1_LAN_IP = "192.168.77.10"
 WORKER1_LAN_IP = "192.168.77.11"
 WORKER2_LAN_IP = "192.168.77.12"
 RECOVERY_PASS = "e2e-recovery-passphrase"
+# Large enough to be worth using. The image files are sparse.
+EXTRA_DISK_BYTES = 12 * 1024**3
 E2E_SUDO_PASS = "e2e-sudo-elevation-passphrase-2026"
 
 
@@ -124,6 +127,17 @@ def ensure_base_image() -> Path:
     return img
 
 
+def pull_image(image: str) -> None:
+    """The registry sometimes refuses a few of many parallel downloads."""
+    for pause in (10, 30, 60, 0):
+        argv = ["docker", "pull", "--platform", "linux/amd64", image]
+        pulled = run_cmd(argv, check=pause == 0)
+        if pulled.returncode == 0:
+            return
+        log(f"pulling {image} failed; trying again in {pause} s")
+        time.sleep(pause)
+
+
 def ensure_longhorn_image_cache() -> Path | None:
     """Pre-caches Longhorn images on the host via `docker` so 3 QEMU VMs do
     not contend over slow slirp NAT while pulling images during drain tests."""
@@ -138,7 +152,7 @@ def ensure_longhorn_image_cache() -> Path | None:
 
     log("caching Longhorn v1.13.1 container images on host via docker")
     for img in LONGHORN_E2E_IMAGES:
-        run_cmd(["docker", "pull", "--platform", "linux/amd64", img])
+        pull_image(img)
     tmp = CACHE_DIR / f"{LONGHORN_CACHE_TAR}.part"
     run_cmd(["docker", "save", "-o", str(tmp), *LONGHORN_E2E_IMAGES])
     tmp.replace(tar_path)
@@ -158,7 +172,7 @@ def ensure_traefik_image_cache() -> Path | None:
         return None
 
     log(f"caching {TRAEFIK_E2E_IMAGE} on host via docker")
-    run_cmd(["docker", "pull", "--platform", "linux/amd64", TRAEFIK_E2E_IMAGE])
+    pull_image(TRAEFIK_E2E_IMAGE)
     tmp = CACHE_DIR / f"{TRAEFIK_CACHE_TAR}.part"
     run_cmd(["docker", "save", "-o", str(tmp), TRAEFIK_E2E_IMAGE])
     tmp.replace(tar_path)
@@ -268,6 +282,7 @@ class QemuVm:
         mcast_port: int,
         mac_suffix: str,
         ram_mb: int = 2560,
+        extra_disks: Sequence[str] = (),
     ) -> None:
         self.name = name
         self.ssh_port = ssh_port
@@ -310,7 +325,10 @@ class QemuVm:
             "-serial",
             f"file:{self.serial_log}",
             "-drive",
-            f"file={self.disk},if=virtio,format=qcow2",
+            f"file={self.disk},if=none,id=root,format=qcow2",
+            "-device",
+            # Extra disks would come first otherwise, and they cannot boot.
+            "virtio-blk-pci,drive=root,bootindex=1",
             "-drive",
             f"file={seed_iso},if=virtio,media=cdrom,readonly=on",
             "-netdev",
@@ -322,8 +340,22 @@ class QemuVm:
             "-device",
             f"virtio-net-pci,netdev=lan0,mac=52:54:00:56:78:{mac_suffix}",
         ]
+        for serial in extra_disks:
+            self.argv += self.extra_disk_args(serial)
         self.proc: subprocess.Popen[bytes] | None = None
         self.start()
+
+    def extra_disk_args(self, serial: str) -> list[str]:
+        """Adds a blank disk, seen by the VM as `/dev/disk/by-id/virtio-...`"""
+        image = self.disk.with_name(f"{self.name}-{serial}.raw")
+        with image.open("wb") as out:
+            out.truncate(EXTRA_DISK_BYTES)
+        return [
+            "-drive",
+            f"file={image},if=none,id={serial},format=raw",
+            "-device",
+            f"virtio-blk-pci,drive={serial},serial={serial}",
+        ]
 
     def start(self) -> None:
         if self.proc is not None and self.proc.poll() is None:

@@ -215,11 +215,30 @@ seal policy after `clud` is active.
 ## Storage pools (`clu df` and `clu storage`)
 
 Ulti-cloud exposes distributed block storage through a three-layer Linux
-model (**Disks → Storage Pools → Volumes**) backed by Longhorn V1 on each
-node's root filesystem (`/var/lib/ucloud/storage`), with a clamped OS reserve
-(`15%`, floored at `15 GiB` / `20%` on `<40 GiB` VMs, capped at `100 GiB`)
-protecting OS daemons and `k3s`:
+model (**Disks → Storage Pools → Volumes**) backed by Longhorn V1, with a
+clamped reserve on each filesystem (`15%`, floored at `15 GiB` / `20%` on
+`<40 GiB` VMs, capped at `100 GiB`) protecting OS daemons and `k3s`:
 
+- **Main filesystem:** By default, a node only adds the filesystem that holds
+  `/var/lib/ucloud/storage`. Its other disks stay as they are.
+- **All disks (`clu node add --storage`):** The node works out by itself what
+  each disk can add to the pools of its site, with any disk layout:
+
+  ```bash
+  clu sudo clu node add --ssh ubuntu@203.0.113.11 --storage
+  ```
+
+  > **Warning:** `--storage` **erases** all unused disks, partitions, and RAID
+  > arrays of that node without asking, even if they hold old data. Do not use
+  > it on a server that is wired to a disk enclosure it shares with others.
+
+  Mounted `ext4` and `xfs` filesystems are shared with the files on them.
+  Partitions and RAID arrays keep their layout. Devices listed in `/etc/fstab`
+  are never erased, so remove the entry of an old disk first. Later, the node
+  also formats blank disks within about a minute of being added, but no others.
+  `clu node show <node>` lists what is in use, and why other devices are not.
+  The choice is made when a node is added. To change it, remove the node and add
+  it again.
 - **Zero-config defaults:** `ucloud-ctl` auto-maintains one 2-copy pool per
   active site (marking the primary site default, e.g. `ucloud` or
   `ucloud-us`) plus a cluster-wide 1-copy `strict-local` `scratch` pool
@@ -230,7 +249,7 @@ protecting OS daemons and `k3s`:
 - **Inspect storage and manage custom tiers:**
   ```bash
   clu df                           # 1 line per pool (raw, usable, avail)
-  clu df --nodes                   # per-node root filesystem & reserve
+  clu df --nodes                   # per-node filesystems & reserve
   clu df --volumes                 # PVCs and Longhorn replica health
 
   clu sudo

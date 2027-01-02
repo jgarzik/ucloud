@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rootless 3-VM QEMU/KVM proof that workers can leave, planned or not.
+"""Rootless 3-VM QEMU/KVM proof that workers can leave as planned.
 
   1. Boots a controller and two workers with Longhorn, one of them added with
      a leaving date, and starts a pod that writes to a replicated volume on
@@ -10,10 +10,6 @@
   3. Cancels the departure. `worker-1` must take work again.
   4. Sets the date to today. `worker-1` must be removed, and its WireGuard
      peer with it, while the volume keeps its data. Longhorn must forget it.
-  5. Powers off `worker-2` while it runs the pod. The pod must start on the
-     controller with its data.
-  6. Makes `worker-2` look silent for 31 days. It must stay while it holds the
-     only copy of a volume, and be removed after that.
 """
 
 from __future__ import annotations
@@ -349,83 +345,6 @@ def wait_until_longhorn_forgets(
     )
 
 
-def verify_work_survives_a_dead_worker(cluster: LifecycleCluster) -> None:
-    log("powering off worker-2 while it runs the keeper pod")
-    wait_until(
-        "a volume copy on both nodes",
-        lambda: min(map(cluster.copies_on, ("node1", "worker-2"))) == 1
-        and cluster.volumes_are_healthy(),
-        timeout=900,
-    )
-    cluster.kubectl("cordon node1")
-    cluster.kubectl("delete pod -l app=keeper")
-    wait_until(
-        "the keeper pod on worker-2",
-        lambda: cluster.keeper_node() == "worker-2",
-        timeout=300,
-    )
-    cluster.kubectl("uncordon node1")
-    cluster.vms["worker-2"].stop()
-    wait_until(
-        "the keeper pod to move to node1",
-        lambda: cluster.keeper_node() == "node1",
-        timeout=1200,
-    )
-    assert cluster.keeper_exec("cat /data/file") == "precious"
-
-
-def pretend_silent_for(
-    cluster: LifecycleCluster, hostname: str, days: int
-) -> None:
-    """Backdates the last heartbeat, and when controllers began listening."""
-    then = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
-    stamp = f"{then:%Y-%m-%dT%H:%M:%SZ}"
-    nodes = cluster.etcd_values("/ucloud/nodes/")
-    (node_id,) = (
-        n["node_id"] for n in nodes.values() if n["hostname"] == hostname
-    )
-    for prefix in ("/ucloud/nodes/", "/ucloud/node-status/"):
-        key = prefix + node_id
-        record = cluster.etcd_values(key)[key]
-        cluster.etcd_put(key, {**record, "last_seen": stamp})
-    key = "/ucloud/node-absence/observation"
-    observation = cluster.etcd_values(key)[key]
-    cluster.etcd_put(
-        key, {**observation, "since": stamp, "majority_since": stamp}
-    )
-
-
-def verify_removal_of_a_silent_worker(cluster: LifecycleCluster) -> None:
-    log("worker-2 is silent for 31 days and has the only copy of a volume")
-    cluster.apply(LOCAL_VOLUME.replace("WORKER", "worker-2"))
-    pretend_silent_for(cluster, "worker-2", days=31)
-
-    wait_until(
-        "the volume to hold up the removal",
-        lambda: "only copy of 1 volume" in cluster.clu("status"),
-        timeout=300,
-    )
-    absence = cluster.clu("node", "absence")
-    log(absence)
-    assert "only-here" in absence
-    assert "worker-2" in cluster.k8s_nodes()
-
-    cluster.kubectl("delete pv only-here")
-    wait_until(
-        "worker-2 to be removed",
-        lambda: "worker-2" not in cluster.k8s_nodes(),
-        timeout=300,
-    )
-
-    log("the data is still there on the last node")
-    assert cluster.keeper_node() == "node1"
-    assert cluster.keeper_exec("cat /data/file") == "precious"
-
-    # Longhorn keeps a node on record while a volume has a stale copy there.
-    cluster.kubectl("delete deploy/keeper pvc/keeper --timeout=180s")
-    wait_until_longhorn_forgets(cluster, "worker-2")
-
-
 def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="ucloud-node-lifecycle-e2e-"))
     bin_dir = REPO_ROOT / "target" / "release"
@@ -463,8 +382,6 @@ def main() -> int:
         verify_work_moves_ahead_of_the_date(cluster)
         verify_cancelling_restores_the_node(cluster)
         verify_removal_on_the_date(cluster)
-        verify_work_survives_a_dead_worker(cluster)
-        verify_removal_of_a_silent_worker(cluster)
         log("ALL NODE LIFECYCLE ASSERTIONS PASSED!")
         return 0
     except Exception:

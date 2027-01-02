@@ -87,6 +87,10 @@ pub struct NodeJoinBundle {
     pub wireguard_prefix_len: u8,
     pub wireguard_port: u16,
     pub keep_breakglass_ssh: bool,
+    /// Whether `--storage` was given: the node may erase its unused disks and
+    /// store volumes on everything it has.
+    #[serde(default)]
+    pub claim_storage: bool,
     pub join_token: String,
 }
 
@@ -208,6 +212,10 @@ pub struct ControllerApplyPayload {
     /// SPIFFE URI and the seeded `PrincipalRecord` in `ucloud-etcd`.
     #[serde(default)]
     pub admin_principal_id: Option<PrincipalId>,
+    /// Whether `--storage` was given: the node may erase its unused disks and
+    /// store volumes on everything it has.
+    #[serde(default)]
+    pub claim_storage: bool,
 }
 
 /// Wave 1 ceremony: creates the deterministic 24-word BIP-39 Org Root

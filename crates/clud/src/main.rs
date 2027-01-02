@@ -1,10 +1,13 @@
 mod bootstrap;
 mod ceremony;
+mod claim;
 mod daemon;
 mod delay;
+mod disks;
 mod distro_driver;
 mod join;
 mod os;
+mod sharing;
 mod upgrade;
 
 use std::path::PathBuf;
