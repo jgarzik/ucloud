@@ -169,7 +169,9 @@ pub async fn create_distro_transaction(
         phased,
         just_finished: None,
     };
-    let plan = plan_for_fleet(state, &request).await?;
+    let planned = plan_for_fleet(state, &request).await?;
+    let skipped_nodes: Vec<SkippedNode> = planned.skips(0).collect();
+    let plan = planned.plan;
 
     if plan.deferred_by_phased_rollout {
         return Err(CtlError::Conflict(format!(
@@ -179,35 +181,8 @@ pub async fn create_distro_transaction(
         )));
     }
 
-    let tx_id = format!("tx_{}", Uuid::now_v7());
-    if plan.phases.is_empty() {
-        let done = DistroTransaction {
-            tx_id,
-            release_id: plan.release_id,
-            state: DistroTransactionState::Completed,
-            created_by: created_by.to_string(),
-            created_at: now,
-            updated_at: now,
-            current_phase_index: 0,
-            phases: Vec::new(),
-            current_nodes: Vec::new(),
-            skipped_nodes: Vec::new(),
-            catch_up_node: None,
-            pause_reason: None,
-            drain_override,
-            include_os,
-            force_phased,
-            requires_self_upgrade_first: false,
-            solve_mode: Some(mode),
-        };
-        put_json(state.store(), LAST_DISTRO_TX_KEY, &done).await?;
-        return Ok(done);
-    }
-
-    let first_phase = plan.phases[0].clone();
-    let current_nodes = build_phase_nodes(state, &first_phase).await?;
-    let tx = DistroTransaction {
-        tx_id,
+    let mut tx = DistroTransaction {
+        tx_id: format!("tx_{}", Uuid::now_v7()),
         release_id: plan.release_id,
         state: DistroTransactionState::Running,
         created_by: created_by.to_string(),
@@ -215,8 +190,8 @@ pub async fn create_distro_transaction(
         updated_at: now,
         current_phase_index: 0,
         phases: plan.phases,
-        current_nodes,
-        skipped_nodes: Vec::new(),
+        current_nodes: Vec::new(),
+        skipped_nodes,
         catch_up_node: None,
         pause_reason: None,
         drain_override,
@@ -225,6 +200,13 @@ pub async fn create_distro_transaction(
         requires_self_upgrade_first: plan.requires_self_upgrade_first,
         solve_mode: Some(mode),
     };
+    let Some(first_phase) = tx.phases.first().cloned() else {
+        tx.state = DistroTransactionState::Completed;
+        tx.skipped_nodes.clear();
+        put_json(state.store(), LAST_DISTRO_TX_KEY, &tx).await?;
+        return Ok(tx);
+    };
+    tx.current_nodes = phase_nodes_for_tx(state, &tx, &first_phase).await?;
 
     if !create_json_if_absent(state.store(), ACTIVE_DISTRO_TX_KEY, &tx).await?
     {
@@ -1469,17 +1451,22 @@ async fn resolve_post_self_upgrade_phases(
         phased,
         just_finished: Some(finished_phase),
     };
-    let next_plan = plan_for_fleet(state, &request)
+    let planned = plan_for_fleet(state, &request)
         .await
         .map_err(|e| format!("re-solving graph after self-upgrade: {e}"))?;
-    if next_plan.requires_self_upgrade_first {
+    if planned.plan.requires_self_upgrade_first {
         return Err("self-upgrade loop detected: ucloud-node still below \
              min_ucloud_version after Phase 0"
             .into());
     }
     tx.requires_self_upgrade_first = false;
     let base = tx.phases.len();
-    for (offset, mut p) in next_plan.phases.into_iter().enumerate() {
+    for skip in planned.skips(base) {
+        if !tx.skipped_nodes.iter().any(|s| s.node_id == skip.node_id) {
+            tx.skipped_nodes.push(skip);
+        }
+    }
+    for (offset, mut p) in planned.plan.phases.into_iter().enumerate() {
         p.phase_index = base + offset;
         tx.phases.push(p);
     }
@@ -2872,6 +2859,12 @@ mod tests {
 
         let tx = upgrade_all(&state).await.expect("plan without worker-1");
         assert_eq!(k3s_steps(&tx), [("v1.38.1+k3s1", "v1.39.0+k3s1")]);
+
+        // It reconnects while the upgrade runs. Taking part now would jump
+        // from 1.36 to 1.39, so it has to wait for the guarded catch-up.
+        report_k3s(&state, &worker, "v1.36.2+k3s1", Utc::now()).await;
+        assert!(tx.current_nodes.iter().all(|n| n.node_id != worker));
+        assert_eq!(tx.skipped_nodes[0].node_id, worker);
     }
 
     #[tokio::test]

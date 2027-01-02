@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use tracing::warn;
+use ucloud_api::SkippedNode;
 use ucloud_core::{NodeRecord, NodeRole};
 use ucloud_distro::{
     solve_plan, DistroRelease, InstalledPackageInfo, MergedPackageEntry,
@@ -25,6 +26,30 @@ pub(crate) struct PlanRequest<'a> {
     pub just_finished: Option<&'a PlannedPhase>,
 }
 
+/// A plan, and the absent workers that it could not include.
+pub(crate) struct FleetPlan {
+    pub plan: SolvePlan,
+    /// These must not take part even if they reconnect while the plan runs,
+    /// because its steps do not start from their versions.
+    pub left_out: Vec<NodeRecord>,
+    /// Why `left_out` could not be included.
+    pub warning: Option<String>,
+}
+
+impl FleetPlan {
+    /// Workers to skip from `from_phase_index` on.
+    pub(crate) fn skips(
+        &self,
+        from_phase_index: usize,
+    ) -> impl Iterator<Item = SkippedNode> + '_ {
+        self.left_out.iter().map(move |n| SkippedNode {
+            node_id: n.node_id.clone(),
+            hostname: n.hostname.clone(),
+            from_phase_index,
+        })
+    }
+}
+
 /// Plans from the oldest version in the cluster.
 ///
 /// Absent workers count as long as that works, because the plan is also what
@@ -34,29 +59,37 @@ pub(crate) struct PlanRequest<'a> {
 pub(crate) async fn plan_for_fleet(
     state: &AppState,
     request: &PlanRequest<'_>,
-) -> Result<SolvePlan, CtlError> {
+) -> Result<FleetPlan, CtlError> {
     let fleet = state.load_merged_nodes().await?;
     let err = match plan_for(state, &fleet, request).await {
-        Ok(plan) => return Ok(plan),
+        Ok(plan) => {
+            return Ok(FleetPlan {
+                plan,
+                left_out: Vec::new(),
+                warning: None,
+            })
+        }
         Err(err) => err,
     };
 
     let now = Utc::now();
-    let (absent, present): (Vec<_>, Vec<_>) = fleet
+    let (left_out, present): (Vec<_>, Vec<_>) = fleet
         .into_iter()
         .partition(|n| is_absent_worker(state, n, now));
-    if absent.is_empty() {
+    if left_out.is_empty() {
         return Err(err);
     }
     let plan = plan_for(state, &present, request).await?;
-    let absent: Vec<&str> =
-        absent.iter().map(|n| n.hostname.as_str()).collect();
-    warn!(
-        error = %err,
-        absent = absent.join(", "),
-        "planned the upgrade without absent workers"
-    );
-    Ok(plan)
+    let names: Vec<&str> =
+        left_out.iter().map(|n| n.hostname.as_str()).collect();
+    let warning =
+        format!("planned without offline {}: {err}", names.join(", "));
+    warn!("{warning}");
+    Ok(FleetPlan {
+        plan,
+        left_out,
+        warning: Some(warning),
+    })
 }
 
 fn is_absent_worker(

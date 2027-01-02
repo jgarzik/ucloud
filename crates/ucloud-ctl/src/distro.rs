@@ -1403,7 +1403,7 @@ async fn get_distro_plan(
     Query(query): Query<DistroPlanQuery>,
 ) -> Result<Json<DistroPlanResponse>, CtlError> {
     let _caller = authenticate_caller(&state, &peer).await?;
-    let (release_opt, merged, _, warnings) =
+    let (release_opt, merged, _, mut warnings) =
         load_active_catalog(&state).await?;
     let release = release_opt.ok_or_else(|| {
         CtlError::BadRequest(
@@ -1429,11 +1429,12 @@ async fn get_distro_plan(
         phased,
         just_finished: None,
     };
-    let plan = plan_for_fleet(&state, &request).await?;
+    let planned = plan_for_fleet(&state, &request).await?;
+    warnings.extend(planned.warning);
 
     Ok(Json(DistroPlanResponse {
         release: Some(release),
-        plan,
+        plan: planned.plan,
         warnings,
     }))
 }
