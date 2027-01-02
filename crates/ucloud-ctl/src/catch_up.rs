@@ -113,15 +113,22 @@ async fn reason_to_hold_back(
     Ok(None)
 }
 
-/// Checks that a package still offers the exact files that `phase` installs.
-/// OS phases install no files of ours, so the package alone is enough.
+/// Checks that a package still offers the exact files that `phase` installs,
+/// wherever they are downloaded from now. OS phases install no files of ours, so the package alone is enough.
 fn offers(package: &PackageSpec, phase: &PlannedPhase) -> bool {
     phase.artifacts.is_empty()
         || phase
             .to_version
             .as_deref()
             .and_then(|v| package.find_release(v))
-            .is_some_and(|entry| entry.artifacts == phase.artifacts)
+            .is_some_and(|entry| {
+                phase.artifacts.iter().all(|(arch, file)| {
+                    entry
+                        .artifacts
+                        .get(arch)
+                        .is_some_and(|offered| offered.sha256 == file.sha256)
+                })
+            })
 }
 
 /// Digests the artifact cache must keep. An air-gapped controller cannot
@@ -319,4 +326,85 @@ async fn start_catch_up(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ucloud_distro::{
+        ArtifactRef, DrainPolicy, PackageDriver, PackagePriority,
+        PackageReleaseEntry, StepPolicy,
+    };
+
+    use super::*;
+
+    fn files(url: &str, sha256: &str) -> BTreeMap<String, ArtifactRef> {
+        let file = serde_json::json!({
+            "urls": [url],
+            "sha256": sha256,
+            "format": "binary",
+        });
+        BTreeMap::from([(
+            "amd64".to_string(),
+            serde_json::from_value(file).unwrap(),
+        )])
+    }
+
+    fn package(artifacts: BTreeMap<String, ArtifactRef>) -> PackageSpec {
+        PackageSpec {
+            name: "k3s".into(),
+            version: "v2".into(),
+            summary: String::new(),
+            priority: PackagePriority::Essential,
+            driver: PackageDriver::HostBinary,
+            target_scope: TargetScope::ControllersFirstThenWorkers,
+            drain_policy: DrainPolicy::Always,
+            quorum_gate: true,
+            triggers_reboot: false,
+            pre_depends: Vec::new(),
+            depends: Vec::new(),
+            breaks: Vec::new(),
+            step_policy: StepPolicy::Direct,
+            phased_percent: None,
+            catalog: vec![PackageReleaseEntry {
+                version: "v2".into(),
+                pre_depends: Vec::new(),
+                depends: Vec::new(),
+                artifacts,
+            }],
+            os_spec: None,
+            chart_name: None,
+            k8s_namespace: None,
+        }
+    }
+
+    #[test]
+    fn index_must_still_offer_the_same_files() {
+        let phase = PlannedPhase {
+            phase_index: 0,
+            package: "k3s".into(),
+            from_version: None,
+            to_version: Some("v2".into()),
+            is_removal: false,
+            driver: PackageDriver::HostBinary,
+            target_scope: TargetScope::ControllersFirstThenWorkers,
+            drain_policy: DrainPolicy::Always,
+            quorum_gate: true,
+            triggers_reboot: false,
+            artifacts: files("https://a.invalid/k3s", "aa"),
+            os_spec: None,
+            chart_name: None,
+            k8s_namespace: None,
+            reason: String::new(),
+        };
+        let moved = package(files("https://b.invalid/k3s", "aa"));
+        let replaced = package(files("https://a.invalid/k3s", "bb"));
+        let mut dropped = package(files("https://a.invalid/k3s", "aa"));
+        dropped.catalog.clear();
+
+        assert!(offers(&moved, &phase), "a new download URL is harmless");
+        assert!(!offers(&replaced, &phase));
+        assert!(!offers(&dropped, &phase));
+    }
 }
